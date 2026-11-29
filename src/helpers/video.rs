@@ -1,15 +1,25 @@
-//! Video and animation probing through FFmpeg.
+//! Video and animation probing.
 //!
-//! Decoding video needs a codec stack that libvips does not provide, so the
-//! server shells out to `ffprobe` for metadata and `ffmpeg` for one frame.
-//! Both binaries are configured in [`AppConfig`](crate::config::AppConfig), so
-//! an installation can point at a bundled copy instead of relying on `PATH`.
+//! Metadata is first read in-process: `mp4parse` handles ISO BMFF (MP4/M4V/
+//! MOV) and `matroska` handles MKV/WebM, so those containers do not need an
+//! external `ffprobe`. Everything else, plus any file the in-process parser
+//! cannot open, falls back to `ffprobe` when it is available.
+//!
+//! Decoding video still needs a codec stack that libvips does not provide, so
+//! one preview frame and streaming transcodes are produced by `ffmpeg`. Both
+//! binaries are configured in [`AppConfig`](crate::config::AppConfig), so an
+//! installation can point at a bundled copy instead of relying on `PATH`.
 
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use matroska::Settings as MatroskaSettings;
+use mp4parse::{CodecType, SampleEntry};
+
 /// Metadata read from a video or animated image stream.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VideoMeta {
     /// Coded frame width, after applying container rotation.
     pub width: i64,
@@ -22,13 +32,286 @@ pub struct VideoMeta {
     /// Total frames. Estimated from duration and framerate when the container
     /// does not store an exact count.
     pub frame_count: Option<i64>,
+    /// Canonical codec name (`h264`, `h265`, `av1`, ...), when known.
+    pub codec: Option<String>,
 }
 
 impl VideoMeta {
     /// Smallest shape that still describes something renderable.
-    pub fn has_dimensions(self) -> bool {
+    pub fn has_dimensions(&self) -> bool {
         self.width > 0 && self.height > 0
     }
+}
+
+/// Reads metadata without starting a process, for containers that have a
+/// compiled-in parser.
+///
+/// Returns `None` when the extension is not handled in-process or the file is
+/// malformed; callers may then use [`probe`] as a fallback.
+pub fn probe_native(source: &Path) -> Option<VideoMeta> {
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)?;
+
+    match extension.as_str() {
+        "mp4" | "m4v" | "mov" | "qt" => probe_mp4(source),
+        "mkv" | "webm" => probe_matroska(source),
+        _ => None,
+    }
+}
+
+/// Whether [`probe_native`] has a parser for this file's extension.
+pub fn has_native_probe(source: &Path) -> bool {
+    source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "mp4" | "m4v" | "mov" | "qt" | "mkv" | "webm"
+            )
+        })
+}
+
+/// In-process metadata first, `ffprobe` only when the native parser cannot
+/// produce usable dimensions or cannot name the codec.
+pub fn probe_hybrid(ffprobe: &Path, ffprobe_available: bool, source: &Path) -> Option<VideoMeta> {
+    let native = probe_native(source).filter(|meta| meta.has_dimensions());
+
+    // Without a codec the result cannot be checked against
+    // `SUPPORTED_VIDEO_CODECS`, so ask FFprobe when it is installed.
+    let conclusive = native
+        .as_ref()
+        .is_some_and(|meta| meta.codec.is_some() || !ffprobe_available);
+    if conclusive {
+        return native;
+    }
+
+    if ffprobe_available && let Some(meta) = probe(ffprobe, source) {
+        return Some(meta);
+    }
+
+    native
+}
+
+/// Largest `moov` box loaded into memory. A real one is a few hundred kilobytes
+/// even for hours of video; anything larger is treated as unreadable.
+const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads the `moov` box of an ISO BMFF file without touching the media payload.
+///
+/// `mp4parse::read_mp4` skips boxes by reading through them, which would read
+/// the whole movie a second time just to find metadata at the end. Seeking over
+/// top-level boxes avoids that and lets the indexer hash the file only once.
+fn read_moov_box(source: &Path) -> Option<Vec<u8>> {
+    let mut file = File::open(source).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut position = 0_u64;
+
+    while position + 8 <= length {
+        file.seek(SeekFrom::Start(position)).ok()?;
+        let mut header = [0_u8; 8];
+        file.read_exact(&mut header).ok()?;
+
+        let short_size = u32::from_be_bytes(header[..4].try_into().ok()?);
+        let (size, header_len) = match short_size {
+            // A zero size means "up to the end of the file".
+            0 => (length - position, 8),
+            1 => {
+                let mut large = [0_u8; 8];
+                file.read_exact(&mut large).ok()?;
+                (u64::from_be_bytes(large), 16)
+            }
+            size => (u64::from(size), 8),
+        };
+
+        if size < header_len || size > length - position {
+            return None;
+        }
+
+        if &header[4..8] == b"moov" {
+            if size > MAX_MOOV_BYTES {
+                return None;
+            }
+
+            let mut bytes = vec![0_u8; usize::try_from(size).ok()?];
+            file.seek(SeekFrom::Start(position)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            return Some(bytes);
+        }
+
+        position += size;
+    }
+
+    None
+}
+
+fn probe_mp4(source: &Path) -> Option<VideoMeta> {
+    let box_bytes = read_moov_box(source)?;
+    let context = mp4parse::read_mp4(&mut Cursor::new(box_bytes)).ok()?;
+
+    let track = context
+        .tracks
+        .iter()
+        .find(|track| track.track_type == mp4parse::TrackType::Video)?;
+
+    let sample = track
+        .stsd
+        .as_ref()?
+        .descriptions
+        .iter()
+        .find_map(|entry| match entry {
+            SampleEntry::Video(sample) => Some(sample),
+            _ => None,
+        })?;
+
+    let mut width = i64::from(sample.width);
+    let mut height = i64::from(sample.height);
+
+    // A phone video stores landscape frames plus a 90°/270° matrix; preview
+    // and transcode display it upright, so metadata must match.
+    if let Some(header) = &track.tkhd
+        && is_quarter_turn(&header.matrix)
+    {
+        std::mem::swap(&mut width, &mut height);
+    }
+
+    let timescale = track
+        .timescale
+        .map(|value| value.0)
+        .filter(|value| *value > 0);
+    let duration_sec = track
+        .duration
+        .zip(timescale)
+        .map(|(duration, timescale)| duration.0 as f64 / timescale as f64)
+        .filter(|duration| duration.is_finite() && *duration > 0.0);
+
+    let frame_count = track
+        .stts
+        .as_ref()
+        .map(|stts| {
+            stts.samples
+                .iter()
+                .map(|sample| u64::from(sample.sample_count))
+                .sum::<u64>()
+        })
+        .filter(|count| *count > 0)
+        .and_then(|count| i64::try_from(count).ok());
+
+    let framerate = duration_sec
+        .zip(frame_count)
+        .map(|(duration, frames)| frames as f64 / duration)
+        .or_else(|| {
+            // A constant-rate stream can be measured from one sample delta.
+            track
+                .stts
+                .as_ref()
+                .and_then(|stts| stts.samples.iter().find(|sample| sample.sample_delta > 0))
+                .zip(timescale)
+                .map(|(sample, timescale)| timescale as f64 / f64::from(sample.sample_delta))
+        })
+        .filter(|rate| rate.is_finite() && *rate > 0.0);
+
+    Some(VideoMeta {
+        width,
+        height,
+        duration_sec,
+        framerate,
+        frame_count,
+        codec: sample_codec(sample.codec_type),
+    })
+}
+
+fn probe_matroska(source: &Path) -> Option<VideoMeta> {
+    let file = File::open(source).ok()?;
+    let parsed = matroska::Matroska::open(BufReader::new(file)).ok()?;
+
+    let track = parsed
+        .tracks
+        .iter()
+        .find(|track| track.tracktype == matroska::Tracktype::Video)?;
+
+    let video = match &track.settings {
+        MatroskaSettings::Video(video) => video,
+        _ => return None,
+    };
+
+    let width = i64::try_from(video.display_width.unwrap_or(video.pixel_width)).ok()?;
+    let height = i64::try_from(video.display_height.unwrap_or(video.pixel_height)).ok()?;
+
+    let duration_sec = parsed
+        .info
+        .duration
+        .map(|duration| duration.as_secs_f64())
+        .filter(|duration| duration.is_finite() && *duration > 0.0);
+
+    let framerate = track
+        .default_duration
+        .map(|duration| 1.0 / duration.as_secs_f64())
+        .filter(|rate| rate.is_finite() && *rate > 0.0);
+
+    // Matroska does not store a frame count; duration and frame duration only
+    // provide an estimate.
+    let frame_count = duration_sec
+        .zip(framerate)
+        .map(|(duration, rate)| (duration * rate).round() as i64)
+        .filter(|count| *count > 0);
+
+    Some(VideoMeta {
+        width,
+        height,
+        duration_sec,
+        framerate,
+        frame_count,
+        codec: matroska_codec(&track.codec_id),
+    })
+}
+
+/// Whether a 16.16 fixed-point transform rotates by a quarter turn.
+fn is_quarter_turn(matrix: &mp4parse::Matrix) -> bool {
+    let a = f64::from(matrix.a) / 65_536.0;
+    let b = f64::from(matrix.b) / 65_536.0;
+    let degrees = b.atan2(a).to_degrees().rem_euclid(360.0);
+
+    (degrees.round() as i64) % 180 == 90
+}
+
+/// Canonical name for the codecs `mp4parse` recognizes.
+fn sample_codec(codec: CodecType) -> Option<String> {
+    let canonical = match codec {
+        CodecType::H264 => "h264",
+        CodecType::MP4V => "mpeg4",
+        CodecType::AV1 => "av1",
+        CodecType::VP9 => "vp9",
+        CodecType::VP8 => "vp8",
+        CodecType::H263 => "h263",
+        _ => return None,
+    };
+
+    Some(canonical.to_string())
+}
+
+/// Canonical name for a Matroska `CodecID` such as `V_MPEG4/ISO/AVC`.
+fn matroska_codec(codec_id: &str) -> Option<String> {
+    let canonical = match codec_id.to_ascii_lowercase().as_str() {
+        "v_mpeg4/iso/avc" | "v_mpeg4/avc" => "h264",
+        "v_mpegh/iso/hevc" | "v_mpegh/hevc" => "h265",
+        "v_av1" => "av1",
+        "v_vp9" => "vp9",
+        "v_vp8" => "vp8",
+        "v_mpeg4/iso/asp" | "v_mpeg4/iso/sp" | "v_mpeg4/asp" => "mpeg4",
+        "v_mpeg2" => "mpeg2",
+        "v_theora" => "theora",
+        "v_mjpeg" => "mjpeg",
+        "v_h263" => "h263",
+        "v_flv1" => "flv1",
+        "v_prores" => "prores",
+        "v_uncompressed" => "rawvideo",
+        _ => return None,
+    };
+
+    Some(canonical.to_string())
 }
 
 /// Reads width, height, duration, framerate and frame count from a video or
@@ -106,12 +389,21 @@ pub fn parse_probe(json: &[u8]) -> Option<VideoMeta> {
                 .filter(|count| *count > 0)
         });
 
+    // Only names the support lists know are stored; an exotic codec is left
+    // unknown so it is never rejected by mistake.
+    let codec = stream
+        .get("codec_name")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::config::support::canonical_codec)
+        .map(str::to_string);
+
     Some(VideoMeta {
         width,
         height,
         duration_sec,
         framerate,
         frame_count,
+        codec,
     })
 }
 

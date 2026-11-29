@@ -374,12 +374,14 @@ async fn run_transcode_job<F>(
     job.finish();
 }
 
+/// Pending notification that the shared job has produced more data.
+type WaitFuture = Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send>>;
+
 /// Byte stream for one HTTP client, replaying a shared job from `offset`.
 pub struct HubTranscodeStream {
     job: Arc<ActiveTranscode>,
     offset: usize,
-    wait_fut:
-        Option<Pin<Box<dyn Future<Output = Result<(), watch::error::RecvError>> + Send>>>,
+    wait_fut: Option<WaitFuture>,
 }
 
 enum Action {
@@ -431,9 +433,8 @@ impl Stream for HubTranscodeStream {
                             // waiting for a notification that already happened.
                             continue;
                         }
-                        self.wait_fut = Some(Box::pin(async move {
-                            rx.changed().await.map(|_| ())
-                        }));
+                        self.wait_fut =
+                            Some(Box::pin(async move { rx.changed().await.map(|_| ()) }));
                     }
 
                     match self.wait_fut.as_mut().unwrap().as_mut().poll(cx) {

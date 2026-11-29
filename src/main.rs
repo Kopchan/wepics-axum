@@ -11,6 +11,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState::connect(cfg.clone()).await?;
     state.capabilities.report();
+    cfg.support.report();
 
     // Готовим сжатые копии фронтенда до открытия портов: первый посетитель
     // должен получить `.br`/`.gz` уже с диска.

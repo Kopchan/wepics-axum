@@ -1,5 +1,6 @@
 //! `GET|POST /api/v1/album/{hash}/index` — manual indexing and SSE progress.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -12,6 +13,7 @@ use crate::common::{
     app, create_dir_link, ffmpeg_available, insert_album, link, parse_v1, root_album_id, send,
     send_with, set_indexed_at, setup, wait_for_indexed, wait_for_media_count, write_sample_video,
 };
+use wepics_axum::config::support::MediaSupport;
 use wepics_axum::models::{Album, Media, MediaType};
 
 #[tokio::test]
@@ -722,6 +724,120 @@ async fn indexing_stores_video_timing_metadata() {
     assert_eq!(item["type"], "video");
     assert_eq!(item["framerate"], 25.0);
     assert_eq!(item["frameCount"], frame_count);
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn mp4_videos_are_indexed_without_ffprobe() {
+    let (dir, state) = setup().await;
+
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let root_id = root_album_id(&state).await;
+    let source = state.config.media_dir.join("native.mp4");
+    if !write_sample_video(&source, 320, 240, 2) {
+        return;
+    }
+
+    // The built-in MP4 parser must be enough: FFprobe is deliberately absent.
+    let mut state = state;
+    state.capabilities.ffprobe = false;
+
+    set_indexed_at(&state, root_id, None).await;
+    let app = app(state.clone());
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    let (status, _, _) = send(&app, "/api/v1/album/root/index?force").await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_indexed(&state, root_id, since).await;
+
+    let row: (String, i64, i64, Option<f64>, Option<f64>) = sqlx::query_as(
+        "SELECT \"type\", width, height, duration_sec, framerate FROM media \
+         WHERE name = 'native.mp4'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+
+    assert_eq!(row.0, "video");
+    assert_eq!((row.1, row.2), (320, 240));
+    assert!(row.3.is_some_and(|duration| (duration - 2.0).abs() < 0.3));
+    assert!(row.4.is_some_and(|rate| (rate - 25.0).abs() < 0.1));
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn mkv_videos_are_indexed_without_ffprobe() {
+    let (dir, state) = setup().await;
+
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let root_id = root_album_id(&state).await;
+    let source = state.config.media_dir.join("native.mkv");
+    if !write_sample_video(&source, 256, 144, 2) {
+        return;
+    }
+
+    let mut state = state;
+    state.capabilities.ffprobe = false;
+
+    set_indexed_at(&state, root_id, None).await;
+    let app = app(state.clone());
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    let (status, _, _) = send(&app, "/api/v1/album/root/index?force").await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_indexed(&state, root_id, since).await;
+
+    let row: (String, i64, i64, Option<f64>) = sqlx::query_as(
+        "SELECT \"type\", width, height, duration_sec FROM media WHERE name = 'native.mkv'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+
+    assert_eq!(row.0, "video");
+    assert_eq!((row.1, row.2), (256, 144));
+    assert!(row.3.is_some_and(|duration| (duration - 2.0).abs() < 0.3));
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn videos_with_a_disallowed_codec_are_not_indexed() {
+    let (dir, mut state) = setup().await;
+
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let root_id = root_album_id(&state).await;
+    let source = state.config.media_dir.join("h264.mp4");
+    if !write_sample_video(&source, 320, 240, 1) {
+        return;
+    }
+
+    // Only VP9 is accepted, so an H.264 sample must be skipped even though its
+    // metadata is perfectly readable.
+    Arc::make_mut(&mut state.config).support =
+        MediaSupport::parse(None, None, None, None, None, Some("vp9"));
+
+    set_indexed_at(&state, root_id, None).await;
+    let app = app(state.clone());
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    let (status, _, _) = send(&app, "/api/v1/album/root/index?force").await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_indexed(&state, root_id, since).await;
+
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE name = 'h264.mp4'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "a video with an excluded codec is not stored");
 
     drop(dir);
 }

@@ -61,7 +61,7 @@ pub async fn get_transcode(
     if !state.capabilities.ffmpeg {
         return Ok(original_redirect(&album_hash, &media_hash, &query, exp));
     }
-    
+
     let variant_dir = state
         .config
         .transcode_dir()
@@ -88,12 +88,11 @@ pub async fn get_transcode(
 
     // 2. Иначе запускаем/подключаемся к общему процессу в TranscodeHub
     let ffmpeg_bin = state.config.ffmpeg_bin.clone();
-    let stream = state.transcode_hub().subscribe(
-        cache_key,
-        variant_dir,
-        cached_path,
-        move || spawn_transcode(&ffmpeg_bin, &source, direction, size),
-    );
+    let stream = state
+        .transcode_hub()
+        .subscribe(cache_key, variant_dir, cached_path, move || {
+            spawn_transcode(&ffmpeg_bin, &source, direction, size)
+        });
 
     Response::builder()
         .status(StatusCode::OK)

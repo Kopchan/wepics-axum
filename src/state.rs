@@ -9,8 +9,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use crate::config::AppConfig;
 use crate::config::tools::Capabilities;
 use crate::helpers::secure_link;
-use crate::hubs::{IndexHub, ThumbHub, TranscodeHub};
 use crate::hubs::sync_tracker::{SyncGuard, SyncTracker};
+use crate::hubs::{IndexHub, ThumbHub, TranscodeHub};
 use crate::models::{Album, Media, ROOT_ALBUM_HASH};
 
 /// Shared application state, cloned into every handler by axum.
