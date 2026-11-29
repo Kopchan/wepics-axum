@@ -1,2 +1,53 @@
-User-agent: *
+User-agent: TelegramBot
 Allow: /
+
+User-agent: vkShare
+Allow: /
+
+User-agent: facebookexternalhit
+Allow: /
+
+User-agent: FacebookBot
+Allow: /
+
+User-agent: Meta-ExternalFetcher
+Allow: /
+
+User-agent: Twitterbot
+Allow: /
+
+User-agent: LinkedInBot
+Allow: /
+
+User-agent: Pinterestbot
+Allow: /
+
+User-agent: TikTokSpider
+Allow: /
+
+User-agent: Discordbot
+Allow: /
+
+User-agent: Slackbot
+Allow: /
+
+User-agent: SlackLinkExpandingBot
+Allow: /
+
+User-agent: Applebot
+Allow: /
+
+User-agent: Google-Agent
+Allow: /
+
+User-agent: WhatsApp
+Allow: /
+
+User-agent: Viber
+Allow: /
+
+User-agent: SkypeSpider
+Allow: /
+
+User-agent: *
+Disallow: /
