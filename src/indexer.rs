@@ -8,12 +8,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+use crate::config::AppConfig;
+use crate::config::support::MediaSupport;
 use crate::helpers::hashes;
 use crate::hubs::indexer::{IndexEvent, IndexHub, IndexPhase};
 use crate::models::{Album, MediaType, natural_sort_key};
@@ -308,7 +311,7 @@ async fn sync_one(
     let entries = read_sorted_entries(&dir)
         .await
         .map_err(|err| step("read album directory", err))?;
-    let (dirs, media) = classify_entries(entries, &album.path).await;
+    let (dirs, media) = classify_entries(entries, &album.path, &state.config.support).await;
 
     // Directories are fully discovered by the listing pass, so count them as
     // done right away; only the (potentially long) metadata/insert phase is
@@ -438,7 +441,7 @@ async fn sync_one(
             },
             None => {
                 let probed =
-                    match probe_file(entry, &state.config.ffprobe_bin, state.capabilities.ffprobe)
+                    match probe_file(entry, Arc::clone(&state.config), state.capabilities.ffprobe)
                         .await
                     {
                         Ok(Some(probed)) => probed,
@@ -726,7 +729,8 @@ async fn sync_tree(state: &AppState, album: &Album, progress: &mut Progress) -> 
     };
 
     let canonical = tokio::fs::canonicalize(&dir).await?;
-    let (files_total, dirs_total) = count_tree(&dir, album, progress).await?;
+    let (files_total, dirs_total) =
+        count_tree(&dir, album, progress, &state.config.support).await?;
     progress.files_total = files_total;
     progress.dirs_total = dirs_total;
     progress.publish(album, IndexPhase::Scanning, false, None);
@@ -811,6 +815,7 @@ async fn count_tree(
     dir: &Path,
     album: &Album,
     progress: &mut Progress,
+    support: &MediaSupport,
 ) -> std::io::Result<(u64, u64)> {
     let mut stack = vec![dir.to_path_buf()];
     let mut visited = HashSet::new();
@@ -858,7 +863,7 @@ async fn count_tree(
                 }
                 dirs += 1;
                 stack.push(path);
-            } else if metadata.is_file() && media_type_for(&path).is_some() {
+            } else if metadata.is_file() && support.classify(&path).is_some() {
                 files += 1;
             }
 
@@ -970,13 +975,17 @@ fn known_file(
     date: DateTime<Utc>,
     ffprobe_available: bool,
 ) -> Option<KnownFile> {
+    // Timing columns can be refilled by either FFprobe or the built-in parser.
+    let timing_available =
+        ffprobe_available || crate::helpers::video::has_native_probe(&entry.path);
+
     if let Some(media) = existing_by_name.get(entry.name.as_str()) {
         if media.hash_version == MEDIA_HASH_VERSION
             && media.size == size
             && same_mtime(media.date, date)
             && !needs_metadata_backfill(
                 entry.media_type,
-                ffprobe_available,
+                timing_available,
                 media.width,
                 media.height,
                 media.duration_sec,
@@ -1002,7 +1011,7 @@ fn known_file(
         && same_mtime(dup.date, date)
         && !needs_metadata_backfill(
             entry.media_type,
-            ffprobe_available,
+            timing_available,
             dup.width,
             dup.height,
             dup.duration_sec,
@@ -1026,11 +1035,12 @@ fn known_file(
 /// and timing left empty. Such a file is re-read once so the new columns are
 /// filled in by the next scan instead of staying NULL forever.
 ///
-/// When FFprobe itself is missing, animations are indexed from their image
-/// header, so demanding timing data would force a re-read on every scan.
+/// When neither FFprobe nor a built-in parser can read timing for the
+/// container, animations are indexed from their image header, so demanding
+/// timing data would force a re-read on every scan.
 fn needs_metadata_backfill(
     media_type: MediaType,
-    ffprobe_available: bool,
+    timing_available: bool,
     width: i64,
     height: i64,
     duration_sec: Option<f64>,
@@ -1040,7 +1050,7 @@ fn needs_metadata_backfill(
         return matches!(media_type, MediaType::Video | MediaType::Animated);
     }
 
-    ffprobe_available
+    timing_available
         && matches!(media_type, MediaType::Video | MediaType::Animated)
         && (duration_sec.is_none() || framerate.is_none())
 }
@@ -1099,6 +1109,7 @@ async fn read_sorted_entries(dir: &Path) -> std::io::Result<Vec<tokio::fs::DirEn
 async fn classify_entries(
     entries: Vec<tokio::fs::DirEntry>,
     album_path: &str,
+    support: &MediaSupport,
 ) -> (Vec<ScannedDir>, Vec<MediaEntry>) {
     let mut dirs = Vec::new();
     let mut media = Vec::new();
@@ -1158,7 +1169,7 @@ async fn classify_entries(
             continue;
         }
 
-        let Some(media_type) = media_type_for(&path) else {
+        let Some(media_type) = support.classify(&path) else {
             continue;
         };
         media.push(MediaEntry {
@@ -1180,13 +1191,15 @@ fn join_path(parent: &str, name: &str) -> String {
 }
 
 /// Metadata read from a file during indexing.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct ProbedMetadata {
     width: i64,
     height: i64,
     duration_sec: Option<f64>,
     framerate: Option<f64>,
     frame_count: Option<i64>,
+    /// Canonical codec name, when a parser can name it.
+    codec: Option<String>,
 }
 
 /// A file whose metadata was read and whose content was hashed.
@@ -1197,22 +1210,29 @@ struct ProbedFile {
 
 /// Reads media metadata and hashes the file in one blocking pass.
 ///
-/// Still images and vectors use a lightweight header parser; videos and
-/// animations go through `ffprobe`, with an image-header fallback for animated
-/// files when FFprobe is unavailable. Videos and animations without readable
-/// dimensions are refused before the content is hashed: there is no point in
-/// reading a large file just to store an unusable row.
+/// Still images and vectors use a lightweight header parser. Videos and
+/// animations are read in-process for MP4/M4V/MOV/MKV/WebM, with FFprobe as a
+/// fallback for other containers and for codecs the built-in parsers cannot
+/// name. Videos and animations without readable dimensions, or with a codec
+/// excluded by `SUPPORTED_VIDEO_CODECS`, are refused before the content is
+/// hashed: there is no point in reading a large file just to store an
+/// unusable row.
 async fn probe_file(
     entry: &MediaEntry,
-    ffprobe: &Path,
+    config: Arc<AppConfig>,
     ffprobe_available: bool,
 ) -> std::io::Result<Option<ProbedFile>> {
     let path = entry.path.clone();
     let media_type = entry.media_type;
-    let ffprobe = ffprobe.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let metadata = probe_metadata(&path, media_type, &ffprobe, ffprobe_available);
+        let metadata = probe_metadata(&path, media_type, &config.ffprobe_bin, ffprobe_available);
         if needs_video_metadata(media_type) && (metadata.width <= 0 || metadata.height <= 0) {
+            return Ok(None);
+        }
+
+        if let Some(codec) = metadata.codec.as_deref()
+            && !config.support.supports_codec(codec)
+        {
             return Ok(None);
         }
 
@@ -1236,13 +1256,12 @@ fn probe_metadata(
     ffprobe: &Path,
     ffprobe_available: bool,
 ) -> ProbedMetadata {
-    // FFprobe understands every video container the indexer accepts, plus GIF
-    // and APNG. It also reports duration and frame rate, which header parsers
-    // cannot provide. Without the binary, videos cannot be indexed at all;
-    // animations fall through to their image header so they remain visible.
+    // MP4/M4V/MOV and MKV/WebM are parsed in-process; FFprobe covers other
+    // containers, GIF/APNG timing, and codecs the built-in parsers cannot
+    // name. Without either parser, videos cannot be indexed, while animations
+    // fall through to their image header so they remain visible.
     if matches!(media_type, MediaType::Video | MediaType::Animated)
-        && ffprobe_available
-        && let Some(meta) = crate::helpers::video::probe(ffprobe, path)
+        && let Some(meta) = crate::helpers::video::probe_hybrid(ffprobe, ffprobe_available, path)
     {
         let mut metadata = ProbedMetadata {
             width: meta.width,
@@ -1250,6 +1269,7 @@ fn probe_metadata(
             duration_sec: meta.duration_sec,
             framerate: meta.framerate,
             frame_count: meta.frame_count,
+            codec: meta.codec,
         };
 
         // Some containers omit the stream dimensions; the image header still
@@ -1304,22 +1324,11 @@ fn vips_dimensions(path: &Path) -> Option<(i64, i64)> {
     Some((i64::from(image.width()), i64::from(image.height())))
 }
 
-/// Maps a file extension to the media type stored in SQLite.
+/// Maps a file extension to the media type stored in SQLite using the built-in
+/// defaults. The indexer itself uses [`MediaSupport::classify`] so configured
+/// lists apply; this wrapper keeps tests and callers on the default policy.
 pub fn media_type_for(path: &Path) -> Option<MediaType> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-
-    match extension.as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif" => {
-            Some(MediaType::Image)
-        }
-        "gif" | "apng" => Some(MediaType::Animated),
-        "svg" => Some(MediaType::Vector),
-        "mp4" | "m4v" | "mkv" | "mov" | "webm" | "avi" | "mpg" | "mpeg" | "wmv" | "flv" => {
-            Some(MediaType::Video)
-        }
-        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma" => Some(MediaType::Audio),
-        _ => None,
-    }
+    MediaSupport::default().classify(path)
 }
 
 type IndexResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

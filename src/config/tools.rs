@@ -8,8 +8,11 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use serde::Serialize;
+
 /// Which optional pieces of the media pipeline are usable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Capabilities {
     /// libvips loaded and initialized; image previews can be rendered.
     pub vips: bool,
@@ -64,7 +67,10 @@ impl Capabilities {
             );
         }
         if !self.ffprobe {
-            eprintln!("Warning:  ffprobe is missing; video files are not indexed.");
+            eprintln!(
+                "Warning:  ffprobe is missing; MP4/MKV/WebM metadata is read in-process, \
+                 other video containers are skipped."
+            );
         }
     }
 }

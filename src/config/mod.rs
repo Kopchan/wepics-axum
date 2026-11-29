@@ -14,7 +14,7 @@
 //! data/media              MEDIA_DIR
 //! data/cache              CACHE_DIR (previews + compressed frontend)
 //! data/cache/public       precompressed static files (.br / .gz)
-//! data/cache/frames       extracted video/animation frames (lossless PNG)
+//! data/cache/frames/v1    extracted video/animation frames (lossless PNG)
 //! data/database/wepics.db DATABASE_FILE
 //! data/cert/cert.pem      TLS_CERT, generated when missing
 //! data/cert/key.pem       TLS_KEY,  generated when missing
@@ -35,17 +35,30 @@
 //! | `BIND_ATTEMPTS` | ports to probe when the configured one is busy | `100` |
 //! | `FFMPEG_BIN` | `ffmpeg` executable used for frames/transcodes | `ffmpeg` from `PATH` |
 //! | `FFPROBE_BIN` | `ffprobe` executable used for video metadata | `ffprobe` from `PATH` |
+//! | `SUPPORTED_IMAGE_EXTENSIONS` | still images to index, comma-separated | `jpg,jpeg,png,webp,bmp,tif,tiff,heic,heif,avif` |
+//! | `SUPPORTED_ANIMATION_EXTENSIONS` | animated images to index | `gif,apng` |
+//! | `SUPPORTED_VECTOR_EXTENSIONS` | vector images to index | `svg` |
+//! | `SUPPORTED_AUDIO_EXTENSIONS` | audio files to index | `mp3,flac,wav,ogg,m4a,aac,opus,wma` |
+//! | `SUPPORTED_VIDEO_CONTAINERS` | video containers to index | `mp4,m4v,mkv,mov,webm,avi,mpg,mpeg,wmv,flv` |
+//! | `SUPPORTED_VIDEO_CODECS` | video codecs to index | `h264,h265,av1,vp9,vp8,mpeg4,mpeg2,theora,vc1,prores,dnxhd,mjpeg,h263,dv,flv1,rawvideo` |
+//!
+//! Media lists are comma-separated; unknown codecs are ignored and an empty
+//! result restores the default. See [`support`] for the exact rules and for
+//! the parser matrix exposed by `GET /api/v1/capabilities`.
 //!
 //! Relative `DATA_DIR` and `PUBLIC_DIR` defaults live beside the executable
 //! in an installed build, and in the working directory during development.
 
 pub mod port;
+pub mod support;
 pub mod tls;
 pub mod tools;
 pub mod vips;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+
+use support::MediaSupport;
 
 /// Root for everything the server writes when `DATA_DIR` is not set.
 ///
@@ -91,6 +104,8 @@ pub struct AppConfig {
     pub ffmpeg_bin: PathBuf,
     /// `ffprobe` executable used to read video/animation metadata.
     pub ffprobe_bin: PathBuf,
+    /// Extension/container/codec allow-lists used by the indexer.
+    pub support: MediaSupport,
 }
 
 impl AppConfig {
@@ -112,6 +127,7 @@ impl AppConfig {
             bind_attempts: DEFAULT_BIND_ATTEMPTS,
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             ffprobe_bin: PathBuf::from("ffprobe"),
+            support: MediaSupport::default(),
             data_dir,
         }
     }
@@ -127,6 +143,21 @@ impl AppConfig {
         let defaults = Self::defaults();
         let base = base_dir();
         let data_dir = env_path("DATA_DIR").unwrap_or_else(|| base.join(DEFAULT_DATA_DIR));
+
+        let image_extensions = env_string("SUPPORTED_IMAGE_EXTENSIONS");
+        let animation_extensions = env_string("SUPPORTED_ANIMATION_EXTENSIONS");
+        let vector_extensions = env_string("SUPPORTED_VECTOR_EXTENSIONS");
+        let audio_extensions = env_string("SUPPORTED_AUDIO_EXTENSIONS");
+        let video_containers = env_string("SUPPORTED_VIDEO_CONTAINERS");
+        let video_codecs = env_string("SUPPORTED_VIDEO_CODECS");
+        let support = MediaSupport::parse(
+            image_extensions.as_deref(),
+            animation_extensions.as_deref(),
+            vector_extensions.as_deref(),
+            audio_extensions.as_deref(),
+            video_containers.as_deref(),
+            video_codecs.as_deref(),
+        );
 
         Ok(Self {
             database_url: env_string("DATABASE_URL"),
@@ -145,6 +176,7 @@ impl AppConfig {
             bind_attempts: env_number("BIND_ATTEMPTS").unwrap_or(defaults.bind_attempts),
             ffmpeg_bin: env_path("FFMPEG_BIN").unwrap_or(defaults.ffmpeg_bin),
             ffprobe_bin: env_path("FFPROBE_BIN").unwrap_or(defaults.ffprobe_bin),
+            support,
             data_dir,
         })
     }
@@ -270,7 +302,10 @@ mod tests {
             config.compressed_public_dir(),
             root.join("cache").join("public")
         );
-        assert_eq!(config.frames_dir(), root.join("cache").join("frames"));
+        assert_eq!(
+            config.frames_dir(),
+            root.join("cache").join("frames").join("v1")
+        );
         assert_eq!(
             config.default_tls_cert(),
             root.join("cert").join("cert.pem")
