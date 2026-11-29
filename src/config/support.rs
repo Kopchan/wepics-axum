@@ -163,16 +163,26 @@ impl MediaSupport {
     /// One-line summary printed at startup.
     pub fn report(&self) {
         println!(
-            "Media:    images [{}]; animations [{}]; video [{}]; codecs [{}]",
+            concat!(
+                "Support:\n",
+                "  images:     {}\n",
+                "  vectors:    {}\n",
+                "  animations: {}\n",
+                "  containers: {}\n",
+                "  vcodecs:    {}\n",
+                "  audios:     {}",
+            ),
             self.images.join(","),
+            self.vectors.join(","),
             self.animations.join(","),
             self.video_containers.join(","),
-            self.video_codecs.join(",")
+            self.video_codecs.join(","),
+            self.audio.join(","),
         );
 
         for codec in &self.ignored_codecs {
             eprintln!(
-                "Warning:  ignoring unsupported video codec `{codec}` in \
+                "WARN:    ignoring unsupported video codec `{codec}` in \
                  SUPPORTED_VIDEO_CODECS"
             );
         }
