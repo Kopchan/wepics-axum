@@ -907,9 +907,8 @@ async fn animated_webp_is_classified_by_content_and_can_be_skipped() {
         return;
     }
 
-    // `webp` is allowed in both roles, so the header decides per file.
-    Arc::make_mut(&mut state.config).support =
-        MediaSupport::parse(Some("webp"), Some("webp"), None, None, None, None);
+    // By default `webp` is allowed in both roles, so the header decides per
+    // file: the animation is indexed, not skipped.
     index_root(&state, root_id).await;
 
     let rows: Vec<(String, String)> =
@@ -928,8 +927,7 @@ async fn animated_webp_is_classified_by_content_and_can_be_skipped() {
     // Skipping animations must not remove the still image with the same
     // extension.
     Arc::make_mut(&mut state.config).support =
-        MediaSupport::parse(Some("webp"), Some("webp"), None, None, None, None)
-            .with_extra(None, Some("webp"));
+        MediaSupport::default().with_extra(None, Some("webp"));
     index_root(&state, root_id).await;
 
     let rows: Vec<(String, String)> =
