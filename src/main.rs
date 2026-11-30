@@ -10,8 +10,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Arc::new(AppConfig::from_env()?);
 
     let state = AppState::connect(cfg.clone()).await?;
-    state.capabilities.report();
-    cfg.support.report();
+    state.capabilities.report(&cfg.disabled_tools);
+    cfg.support
+        .report(state.capabilities, cfg.transcode_enabled);
 
     // Готовим сжатые копии фронтенда до открытия портов: первый посетитель
     // должен получить `.br`/`.gz` уже с диска.

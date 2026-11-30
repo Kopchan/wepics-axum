@@ -447,7 +447,7 @@ async fn sync_one(
                         Ok(Some(probed)) => probed,
                         Ok(None) => {
                             eprintln!(
-                                "skipping `{}`: no readable video/animation dimensions",
+                                "skipping `{}`: no readable video/animation stream",
                                 entry.path.display()
                             );
                             progress.file_done();
@@ -863,7 +863,7 @@ async fn count_tree(
                 }
                 dirs += 1;
                 stack.push(path);
-            } else if metadata.is_file() && support.classify(&path).is_some() {
+            } else if metadata.is_file() && classify_path(&path, support).await.is_some() {
                 files += 1;
             }
 
@@ -1169,7 +1169,7 @@ async fn classify_entries(
             continue;
         }
 
-        let Some(media_type) = support.classify(&path) else {
+        let Some(media_type) = classify_path(&path, support).await else {
             continue;
         };
         media.push(MediaEntry {
@@ -1180,6 +1180,65 @@ async fn classify_entries(
     }
 
     (dirs, media)
+}
+
+/// Extension-based classification, refined by the file header only for the
+/// opt-in cases where the bytes matter (animated WebP/AVIF, audio-only MKV).
+async fn classify_path(path: &Path, support: &MediaSupport) -> Option<MediaType> {
+    let extension = path.extension().and_then(|value| value.to_str())?;
+    if !support.needs_content_classification(path) {
+        return support.classify_extension(extension);
+    }
+
+    let display = path.display().to_string();
+    let path = path.to_path_buf();
+    let extension = extension.to_ascii_lowercase();
+    let support = support.clone();
+
+    tokio::task::spawn_blocking(move || classify_content(&path, &extension, &support))
+        .await
+        .unwrap_or_else(|err| {
+            eprintln!("ERR: cannot classify `{display}`: {err}");
+            None
+        })
+}
+
+/// Reads a container header to choose between the two meanings of one
+/// extension.
+///
+/// * `mkv`/`webm` can be a video or an audio-only file with cover art.
+/// * `avif`/`webp` can be a still image or an animation.
+///
+/// Falls back to the configured extension lists when the header cannot be
+/// read, so a malformed file is not silently accepted as the wrong kind.
+fn classify_content(path: &Path, extension: &str, support: &MediaSupport) -> Option<MediaType> {
+    if support.is_audio_container(extension) {
+        match crate::helpers::video::native_has_video(path) {
+            // A real video track wins when the container is also allowed as
+            // video; otherwise it is still accepted as audio.
+            Some(true) if support.is_video_container(extension) => {
+                return Some(MediaType::Video);
+            }
+            Some(false) => return Some(MediaType::Audio),
+            _ => {}
+        }
+    }
+
+    if (support.is_image(extension) || support.is_animation(extension))
+        && let Some(animated) = crate::helpers::animation::detect(path, extension)
+    {
+        if animated {
+            if support.skips_animated(extension) {
+                return None;
+            }
+            return Some(MediaType::Animated);
+        }
+        if support.is_image(extension) {
+            return Some(MediaType::Image);
+        }
+    }
+
+    support.classify_extension(extension)
 }
 
 fn join_path(parent: &str, name: &str) -> String {
@@ -1200,6 +1259,8 @@ struct ProbedMetadata {
     frame_count: Option<i64>,
     /// Canonical codec name, when a parser can name it.
     codec: Option<String>,
+    /// `false` when the only video stream was cover art.
+    has_video_stream: bool,
 }
 
 /// A file whose metadata was read and whose content was hashed.
@@ -1226,8 +1287,17 @@ async fn probe_file(
     let media_type = entry.media_type;
     tokio::task::spawn_blocking(move || {
         let metadata = probe_metadata(&path, media_type, &config.ffprobe_bin, ffprobe_available);
-        if needs_video_metadata(media_type) && (metadata.width <= 0 || metadata.height <= 0) {
-            return Ok(None);
+        if needs_video_metadata(media_type) {
+            if metadata.width <= 0 || metadata.height <= 0 {
+                return Ok(None);
+            }
+            // A cover picture is not a video track: an audio-only container
+            // must not be stored as a video just because FFprobe can read the
+            // attached image. Such files only reach this point when their
+            // extension was not accepted as an audio container.
+            if media_type == MediaType::Video && !metadata.has_video_stream {
+                return Ok(None);
+            }
         }
 
         if let Some(codec) = metadata.codec.as_deref()
@@ -1270,6 +1340,7 @@ fn probe_metadata(
             framerate: meta.framerate,
             frame_count: meta.frame_count,
             codec: meta.codec,
+            has_video_stream: meta.has_video_stream,
         };
 
         // Some containers omit the stream dimensions; the image header still

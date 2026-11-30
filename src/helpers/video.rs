@@ -34,6 +34,10 @@ pub struct VideoMeta {
     pub frame_count: Option<i64>,
     /// Canonical codec name (`h264`, `h265`, `av1`, ...), when known.
     pub codec: Option<String>,
+    /// Whether the selected stream is real video. `false` means FFprobe only
+    /// found an attached cover picture, which must not make an audio-only
+    /// container look like a video.
+    pub has_video_stream: bool,
 }
 
 impl VideoMeta {
@@ -72,6 +76,61 @@ pub fn has_native_probe(source: &Path) -> bool {
                 "mp4" | "m4v" | "mov" | "qt" | "mkv" | "webm"
             )
         })
+}
+
+/// Whether a container has a real video track.
+///
+/// Used before indexing to tell an audio-only MKV/WebM (possibly carrying cover
+/// art) from a video. Cover art is an attachment in Matroska, so it does not
+/// count as a video track. Returns `None` when the extension has no in-process
+/// header parser.
+pub fn native_has_video(source: &Path) -> Option<bool> {
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)?;
+
+    match extension.as_str() {
+        "mp4" | "m4v" | "mov" | "qt" => {
+            let box_bytes = read_moov_box(source)?;
+            let context = mp4parse::read_mp4(&mut Cursor::new(box_bytes)).ok()?;
+            Some(
+                context
+                    .tracks
+                    .iter()
+                    .any(|track| track.track_type == mp4parse::TrackType::Video),
+            )
+        }
+        "mkv" | "webm" => {
+            let file = File::open(source).ok()?;
+            let parsed = matroska::Matroska::open(BufReader::new(file)).ok()?;
+            Some(matroska_video_track(&parsed).is_some())
+        }
+        _ => None,
+    }
+}
+
+/// The first real video track in a Matroska file.
+///
+/// Cover art is exposed by FFmpeg as a single-frame image track (PNG/MJPEG)
+/// with neither a frame duration nor the default flag. Such a track belongs to
+/// an audio file and must not make it look like a video.
+fn matroska_video_track(parsed: &matroska::Matroska) -> Option<&matroska::Track> {
+    parsed
+        .tracks
+        .iter()
+        .find(|track| track.tracktype == matroska::Tracktype::Video && !matroska_cover_art(track))
+}
+
+fn matroska_cover_art(track: &matroska::Track) -> bool {
+    if track.default_duration.is_some() || track.default {
+        return false;
+    }
+
+    matches!(
+        track.codec_id.to_ascii_lowercase().as_str(),
+        "v_png" | "v_mjpeg" | "v_bmp"
+    )
 }
 
 /// In-process metadata first, `ffprobe` only when the native parser cannot
@@ -220,6 +279,7 @@ fn probe_mp4(source: &Path) -> Option<VideoMeta> {
         framerate,
         frame_count,
         codec: sample_codec(sample.codec_type),
+        has_video_stream: true,
     })
 }
 
@@ -227,10 +287,7 @@ fn probe_matroska(source: &Path) -> Option<VideoMeta> {
     let file = File::open(source).ok()?;
     let parsed = matroska::Matroska::open(BufReader::new(file)).ok()?;
 
-    let track = parsed
-        .tracks
-        .iter()
-        .find(|track| track.tracktype == matroska::Tracktype::Video)?;
+    let track = matroska_video_track(&parsed)?;
 
     let video = match &track.settings {
         MatroskaSettings::Video(video) => video,
@@ -265,6 +322,7 @@ fn probe_matroska(source: &Path) -> Option<VideoMeta> {
         framerate,
         frame_count,
         codec: matroska_codec(&track.codec_id),
+        has_video_stream: true,
     })
 }
 
@@ -344,17 +402,16 @@ pub fn probe(ffprobe: &Path, source: &Path) -> Option<VideoMeta> {
 pub fn parse_probe(json: &[u8]) -> Option<VideoMeta> {
     let value: serde_json::Value = serde_json::from_slice(json).ok()?;
     let streams = value.get("streams")?.as_array()?;
-    let stream = streams
-        .iter()
-        .find(|stream| {
-            stream.get("codec_type").and_then(|kind| kind.as_str()) == Some("video")
-                && !is_attached_picture(stream)
-        })
-        .or_else(|| {
-            streams.iter().find(|stream| {
-                stream.get("codec_type").and_then(|kind| kind.as_str()) == Some("video")
-            })
-        })?;
+    let real_video = streams.iter().find(|stream| {
+        stream.get("codec_type").and_then(|kind| kind.as_str()) == Some("video")
+            && !is_attached_picture(stream)
+    });
+    let stream = real_video.or_else(|| {
+        streams
+            .iter()
+            .find(|stream| stream.get("codec_type").and_then(|kind| kind.as_str()) == Some("video"))
+    })?;
+    let has_video_stream = real_video.is_some();
 
     let mut width = integer(stream.get("width")).unwrap_or(0);
     let mut height = integer(stream.get("height")).unwrap_or(0);
@@ -404,6 +461,7 @@ pub fn parse_probe(json: &[u8]) -> Option<VideoMeta> {
         framerate,
         frame_count,
         codec,
+        has_video_stream,
     })
 }
 
@@ -706,6 +764,7 @@ mod tests {
         let meta = parse_probe(json).unwrap();
         assert_eq!((meta.width, meta.height), (1280, 720));
         assert_eq!(meta.frame_count, Some(48));
+        assert!(meta.has_video_stream);
     }
 
     #[test]
@@ -721,6 +780,10 @@ mod tests {
 
         let meta = parse_probe(json).unwrap();
         assert_eq!((meta.width, meta.height), (320, 320));
+        assert!(
+            !meta.has_video_stream,
+            "cover art alone must not look like a video"
+        );
     }
 
     #[test]

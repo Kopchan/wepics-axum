@@ -41,10 +41,14 @@
 //! | `SUPPORTED_AUDIO_EXTENSIONS` | audio files to index | `mp3,flac,wav,ogg,m4a,aac,opus,wma` |
 //! | `SUPPORTED_VIDEO_CONTAINERS` | video containers to index | `mp4,m4v,mkv,mov,webm,avi,mpg,mpeg,wmv,flv` |
 //! | `SUPPORTED_VIDEO_CODECS` | video codecs to index | `h264,h265,av1,vp9,vp8,mpeg4,mpeg2,theora,vc1,prores,dnxhd,mjpeg,h263,dv,flv1,rawvideo` |
+//! | `SUPPORTED_AUDIO_CONTAINERS` | containers accepted when they hold only audio | — |
+//! | `SKIP_ANIMATED_EXTENSIONS` | image extensions whose animated variants are skipped | — |
+//! | `DISABLED_TOOLS` | force tools off for testing degradation (`vips,ffmpeg,ffprobe`) | — |
+//! | `TRANSCODE_ENABLED` | serve streaming video previews under `/transc/v1` | `true` |
 //!
 //! Media lists are comma-separated; unknown codecs are ignored and an empty
-//! result restores the default. See [`support`] for the exact rules and for
-//! the parser matrix exposed by `GET /api/v1/capabilities`.
+//! result restores the default. See [`support`] for the exact rules and the
+//! three capability reports printed at startup.
 //!
 //! Relative `DATA_DIR` and `PUBLIC_DIR` defaults live beside the executable
 //! in an installed build, and in the working directory during development.
@@ -106,6 +110,11 @@ pub struct AppConfig {
     pub ffprobe_bin: PathBuf,
     /// Extension/container/codec allow-lists used by the indexer.
     pub support: MediaSupport,
+    /// Tools forced off by `DISABLED_TOOLS`, even when they are installed.
+    pub disabled_tools: Vec<String>,
+    /// Whether `/transc/v1` may produce streaming video previews. When false
+    /// the route answers `501 Not Implemented`.
+    pub transcode_enabled: bool,
 }
 
 impl AppConfig {
@@ -128,6 +137,8 @@ impl AppConfig {
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             ffprobe_bin: PathBuf::from("ffprobe"),
             support: MediaSupport::default(),
+            disabled_tools: Vec::new(),
+            transcode_enabled: true,
             data_dir,
         }
     }
@@ -150,6 +161,8 @@ impl AppConfig {
         let audio_extensions = env_string("SUPPORTED_AUDIO_EXTENSIONS");
         let video_containers = env_string("SUPPORTED_VIDEO_CONTAINERS");
         let video_codecs = env_string("SUPPORTED_VIDEO_CODECS");
+        let audio_containers = env_string("SUPPORTED_AUDIO_CONTAINERS");
+        let skip_animated = env_string("SKIP_ANIMATED_EXTENSIONS");
         let support = MediaSupport::parse(
             image_extensions.as_deref(),
             animation_extensions.as_deref(),
@@ -157,7 +170,8 @@ impl AppConfig {
             audio_extensions.as_deref(),
             video_containers.as_deref(),
             video_codecs.as_deref(),
-        );
+        )
+        .with_extra(audio_containers.as_deref(), skip_animated.as_deref());
 
         Ok(Self {
             database_url: env_string("DATABASE_URL"),
@@ -177,6 +191,8 @@ impl AppConfig {
             ffmpeg_bin: env_path("FFMPEG_BIN").unwrap_or(defaults.ffmpeg_bin),
             ffprobe_bin: env_path("FFPROBE_BIN").unwrap_or(defaults.ffprobe_bin),
             support,
+            disabled_tools: tool_list(env_string("DISABLED_TOOLS").as_deref()),
+            transcode_enabled: env_bool("TRANSCODE_ENABLED").unwrap_or(defaults.transcode_enabled),
             data_dir,
         })
     }
@@ -247,8 +263,55 @@ fn env_string(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Parses `DISABLED_TOOLS`. Unknown entries are ignored with a warning so a
+/// typo cannot silently disable the wrong thing.
+fn tool_list(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    raw.split(',')
+        .filter_map(|token| {
+            let token = token.trim().to_ascii_lowercase();
+            let tool = match token.as_str() {
+                "libvips" | "vips" => "vips".to_string(),
+                "ffmpeg" => "ffmpeg".to_string(),
+                "ffprobe" => "ffprobe".to_string(),
+                "" => return None,
+                _ => {
+                    eprintln!("Warning:  ignoring unknown DISABLED_TOOLS entry `{token}`");
+                    return None;
+                }
+            };
+
+            seen.insert(tool.clone()).then_some(tool)
+        })
+        .collect()
+}
+
 fn env_path(name: &str) -> Option<PathBuf> {
     env_string(name).map(PathBuf::from)
+}
+
+/// Reads a boolean environment variable. An unrecognized value is ignored with
+/// a warning, so a typo cannot silently turn a feature on or off.
+fn env_bool(name: &str) -> Option<bool> {
+    env_string(name).and_then(|value| match parse_bool(&value) {
+        Some(parsed) => Some(parsed),
+        None => {
+            eprintln!("Warning:  ignoring invalid {name} `{value}` (use true or false)");
+            None
+        }
+    })
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// Directory relative defaults hang off.
@@ -310,6 +373,25 @@ mod tests {
             config.default_tls_cert(),
             root.join("cert").join("cert.pem")
         );
+    }
+
+    #[test]
+    fn disabled_tools_are_normalized_and_unknown_entries_ignored() {
+        assert_eq!(
+            tool_list(Some("FFmpeg, libvips,ffprobe,ffmpeg, nope")),
+            vec!["ffmpeg", "vips", "ffprobe"]
+        );
+        assert!(tool_list(None).is_empty());
+        assert!(tool_list(Some(" , ")).is_empty());
+    }
+
+    #[test]
+    fn boolean_values_accept_common_spellings() {
+        assert_eq!(parse_bool("TRUE"), Some(true));
+        assert_eq!(parse_bool("on"), Some(true));
+        assert_eq!(parse_bool("0"), Some(false));
+        assert_eq!(parse_bool("Off"), Some(false));
+        assert_eq!(parse_bool("maybe"), None);
     }
 
     #[test]

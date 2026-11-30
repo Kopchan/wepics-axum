@@ -11,7 +11,8 @@ use tower::ServiceExt;
 
 use crate::common::{
     app, create_dir_link, ffmpeg_available, insert_album, link, parse_v1, root_album_id, send,
-    send_with, set_indexed_at, setup, wait_for_indexed, wait_for_media_count, write_sample_video,
+    send_with, set_indexed_at, setup, wait_for_indexed, wait_for_media_count,
+    write_sample_audio_container, write_sample_video, write_sample_webp,
 };
 use wepics_axum::config::support::MediaSupport;
 use wepics_axum::models::{Album, Media, MediaType};
@@ -889,4 +890,107 @@ async fn videos_without_readable_dimensions_are_not_stored() {
     assert_eq!(count, 0, "unreadable metadata must not leave a row");
 
     drop(dir);
+}
+
+#[tokio::test]
+async fn animated_webp_is_classified_by_content_and_can_be_skipped() {
+    let (dir, mut state) = setup().await;
+    let root_id = root_album_id(&state).await;
+
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let still = state.config.media_dir.join("still.webp");
+    let animated = state.config.media_dir.join("anim.webp");
+    if !write_sample_webp(&still, false) || !write_sample_webp(&animated, true) {
+        return;
+    }
+
+    // `webp` is allowed in both roles, so the header decides per file.
+    Arc::make_mut(&mut state.config).support =
+        MediaSupport::parse(Some("webp"), Some("webp"), None, None, None, None);
+    index_root(&state, root_id).await;
+
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, \"type\" FROM media ORDER BY name")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("anim.webp".to_string(), "animated".to_string()),
+            ("still.webp".to_string(), "image".to_string()),
+        ]
+    );
+
+    // Skipping animations must not remove the still image with the same
+    // extension.
+    Arc::make_mut(&mut state.config).support =
+        MediaSupport::parse(Some("webp"), Some("webp"), None, None, None, None)
+            .with_extra(None, Some("webp"));
+    index_root(&state, root_id).await;
+
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT name, \"type\" FROM media ORDER BY name")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![("still.webp".to_string(), "image".to_string())],
+        "only the animated file is skipped"
+    );
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn audio_only_mkv_with_cover_is_not_a_video() {
+    let (dir, mut state) = setup().await;
+    let root_id = root_album_id(&state).await;
+
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let source = state.config.media_dir.join("track.mkv");
+    if !write_sample_audio_container(&source, true) {
+        return;
+    }
+
+    // Default policy: `mkv` is a video container, so an audio-only file is
+    // skipped instead of being stored as a video.
+    index_root(&state, root_id).await;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE name = 'track.mkv'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "audio-only MKV must not become a video row");
+
+    // Opt in to audio-only containers: the same file is now indexed as audio.
+    Arc::make_mut(&mut state.config).support =
+        MediaSupport::parse(None, None, None, None, Some("mkv"), None)
+            .with_extra(Some("mkv"), None);
+    index_root(&state, root_id).await;
+
+    let row: (String, i64, i64) =
+        sqlx::query_as("SELECT \"type\", width, height FROM media WHERE name = 'track.mkv'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("audio".to_string(), 0, 0));
+
+    drop(dir);
+}
+
+/// Clears `indexed_at`, runs a forced root index and waits for it to finish.
+async fn index_root(state: &wepics_axum::state::AppState, root_id: i64) {
+    set_indexed_at(state, root_id, None).await;
+    let app = app(state.clone());
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    let (status, _, _) = send(&app, "/api/v1/album/root/index?force").await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_indexed(state, root_id, since).await;
 }

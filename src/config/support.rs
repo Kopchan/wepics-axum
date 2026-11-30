@@ -10,6 +10,8 @@
 //! SUPPORTED_AUDIO_EXTENSIONS=mp3,flac,wav
 //! SUPPORTED_VIDEO_CONTAINERS=mp4,mkv,webm
 //! SUPPORTED_VIDEO_CODECS=h264,h265,av1,vp9
+//! SUPPORTED_AUDIO_CONTAINERS=mkv,webm
+//! SKIP_ANIMATED_EXTENSIONS=avif,webp
 //! ```
 //!
 //! Entries are case-insensitive, a leading dot is accepted and duplicates are
@@ -19,6 +21,11 @@
 //! extension list. Extension tokens are not restricted to a fixed universe —
 //! a syntactically valid extension is accepted, because the header/FFmpeg
 //! layers are the only ones that can decide whether the bytes are readable.
+//!
+//! `SUPPORTED_AUDIO_CONTAINERS` is opt-in: by default an MKV/WebM holding only
+//! audio (even with cover art) is skipped. `SKIP_ANIMATED_EXTENSIONS` keeps
+//! still files with an extension such as `avif` or `webp`, but drops their
+//! animated variants. Both decisions read container headers, not pixels.
 
 use std::path::Path;
 
@@ -49,8 +56,7 @@ pub const DEFAULT_VIDEO_CODECS: &[&str] = &[
 
 /// Effective allow-lists for the indexer.
 ///
-/// Order is preserved so the startup report and the capabilities endpoint show
-/// exactly what was configured.
+/// Order is preserved so the startup report shows exactly what was configured.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaSupport {
@@ -60,6 +66,13 @@ pub struct MediaSupport {
     pub audio: Vec<String>,
     pub video_containers: Vec<String>,
     pub video_codecs: Vec<String>,
+    /// Container extensions that may also be accepted when they hold only
+    /// audio (for example `mkv` or `webm`). Empty by default, so audio-only
+    /// containers are skipped while containers with a real video track stay.
+    pub audio_containers: Vec<String>,
+    /// Image extensions whose animated variants should be skipped. Still files
+    /// with the same extension are indexed normally.
+    pub skip_animated: Vec<String>,
     /// Tokens that were present in `SUPPORTED_VIDEO_CODECS` but are not known.
     /// Not serialized: the effective `video_codecs` list is what matters.
     #[serde(skip)]
@@ -75,6 +88,8 @@ impl Default for MediaSupport {
             audio: owned(DEFAULT_AUDIO),
             video_containers: owned(DEFAULT_VIDEO_CONTAINERS),
             video_codecs: owned(DEFAULT_VIDEO_CODECS),
+            audio_containers: Vec::new(),
+            skip_animated: Vec::new(),
             ignored_codecs: Vec::new(),
         }
     }
@@ -103,8 +118,22 @@ impl MediaSupport {
             audio: extension_list(audio, DEFAULT_AUDIO),
             video_containers: extension_list(video_containers, DEFAULT_VIDEO_CONTAINERS),
             video_codecs: codec_list(video_codecs, &mut ignored_codecs),
+            audio_containers: Vec::new(),
+            skip_animated: Vec::new(),
             ignored_codecs,
         }
+    }
+
+    /// Adds the two opt-in lists: containers accepted as audio-only and image
+    /// extensions whose animated variants are skipped.
+    pub fn with_extra(
+        mut self,
+        audio_containers: Option<&str>,
+        skip_animated: Option<&str>,
+    ) -> Self {
+        self.audio_containers = extension_list(audio_containers, &[]);
+        self.skip_animated = extension_list(skip_animated, &[]);
+        self
     }
 
     pub fn is_image(&self, extension: &str) -> bool {
@@ -121,6 +150,31 @@ impl MediaSupport {
 
     pub fn is_audio(&self, extension: &str) -> bool {
         contains(&self.audio, extension)
+    }
+
+    /// Whether an audio-only file in this container is accepted.
+    pub fn is_audio_container(&self, extension: &str) -> bool {
+        contains(&self.audio_containers, extension)
+    }
+
+    /// Whether animated variants of this image extension should be skipped.
+    pub fn skips_animated(&self, extension: &str) -> bool {
+        contains(&self.skip_animated, extension)
+    }
+
+    /// Whether the indexer must read the file header before trusting the
+    /// extension. This is true only for the opt-in cases: an extension listed
+    /// as both image and animation, an animated-skip extension, or a container
+    /// that may be accepted as audio-only.
+    pub fn needs_content_classification(&self, path: &Path) -> bool {
+        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+            return false;
+        };
+        let extension = extension.to_ascii_lowercase();
+
+        (self.is_image(&extension) && self.is_animation(&extension))
+            || self.skips_animated(&extension)
+            || self.is_audio_container(&extension)
     }
 
     pub fn is_video_container(&self, extension: &str) -> bool {
@@ -153,32 +207,198 @@ impl MediaSupport {
             Some(MediaType::Vector)
         } else if self.is_video_container(&extension) {
             Some(MediaType::Video)
-        } else if self.is_audio(&extension) {
+        } else if self.is_audio(&extension) || self.is_audio_container(&extension) {
             Some(MediaType::Audio)
         } else {
             None
         }
     }
 
-    /// One-line summary printed at startup.
-    pub fn report(&self) {
-        println!(
-            concat!(
-                "Support:\n",
-                "  images:     {}\n",
-                "  vectors:    {}\n",
-                "  animations: {}\n",
-                "  containers: {}\n",
-                "  vcodecs:    {}\n",
-                "  audios:     {}",
-            ),
-            self.images.join(","),
-            self.vectors.join(","),
-            self.animations.join(","),
-            self.video_containers.join(","),
-            self.video_codecs.join(","),
-            self.audio.join(","),
+    /// What can be indexed, previewed and transcoded with the detected tools.
+    ///
+    /// The lines are kept separate from printing so the rules are testable.
+    pub fn report_lines(&self, capabilities: Capabilities, transcode_enabled: bool) -> Vec<String> {
+        let native = native_containers(&self.video_containers);
+        let ffprobe_only: Vec<String> = self
+            .video_containers
+            .iter()
+            .filter(|extension| !native.contains(extension))
+            .cloned()
+            .collect();
+
+        let mut lines = Vec::new();
+
+        // 1. What the indexer may store. A tool is mentioned next to the
+        //    formats it can actually read.
+        lines.push("Index:".to_string());
+        push_row(&mut lines, "images", &self.images, "imagesize");
+        if capabilities.vips {
+            push_row(&mut lines, "vectors", &self.vectors, "libvips");
+        } else {
+            push_row(
+                &mut lines,
+                "vectors",
+                &self.vectors,
+                "indexed without dimensions (libvips missing)",
+            );
+        }
+        push_row(
+            &mut lines,
+            "animations",
+            &self.animations,
+            if capabilities.ffprobe {
+                "imagesize; timing and frame count from ffprobe"
+            } else {
+                "imagesize; timing unavailable without ffprobe"
+            },
         );
+        push_row(&mut lines, "audio", &self.audio, "lofty");
+        push_row(&mut lines, "video", &native, "mp4parse/matroska");
+
+        // FFprobe is what makes the configured non-native containers (AVI,
+        // MPEG, WMV, ...) readable, and what names codecs the built-ins skip.
+        if capabilities.ffprobe {
+            push_row(
+                &mut lines,
+                "+ffprobe",
+                &ffprobe_only,
+                "extra containers; also names codecs the built-ins cannot",
+            );
+        } else {
+            push_row(&mut lines, "skipped", &ffprobe_only, "needs ffprobe");
+        }
+
+        push_row(
+            &mut lines,
+            "codecs",
+            &self.video_codecs,
+            "recognized codecs; unknown names are kept",
+        );
+        push_row(
+            &mut lines,
+            "skip",
+            &self.skip_animated,
+            "animated variants are not indexed",
+        );
+        push_row(
+            &mut lines,
+            "audio-only",
+            &self.audio_containers,
+            "accepted as audio when the container has no video track",
+        );
+
+        lines.push(String::new());
+
+        // 2. Static previews. Images and vectors need libvips; video stills
+        //    need ffmpeg to decode a frame, which is why codecs are listed too.
+        lines.push("Stills:".to_string());
+        if capabilities.vips {
+            push_row(&mut lines, "images", &self.images, "libvips");
+            push_row(&mut lines, "vectors", &self.vectors, "libvips");
+        } else {
+            push_note(
+                &mut lines,
+                "libvips missing: images/vectors redirect to the original",
+            );
+        }
+        match (capabilities.vips, capabilities.ffmpeg) {
+            (true, true) => push_row(
+                &mut lines,
+                "animations",
+                &self.animations,
+                "ffmpeg frame; resized by libvips",
+            ),
+            (false, true) => push_row(
+                &mut lines,
+                "animations",
+                &self.animations,
+                "ffmpeg frame served as PNG (libvips missing)",
+            ),
+            (true, false) => push_row(
+                &mut lines,
+                "animations",
+                &self.animations,
+                "first frame via libvips (ffmpeg missing)",
+            ),
+            (false, false) => {}
+        }
+        if capabilities.ffmpeg {
+            push_row(
+                &mut lines,
+                "video",
+                &self.video_containers,
+                if capabilities.vips {
+                    "ffmpeg frame; resized by libvips"
+                } else {
+                    "ffmpeg frame served as PNG (libvips missing)"
+                },
+            );
+            push_row(
+                &mut lines,
+                "codecs",
+                &self.video_codecs,
+                "decoded by ffmpeg; unknown codecs are attempted",
+            );
+            push_note(
+                &mut lines,
+                "video stills decode a frame, so codec support matters",
+            );
+        } else {
+            push_note(&mut lines, "ffmpeg missing: video stills are unavailable");
+        }
+
+        lines.push(String::new());
+
+        // 3. Streaming video previews. The route has its own switch and also
+        //    needs ffmpeg; both cases are reported explicitly.
+        lines.push("Transcode:".to_string());
+        if !transcode_enabled {
+            push_note(
+                &mut lines,
+                "disabled by TRANSCODE_ENABLED=false (the route returns 501)",
+            );
+        } else if !capabilities.ffmpeg {
+            push_note(
+                &mut lines,
+                "ffmpeg missing (the route redirects to the original)",
+            );
+        } else {
+            push_row(
+                &mut lines,
+                "animations",
+                &self.animations,
+                "ffmpeg -> H.264 MP4",
+            );
+            push_row(
+                &mut lines,
+                "video",
+                &self.video_containers,
+                "ffmpeg -> H.264 MP4",
+            );
+            push_row(
+                &mut lines,
+                "codecs",
+                &self.video_codecs,
+                "decoded by ffmpeg; unknown codecs are attempted",
+            );
+            push_note(
+                &mut lines,
+                format!(
+                    "first {} s, {} fps, no audio",
+                    crate::helpers::video::TRANSCODE_SECONDS,
+                    crate::helpers::video::TRANSCODE_FPS
+                ),
+            );
+        }
+
+        lines
+    }
+
+    /// Prints the three capability reports and configuration warnings.
+    pub fn report(&self, capabilities: Capabilities, transcode_enabled: bool) {
+        for line in self.report_lines(capabilities, transcode_enabled) {
+            println!("{line}");
+        }
 
         for codec in &self.ignored_codecs {
             eprintln!(
@@ -187,90 +407,39 @@ impl MediaSupport {
             );
         }
     }
-
-    /// Parser matrix used by `GET /api/v1/capabilities` and the startup
-    /// report. `availability` is decided by [`Capabilities`].
-    pub fn parsers(&self, capabilities: Capabilities) -> Vec<ParserSupport> {
-        vec![
-            ParserSupport {
-                name: "imagesize",
-                kind: "builtin",
-                available: true,
-                containers: self.images.clone(),
-                fields: vec!["width", "height"],
-                note: "Reads image headers only; no pixels are decoded.",
-            },
-            ParserSupport {
-                name: "mp4parse",
-                kind: "builtin",
-                available: true,
-                containers: owned(&["mp4", "m4v", "mov"]),
-                fields: vec![
-                    "width",
-                    "height",
-                    "duration",
-                    "framerate",
-                    "frameCount",
-                    "rotation",
-                ],
-                note: "ISO BMFF metadata without FFprobe; HEVC sample entries are not named.",
-            },
-            ParserSupport {
-                name: "matroska",
-                kind: "builtin",
-                available: true,
-                containers: owned(&["mkv", "webm"]),
-                fields: vec!["width", "height", "duration", "framerate", "frameCount"],
-                note: "MKV/WebM tags and track headers; frame counts are estimates.",
-            },
-            ParserSupport {
-                name: "libvips",
-                kind: "native",
-                available: capabilities.vips,
-                containers: self.images.iter().chain(&self.vectors).cloned().collect(),
-                fields: vec!["previews", "vectorDimensions"],
-                note: "Renders image and vector previews; cannot decode video.",
-            },
-            ParserSupport {
-                name: "ffprobe",
-                kind: "external",
-                available: capabilities.ffprobe,
-                containers: owned(&["any FFmpeg container"]),
-                fields: vec![
-                    "width",
-                    "height",
-                    "duration",
-                    "framerate",
-                    "frameCount",
-                    "codec",
-                    "rotation",
-                ],
-                note: "Fallback for containers and fields not read in-process.",
-            },
-            ParserSupport {
-                name: "ffmpeg",
-                kind: "external",
-                available: capabilities.ffmpeg,
-                containers: owned(&["any FFmpeg container"]),
-                fields: vec!["frame", "transcode"],
-                note: "Extracts preview frames and produces streaming previews.",
-            },
-        ]
-    }
 }
 
-/// One row of the parser matrix.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ParserSupport {
-    pub name: &'static str,
-    /// `builtin` (compiled in), `native` (optional native library) or
-    /// `external` (separate program).
-    pub kind: &'static str,
-    pub available: bool,
-    pub containers: Vec<String>,
-    pub fields: Vec<&'static str>,
-    pub note: &'static str,
+fn native_containers(containers: &[String]) -> Vec<String> {
+    containers
+        .iter()
+        .filter(|extension| {
+            matches!(
+                extension.as_str(),
+                "mp4" | "m4v" | "mov" | "qt" | "mkv" | "webm"
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+/// Adds a `label: items [source]` row. Empty lists are omitted so the report
+/// only shows capabilities that actually exist.
+fn push_row(lines: &mut Vec<String>, label: &str, items: &[String], note: &str) {
+    if items.is_empty() {
+        return;
+    }
+
+    let note = if note.is_empty() {
+        String::new()
+    } else {
+        format!("  [{note}]")
+    };
+    lines.push(format!("  {label:<12} {}{note}", items.join(",")));
+}
+
+/// Adds a free-form explanatory line.
+fn push_note(lines: &mut Vec<String>, note: impl Into<String>) {
+    lines.push(format!("  {:<12} {}", "note", note.into()));
 }
 
 /// Maps the many spellings used by containers and FFmpeg to the canonical
@@ -434,5 +603,81 @@ mod tests {
         assert_eq!(support.classify_extension("mp4"), Some(MediaType::Video));
         assert_eq!(support.classify_extension("mp3"), Some(MediaType::Audio));
         assert_eq!(support.classify_extension("txt"), None);
+    }
+
+    #[test]
+    fn extra_lists_are_parsed_and_request_content_checks() {
+        let support = MediaSupport::parse(
+            Some("jpg,avif"),
+            Some("gif"),
+            Some("svg"),
+            Some("mp3"),
+            Some("mp4,mkv,webm"),
+            None,
+        )
+        .with_extra(Some("mkv, .WEBM"), Some("avif,webp"));
+
+        assert_eq!(support.audio_containers, vec!["mkv", "webm"]);
+        assert_eq!(support.skip_animated, vec!["avif", "webp"]);
+
+        // These extensions depend on the bytes, not only the name.
+        assert!(support.needs_content_classification(Path::new("a.avif")));
+        assert!(support.needs_content_classification(Path::new("a.mkv")));
+        assert!(support.needs_content_classification(Path::new("a.webm")));
+
+        // A plain JPEG and an always-animated GIF are decided by extension.
+        assert!(!support.needs_content_classification(Path::new("a.jpg")));
+        assert!(!support.needs_content_classification(Path::new("a.gif")));
+    }
+
+    #[test]
+    fn report_names_the_tool_behind_each_capability() {
+        let support =
+            MediaSupport::parse(None, None, None, None, Some("mp4,mkv,avi"), Some("h264"));
+        let lines = support
+            .report_lines(Capabilities::assume_available(), true)
+            .join("\n");
+
+        assert!(lines.starts_with("Index:"));
+        assert!(lines.contains("Stills:"));
+        assert!(lines.contains("Transcode:"));
+        // Built-in parsers cover MP4/MKV; ffprobe adds the rest.
+        assert!(lines.contains("mp4,mkv"));
+        assert!(lines.contains("+ffprobe"));
+        assert!(lines.contains("avi"));
+        assert!(lines.contains("imagesize"));
+        assert!(lines.contains("lofty"));
+        assert!(lines.contains("libvips"));
+        assert!(lines.contains("ffmpeg"));
+    }
+
+    #[test]
+    fn report_degrades_without_ffprobe_and_libvips() {
+        let support = MediaSupport::parse(None, None, None, None, Some("mp4,avi"), Some("h264"));
+        let capabilities = Capabilities {
+            vips: false,
+            ffmpeg: true,
+            ffprobe: false,
+        };
+        let lines = support.report_lines(capabilities, true).join("\n");
+
+        // AVI is configured but cannot be indexed without ffprobe.
+        assert!(lines.contains("skipped"));
+        assert!(lines.contains("needs ffprobe"));
+        // Stills still work for animations/video through ffmpeg, but images
+        // redirect to the original without libvips.
+        assert!(lines.contains("redirect to the original"));
+        assert!(lines.contains("served as PNG"));
+    }
+
+    #[test]
+    fn report_marks_disabled_transcoding() {
+        let support = MediaSupport::default();
+        let lines = support
+            .report_lines(Capabilities::assume_available(), false)
+            .join("\n");
+
+        assert!(lines.contains("TRANSCODE_ENABLED=false"));
+        assert!(lines.contains("501"));
     }
 }
