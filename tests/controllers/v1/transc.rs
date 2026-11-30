@@ -1,6 +1,7 @@
 //! `GET /transc/v1/{album}/{media}/{direction}{size}` — streaming video previews.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -273,6 +274,40 @@ async fn transcodes_redirect_to_the_original_without_ffmpeg() {
     let location = headers[axum::http::header::LOCATION].to_str().unwrap();
     assert!(location.starts_with("/file/v1/root/vid?sign="));
     assert!(location.ends_with(&query));
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn transcodes_return_501_when_disabled_by_config() {
+    let (dir, mut state) = setup().await;
+    let root_id = root_album_id(&state).await;
+
+    insert_typed_media(
+        &state.db,
+        root_id,
+        "clip.mp4",
+        "vid",
+        MediaType::Video,
+        320,
+        240,
+        None,
+        10,
+    )
+    .await;
+    std::fs::write(state.config.media_dir.join("clip.mp4"), b"mp4").unwrap();
+
+    Arc::make_mut(&mut state.config).transcode_enabled = false;
+    let app = app(state.clone());
+    let query = link(&state, "root", "vid");
+    let (status, _, body) = send(&app, &format!("/transc/v1/root/vid/h144?{query}")).await;
+
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert!(
+        String::from_utf8_lossy(&body).contains("TRANSCODE_ENABLED"),
+        "the response explains the switch: {}",
+        String::from_utf8_lossy(&body)
+    );
 
     drop(dir);
 }

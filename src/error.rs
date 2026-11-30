@@ -9,6 +9,7 @@ pub enum AppError {
     NotFound,
     BadRequest(String),
     Forbidden(String),
+    NotImplemented(String),
     Internal(String),
     Database(sqlx::Error),
     Io(std::io::Error),
@@ -20,6 +21,7 @@ impl std::fmt::Display for AppError {
             AppError::NotFound => write!(f, "not found"),
             AppError::BadRequest(message) => write!(f, "bad request: {message}"),
             AppError::Forbidden(message) => write!(f, "forbidden: {message}"),
+            AppError::NotImplemented(message) => write!(f, "not implemented: {message}"),
             AppError::Internal(message) => write!(f, "internal error: {message}"),
             AppError::Database(err) => write!(f, "database error: {err}"),
             AppError::Io(err) => write!(f, "io error: {err}"),
@@ -33,6 +35,7 @@ impl std::error::Error for AppError {
             AppError::NotFound
             | AppError::BadRequest(_)
             | AppError::Forbidden(_)
+            | AppError::NotImplemented(_)
             | AppError::Internal(_) => None,
             AppError::Database(err) => Some(err),
             AppError::Io(err) => Some(err),
@@ -65,6 +68,7 @@ impl IntoResponse for AppError {
             AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             AppError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
+            AppError::NotImplemented(message) => (StatusCode::NOT_IMPLEMENTED, message),
             AppError::Internal(message) => {
                 eprintln!("ERR: internal error: {message}");
                 (

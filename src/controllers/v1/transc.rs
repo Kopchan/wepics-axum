@@ -34,6 +34,14 @@ pub async fn get_transcode(
     Path((album_hash, media_hash, spec)): Path<(String, String, String)>,
     Query(query): Query<LinkQuery>,
 ) -> Result<Response, AppError> {
+    // The feature switch is checked before touching the file: an operator who
+    // turned transcoding off gets a clear 501 instead of a redirect or a 404.
+    if !state.config.transcode_enabled {
+        return Err(AppError::NotImplemented(
+            "video transcoding is disabled by TRANSCODE_ENABLED".into(),
+        ));
+    }
+
     let exp = verify_link(&state, &album_hash, &media_hash, &query)?;
 
     let (direction, size) = parse_spec(&spec)?;

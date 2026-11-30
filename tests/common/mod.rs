@@ -386,6 +386,119 @@ pub fn write_sample_animation(path: &Path, width: u32, height: u32, seconds: u32
         .unwrap_or(false)
 }
 
+/// Encodes a WebP still or animation. WebP is used by the content-based
+/// classification tests because the extension alone cannot tell the two apart.
+pub fn write_sample_webp(path: &Path, animated: bool) -> bool {
+    let mut command = std::process::Command::new("ffmpeg");
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=64x64:r=10:d=1",
+    ]);
+
+    if animated {
+        command.args(["-c:v", "libwebp", "-loop", "0"]);
+    } else {
+        command.args(["-frames:v", "1", "-c:v", "libwebp"]);
+    }
+
+    command
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Encodes an audio-only Matroska file, optionally with attached cover art.
+///
+/// Cover art is stored as a Matroska attachment, the standard place for it, so
+/// FFprobe reports it as an `attached_pic` video stream while the container has
+/// no real video track. The indexer must still classify it as audio (or skip
+/// it) instead of storing a video row.
+pub fn write_sample_audio_container(path: &Path, with_cover: bool) -> bool {
+    let mut command = std::process::Command::new("ffmpeg");
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=1",
+    ]);
+
+    if with_cover {
+        let cover = std::env::temp_dir().join(format!(
+            "wepics-cover-{}-{}.png",
+            std::process::id(),
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("cover")
+        ));
+
+        let drawn = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=1",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&cover)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+
+        if !drawn {
+            return false;
+        }
+
+        command.args([
+            "-attach",
+            &cover.to_string_lossy(),
+            "-metadata:s:t",
+            "mimetype=image/png",
+            "-c",
+            "copy",
+        ]);
+
+        let result = command
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+
+        let _ = std::fs::remove_file(&cover);
+        return result;
+    }
+
+    command
+        .args(["-c:a", "aac"])
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
 #[cfg(windows)]
 pub fn create_dir_link(link: &Path, target: &Path) -> bool {
     std::process::Command::new("cmd")

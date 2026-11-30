@@ -84,7 +84,11 @@ impl AppState {
 
         sqlx::migrate!("./migrations").run(&db).await?;
 
-        let capabilities = Capabilities::detect(&config.ffmpeg_bin, &config.ffprobe_bin);
+        let capabilities = Capabilities::detect(
+            &config.ffmpeg_bin,
+            &config.ffprobe_bin,
+            &config.disabled_tools,
+        );
         let mut state = Self::new(db, config);
         state.capabilities = capabilities;
         state.initialize().await?;
