@@ -36,7 +36,7 @@
 //! | `FFMPEG_BIN` | `ffmpeg` executable used for frames/transcodes | `ffmpeg` from `PATH` |
 //! | `FFPROBE_BIN` | `ffprobe` executable used for video metadata | `ffprobe` from `PATH` |
 //! | `SUPPORTED_IMAGE_EXTENSIONS` | still images to index, comma-separated | `jpg,jpeg,png,webp,bmp,tif,tiff,heic,heif,avif` |
-//! | `SUPPORTED_ANIMATION_EXTENSIONS` | animated images to index | `gif,apng` |
+//! | `SUPPORTED_ANIMATION_EXTENSIONS` | animated images to index | `gif,apng,webp,avif` |
 //! | `SUPPORTED_VECTOR_EXTENSIONS` | vector images to index | `svg` |
 //! | `SUPPORTED_AUDIO_EXTENSIONS` | audio files to index | `mp3,flac,wav,ogg,m4a,aac,opus,wma` |
 //! | `SUPPORTED_VIDEO_CONTAINERS` | video containers to index | `mp4,m4v,mkv,mov,webm,avi,mpg,mpeg,wmv,flv` |

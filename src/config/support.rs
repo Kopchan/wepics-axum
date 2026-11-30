@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! SUPPORTED_IMAGE_EXTENSIONS=jpg,png,webp,avif
-//! SUPPORTED_ANIMATION_EXTENSIONS=gif,apng
+//! SUPPORTED_ANIMATION_EXTENSIONS=gif,apng,webp,avif
 //! SUPPORTED_VECTOR_EXTENSIONS=svg
 //! SUPPORTED_AUDIO_EXTENSIONS=mp3,flac,wav
 //! SUPPORTED_VIDEO_CONTAINERS=mp4,mkv,webm
@@ -39,7 +39,11 @@ pub const DEFAULT_IMAGES: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif",
 ];
 /// Animated-image extensions accepted by default.
-pub const DEFAULT_ANIMATIONS: &[&str] = &["gif", "apng"];
+///
+/// `webp` and `avif` are listed both here and in [`DEFAULT_IMAGES`]: the header
+/// decides per file whether it is an animation or a still image. The default
+/// skip list is empty, so animated files are indexed rather than dropped.
+pub const DEFAULT_ANIMATIONS: &[&str] = &["gif", "apng", "webp", "avif"];
 /// Vector-image extensions accepted by default.
 pub const DEFAULT_VECTORS: &[&str] = &["svg"];
 /// Audio extensions accepted by default.
@@ -547,6 +551,31 @@ mod tests {
         assert_eq!(empty.images, owned(DEFAULT_IMAGES));
         assert_eq!(empty.animations, owned(DEFAULT_ANIMATIONS));
         assert_eq!(empty.video_codecs, owned(DEFAULT_VIDEO_CODECS));
+    }
+
+    #[test]
+    fn animated_webp_and_avif_are_indexed_by_default() {
+        let support = MediaSupport::default();
+
+        // Both extensions keep both roles, so the header decides per file.
+        for extension in ["webp", "avif"] {
+            assert!(
+                support.is_image(extension),
+                "{extension} must stay an image"
+            );
+            assert!(
+                support.is_animation(extension),
+                "{extension} must be allowed to be an animation"
+            );
+            assert!(
+                !support.skips_animated(extension),
+                "{extension} animations are not skipped by default"
+            );
+            assert!(
+                support.needs_content_classification(Path::new(&format!("a.{extension}"))),
+                "{extension} must be classified from its header"
+            );
+        }
     }
 
     #[test]
