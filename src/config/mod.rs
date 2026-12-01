@@ -35,6 +35,7 @@
 //! | `BIND_ATTEMPTS` | ports to probe when the configured one is busy | `100` |
 //! | `FFMPEG_BIN` | `ffmpeg` executable used for frames/transcodes | bundled next to the executable, then `PATH` |
 //! | `FFPROBE_BIN` | `ffprobe` executable used for video metadata | bundled next to the executable, then `PATH` |
+//! | `VIPSHOME` | libvips prefix — the directory holding `lib/libvips*` | bundled prefix auto-detected, then the system install |
 //! | `SUPPORTED_IMAGE_EXTENSIONS` | still images to index, comma-separated | `jpg,jpeg,png,webp,bmp,tif,tiff,heic,heif,avif` |
 //! | `SUPPORTED_ANIMATION_EXTENSIONS` | animated images to index | `gif,apng,webp,avif` |
 //! | `SUPPORTED_VECTOR_EXTENSIONS` | vector images to index | `svg` |
@@ -109,6 +110,10 @@ pub struct AppConfig {
     pub ffmpeg_bin: PathBuf,
     /// `ffprobe` executable used to read video/animation metadata.
     pub ffprobe_bin: PathBuf,
+    /// Prefix libvips is pointed at (the directory holding `lib/libvips*`).
+    /// `None` auto-detects the bundled prefix or falls back to the system
+    /// installation, exactly like the ffmpeg binaries fall back to `PATH`.
+    pub vips_home: Option<PathBuf>,
     /// Extension/container/codec allow-lists used by the indexer.
     pub support: MediaSupport,
     /// Tools forced off by `DISABLED_TOOLS`, even when they are installed.
@@ -140,6 +145,7 @@ impl AppConfig {
             bind_attempts: DEFAULT_BIND_ATTEMPTS,
             ffmpeg_bin: PathBuf::from("ffmpeg"),
             ffprobe_bin: PathBuf::from("ffprobe"),
+            vips_home: None,
             support: MediaSupport::default(),
             disabled_tools: Vec::new(),
             transcode_enabled: true,
@@ -195,6 +201,7 @@ impl AppConfig {
             bind_attempts: env_number("BIND_ATTEMPTS").unwrap_or(defaults.bind_attempts),
             ffmpeg_bin: env_path("FFMPEG_BIN").unwrap_or_else(|| resolve_tool("ffmpeg")),
             ffprobe_bin: env_path("FFPROBE_BIN").unwrap_or_else(|| resolve_tool("ffprobe")),
+            vips_home: env_path("VIPSHOME"),
             support,
             disabled_tools: tool_list(env_string("DISABLED_TOOLS").as_deref()),
             transcode_enabled: env_bool("TRANSCODE_ENABLED").unwrap_or(defaults.transcode_enabled),

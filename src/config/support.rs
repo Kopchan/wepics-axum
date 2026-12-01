@@ -291,8 +291,6 @@ impl MediaSupport {
             "accepted as audio when the container has no video track",
         );
 
-        lines.push(String::new());
-
         // 2. Static previews. Images and vectors need libvips; video stills
         //    need ffmpeg to decode a frame, which is why codecs are listed too.
         lines.push("Stills:".to_string());
@@ -350,8 +348,6 @@ impl MediaSupport {
         } else {
             push_note(&mut lines, "ffmpeg missing: video stills are unavailable");
         }
-
-        lines.push(String::new());
 
         // 3. Streaming video previews. The route has its own switch and also
         //    needs ffmpeg; both cases are reported explicitly.
