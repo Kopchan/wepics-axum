@@ -12,7 +12,7 @@ static STATE: OnceLock<Result<(), String>> = OnceLock::new();
 /// is reported once and not retried on every request.
 pub fn ensure() -> Result<(), String> {
     configure_dll_loading();
-    configure_prefix();
+    configure_prefix(None);
 
     STATE
         .get_or_init(|| {
@@ -24,24 +24,62 @@ pub fn ensure() -> Result<(), String> {
         .clone()
 }
 
-/// Points libvips at the bundled prefix on Unix.
+/// Points libvips at its prefix.
 ///
-/// `vips_init` prefers `VIPSHOME` over the configure-time prefix, which is what
-/// makes a relocated libvips find its `lib/vips-modules-*` loaders. Call this
-/// before the tokio runtime starts so the environment is still single-threaded;
-/// [`ensure`] repeats it for tests and tools that link the library directly.
-pub fn configure_prefix() {
-    #[cfg(unix)]
-    {
-        if std::env::var_os("VIPSHOME").is_some() {
-            return;
+/// libvips reads `VIPSHOME` at `vips_init` and uses it instead of the
+/// configure-time prefix, which is what makes a relocated libvips find its
+/// loaders and data. `vips_home` is the same value read into the configuration
+/// (`VIPSHOME`), so it is the single source of truth for the application.
+///
+/// Called before the tokio runtime starts so setting the environment is still
+/// single-threaded; [`ensure`] repeats it with `None` for tests and tools that
+/// link the library directly (where `None` never writes an already-exported
+/// variable).
+pub fn configure_prefix(vips_home: Option<&std::path::Path>) {
+    let explicit = vips_home
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::var_os("VIPSHOME").map(std::path::PathBuf::from));
+
+    if let Some(dir) = explicit {
+        if std::env::var_os("VIPSHOME").as_deref() != Some(dir.as_os_str()) {
+            // SAFETY: startup calls this before worker threads exist; `ensure`
+            // passes `None`, which only observes a value libvips already read.
+            unsafe { std::env::set_var("VIPSHOME", dir) };
         }
+    } else {
+        #[cfg(unix)]
         if let Some(dir) = bundled_prefix() {
             // SAFETY: startup calls this before worker threads exist, and the
             // variable is only written when it is still unset.
             unsafe { std::env::set_var("VIPSHOME", dir) };
         }
     }
+}
+
+/// Prefix libvips actually uses, for the startup report.
+///
+/// Returns the explicit `VIPSHOME` override, the auto-detected bundled prefix,
+/// or `None` when libvips comes from the system installation (no single path to
+/// report).
+pub fn resolved_prefix() -> Option<std::path::PathBuf> {
+    if let Some(home) = std::env::var_os("VIPSHOME") {
+        return Some(std::path::PathBuf::from(home));
+    }
+
+    #[cfg(unix)]
+    if let Some(dir) = bundled_prefix() {
+        return Some(dir);
+    }
+
+    #[cfg(all(windows, target_env = "msvc", wepics_delay_load_vips))]
+    if let Some(dir) = delay_load::candidate_dirs()
+        .into_iter()
+        .find(|dir| dir.is_dir())
+    {
+        return Some(dir);
+    }
+
+    None
 }
 
 /// Locations that may hold a bundled libvips prefix on Unix.
@@ -128,7 +166,7 @@ mod delay_load {
     }
 
     /// Locations that may hold the bundled libvips DLLs.
-    fn candidate_dirs() -> Vec<PathBuf> {
+    pub(crate) fn candidate_dirs() -> Vec<PathBuf> {
         let mut dirs = Vec::new();
 
         if let Ok(exe) = std::env::current_exe()

@@ -6,19 +6,19 @@ use wepics_axum::routes;
 use wepics_axum::state::AppState;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Before the runtime exists: a bundled libvips is located through
-    // `VIPSHOME`, and writing the environment must stay single-threaded.
-    config::vips::configure_prefix();
+    // Build the config before the runtime exists so a bundled libvips can be
+    // located through `VIPSHOME` while writing the environment is still
+    // single-threaded.
+    let cfg = Arc::new(AppConfig::from_env()?);
+    config::vips::configure_prefix(cfg.vips_home.as_deref());
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run())
+        .block_on(run(cfg))
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = Arc::new(AppConfig::from_env()?);
-
+async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState::connect(cfg.clone()).await?;
     state
         .capabilities

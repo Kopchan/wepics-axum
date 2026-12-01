@@ -81,25 +81,46 @@ impl Capabilities {
         };
 
         println!(
-            "Tools:    libvips {}, ffmpeg {}, ffprobe {}",
+            "Tools:    libvips {}, ffprobe {}, ffmpeg {}",
             status("vips", self.vips),
+            status("ffprobe", self.ffprobe),
             status("ffmpeg", self.ffmpeg),
-            status("ffprobe", self.ffprobe)
         );
 
         // Spell out what each available tool adds, so a missing tool's warning
         // reads as the exact capability that was lost.
         if self.vips {
-            println!(
-                "  libvips  {} (still/vector previews, frame resizing)",
-                vips::version_string()
-            );
+            match crate::config::vips::resolved_prefix() {
+                Some(prefix) => println!(
+                    "  libvips  {}  {} (still/vector previews, frame resizing)",
+                    vips::version_string(),
+                    prefix.display()
+                ),
+                None => println!(
+                    "  libvips  {} (still/vector previews, frame resizing)",
+                    vips::version_string()
+                ),
+            }
         }
         if self.ffmpeg {
-            println!("  ffmpeg   {} (frames and transcodes)", ffmpeg.display());
+            match binary_version(ffmpeg) {
+                Some(version) => println!(
+                    "  ffmpeg   {}  {} (frames and transcodes)",
+                    version,
+                    ffmpeg.display()
+                ),
+                None => println!("  ffmpeg   {} (frames and transcodes)", ffmpeg.display()),
+            }
         }
         if self.ffprobe {
-            println!("  ffprobe  {} (non-native metadata)", ffprobe.display());
+            match binary_version(ffprobe) {
+                Some(version) => println!(
+                    "  ffprobe  {}  {} (non-native metadata)",
+                    version,
+                    ffprobe.display()
+                ),
+                None => println!("  ffprobe  {} (non-native metadata)", ffprobe.display()),
+            }
         }
         match self.encoder {
             Some(encoder) => println!(
@@ -177,6 +198,40 @@ fn binary_available(binary: &Path) -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
+}
+
+/// First line of `<binary> -version`, reported alongside its path at startup.
+/// `None` means the binary runs but does not print a version, so the report
+/// falls back to showing only the path.
+fn binary_version(binary: &Path) -> Option<String> {
+    let output = Command::new(binary)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    String::from_utf8(output.stdout).ok().and_then(|text| {
+        text.lines().next().and_then(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                return None;
+            }
+            // `ffmpeg -version` prints `ffmpeg version <ver> Copyright …`;
+            // keep only the `<ver>` token for a compact startup line.
+            let version = if let Some(index) = line.find(" version ") {
+                let rest = &line[index + " version ".len()..];
+                rest.split_whitespace().next().unwrap_or(rest)
+            } else {
+                line
+            };
+            Some(version.to_owned())
+        })
+    })
 }
 
 #[cfg(test)]
