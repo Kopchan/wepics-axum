@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
+use crate::helpers::video::VideoEncoder;
+
 /// Which optional pieces of the media pipeline are usable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +22,10 @@ pub struct Capabilities {
     pub ffmpeg: bool,
     /// `ffprobe` runs; video/animation metadata can be read.
     pub ffprobe: bool,
+    /// Encoder selected for streaming previews. `None` means ffmpeg is
+    /// unavailable or no H.264 encoder works.
+    #[serde(skip)]
+    pub encoder: Option<VideoEncoder>,
 }
 
 impl Capabilities {
@@ -30,6 +36,7 @@ impl Capabilities {
             vips: true,
             ffmpeg: true,
             ffprobe: true,
+            encoder: Some(VideoEncoder::Software),
         }
     }
 
@@ -38,19 +45,31 @@ impl Capabilities {
     ///
     /// Tools named in `disabled` are forced off without probing, which is what
     /// `DISABLED_TOOLS` uses to reproduce a machine without that tool.
-    pub fn detect(ffmpeg: &Path, ffprobe: &Path, disabled: &[String]) -> Self {
+    /// `encoder` is the optional `TRANSCODE_ENCODER` override.
+    pub fn detect(
+        ffmpeg: &Path,
+        ffprobe: &Path,
+        disabled: &[String],
+        encoder: Option<&str>,
+    ) -> Self {
         let forced_off = |tool: &str| disabled.iter().any(|entry| entry == tool);
+        let ffmpeg_available = !forced_off("ffmpeg") && binary_available(ffmpeg);
 
         Self {
             vips: !forced_off("vips") && crate::config::vips::ensure().is_ok(),
-            ffmpeg: !forced_off("ffmpeg") && binary_available(ffmpeg),
+            ffmpeg: ffmpeg_available,
             ffprobe: !forced_off("ffprobe") && binary_available(ffprobe),
+            encoder: if ffmpeg_available {
+                VideoEncoder::detect(ffmpeg, encoder)
+            } else {
+                None
+            },
         }
     }
 
     /// Prints the individual capabilities in one line, including the tools
     /// that are present when libvips itself is missing.
-    pub fn report(&self, disabled: &[String]) {
+    pub fn report(&self, disabled: &[String], ffmpeg: &Path, ffprobe: &Path) {
         let status = |tool: &str, available: bool| {
             if disabled.iter().any(|entry| entry == tool) {
                 "disabled"
@@ -71,13 +90,32 @@ impl Capabilities {
         // Spell out what each available tool adds, so a missing tool's warning
         // reads as the exact capability that was lost.
         if self.vips {
-            println!("  libvips  renders still/vector previews and resizes extracted frames");
+            println!(
+                "  libvips  {} (still/vector previews, frame resizing)",
+                vips::version_string()
+            );
         }
         if self.ffmpeg {
-            println!("  ffmpeg   extracts video/animation frames and transcodes previews");
+            println!("  ffmpeg   {} (frames and transcodes)", ffmpeg.display());
         }
         if self.ffprobe {
-            println!("  ffprobe  reads non-native containers, codec names and animation timing");
+            println!("  ffprobe  {} (non-native metadata)", ffprobe.display());
+        }
+        match self.encoder {
+            Some(encoder) => println!(
+                "  encoder  {} ({}{})",
+                encoder.name(),
+                encoder.label(),
+                if encoder.is_hardware() {
+                    ", hardware, ~2x software bitrate"
+                } else {
+                    ""
+                }
+            ),
+            None if self.ffmpeg => {
+                println!("  encoder  none (no usable H.264 encoder; transcodes redirect)")
+            }
+            None => {}
         }
 
         if disabled.iter().any(|entry| entry == "vips") {
@@ -111,6 +149,12 @@ impl Capabilities {
             eprintln!(
                 "Warning:  ffprobe is missing; MP4/MKV/WebM metadata is read in-process, \
                  other video containers are skipped."
+            );
+        }
+        if self.ffmpeg && self.encoder.is_none() {
+            eprintln!(
+                "Warning:  no usable H.264 encoder was found; streaming previews redirect to \
+                 the original. Set TRANSCODE_ENCODER to an encoder name to override detection."
             );
         }
     }
@@ -151,11 +195,13 @@ mod tests {
                 "ffmpeg".to_string(),
                 "ffprobe".to_string(),
             ],
+            None,
         );
 
         assert!(!capabilities.vips);
         assert!(!capabilities.ffmpeg);
         assert!(!capabilities.ffprobe);
+        assert!(capabilities.encoder.is_none());
     }
 
     #[test]

@@ -5,12 +5,24 @@ use wepics_axum::layers;
 use wepics_axum::routes;
 use wepics_axum::state::AppState;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before the runtime exists: a bundled libvips is located through
+    // `VIPSHOME`, and writing the environment must stay single-threaded.
+    config::vips::configure_prefix();
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Arc::new(AppConfig::from_env()?);
 
     let state = AppState::connect(cfg.clone()).await?;
-    state.capabilities.report(&cfg.disabled_tools);
+    state
+        .capabilities
+        .report(&cfg.disabled_tools, &cfg.ffmpeg_bin, &cfg.ffprobe_bin);
     cfg.support
         .report(state.capabilities, cfg.transcode_enabled);
 

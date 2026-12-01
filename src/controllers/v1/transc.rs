@@ -20,7 +20,7 @@ use tokio_stream::Stream;
 
 use crate::error::AppError;
 use crate::helpers::thumb::parse_spec;
-use crate::helpers::video::spawn_transcode;
+use crate::helpers::video::{TranscodeRequest, spawn_transcode};
 use crate::models::MediaType;
 use crate::resolvers::{resolve_album, resolve_media};
 use crate::state::AppState;
@@ -64,8 +64,11 @@ pub async fn get_transcode(
         return Err(AppError::NotFound);
     }
 
-    // Without FFmpeg the server cannot produce an MP4. Redirect to the
-    // original file instead of failing the viewer.
+    // Without FFmpeg, or without an H.264 encoder, the server cannot produce
+    // an MP4. Redirect to the original file instead of failing the viewer.
+    let Some(encoder) = state.capabilities.encoder else {
+        return Ok(original_redirect(&album_hash, &media_hash, &query, exp));
+    };
     if !state.capabilities.ffmpeg {
         return Ok(original_redirect(&album_hash, &media_hash, &query, exp));
     }
@@ -96,10 +99,22 @@ pub async fn get_transcode(
 
     // 2. Иначе запускаем/подключаемся к общему процессу в TranscodeHub
     let ffmpeg_bin = state.config.ffmpeg_bin.clone();
+    let source_width = media.width;
+    let source_height = media.height;
     let stream = state
         .transcode_hub()
         .subscribe(cache_key, variant_dir, cached_path, move || {
-            spawn_transcode(&ffmpeg_bin, &source, direction, size)
+            spawn_transcode(
+                &ffmpeg_bin,
+                &TranscodeRequest {
+                    source: &source,
+                    direction,
+                    size,
+                    source_width,
+                    source_height,
+                    encoder,
+                },
+            )
         });
 
     Response::builder()

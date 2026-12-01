@@ -80,8 +80,8 @@ async fn static_frontend_files_are_served() {
         (js_path.as_str(), "createApp", "javascript"),
         (css_path.as_str(), "--accent", "css"),
         (manifest_path.as_str(), "\"Wepics", "json"),
-        ("/public/icon/circle.svg", "<svg", "svg"),
-        ("/public/icon/circle16.png", "", "image/png"),
+        ("/public/assets/icon/circle.svg", "<svg", "svg"),
+        ("/public/assets/icon/circle16.png", "", "image/png"),
     ] {
         let (status, headers, body) = send(&app, path).await;
         assert_eq!(status, StatusCode::OK, "path: {path}");

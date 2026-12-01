@@ -66,8 +66,12 @@ product-name = "Wepics Server"
 description = "Wepics Server — Media Gallery"
 identifier = "com.wepics.wepicserv"
 # The installer copies these next to the binary. `PUBLIC_DIR` then resolves to
-# `public` beside the executable, together with the `data` root.
-resources = [{ src = "public", target = "public" }]
+# `public` beside the executable, together with the `data` root. `runtime/tools`
+# is built by `just tools-stage` and becomes `tools/ffmpeg` + `tools/vips`.
+resources = [
+    { src = "public", target = "public" },
+    { src = "runtime/tools", target = "tools" },
+]
 icons = [
     "public/assets/icon/app.ico",
     "public/assets/icon/app24.png",

@@ -88,6 +88,7 @@ impl AppState {
             &config.ffmpeg_bin,
             &config.ffprobe_bin,
             &config.disabled_tools,
+            config.transcode_encoder.as_deref(),
         );
         let mut state = Self::new(db, config);
         state.capabilities = capabilities;
