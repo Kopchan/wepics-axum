@@ -33,8 +33,8 @@
 //! | `TLS_CERT` / `TLS_KEY` | certificate pair, used only when both exist | `{DATA_DIR}/cert/*.pem` |
 //! | `PUBLIC_URL` | canonical origin for OG tags, request host otherwise | — |
 //! | `BIND_ATTEMPTS` | ports to probe when the configured one is busy | `100` |
-//! | `FFMPEG_BIN` | `ffmpeg` executable used for frames/transcodes | `ffmpeg` from `PATH` |
-//! | `FFPROBE_BIN` | `ffprobe` executable used for video metadata | `ffprobe` from `PATH` |
+//! | `FFMPEG_BIN` | `ffmpeg` executable used for frames/transcodes | bundled next to the executable, then `PATH` |
+//! | `FFPROBE_BIN` | `ffprobe` executable used for video metadata | bundled next to the executable, then `PATH` |
 //! | `SUPPORTED_IMAGE_EXTENSIONS` | still images to index, comma-separated | `jpg,jpeg,png,webp,bmp,tif,tiff,heic,heif,avif` |
 //! | `SUPPORTED_ANIMATION_EXTENSIONS` | animated images to index | `gif,apng,webp,avif` |
 //! | `SUPPORTED_VECTOR_EXTENSIONS` | vector images to index | `svg` |
@@ -45,6 +45,7 @@
 //! | `SKIP_ANIMATED_EXTENSIONS` | image extensions whose animated variants are skipped | — |
 //! | `DISABLED_TOOLS` | force tools off for testing degradation (`vips,ffmpeg,ffprobe`) | — |
 //! | `TRANSCODE_ENABLED` | serve streaming video previews under `/transc/v1` | `true` |
+//! | `TRANSCODE_ENCODER` | force an H.264 encoder (`h264_nvenc`, `h264_qsv`, `h264_amf`, `h264_mf`, `h264_videotoolbox`, `libx264`, `libopenh264`, `none`) | auto-detect |
 //!
 //! Media lists are comma-separated; unknown codecs are ignored and an empty
 //! result restores the default. See [`support`] for the exact rules and the
@@ -76,8 +77,8 @@ use support::MediaSupport;
 /// A relative value is still resolved against the working directory (or the
 /// executable's directory in an installed layout), exactly like `DATA_DIR`.
 pub const DEFAULT_DATA_DIR: &str = match option_env!("WEPICS_DATA_DIR") {
-    Some(dir) => dir,
-    None => "data",
+    Some(dir) if !dir.is_empty() => dir,
+    _ => "data",
 };
 const DEFAULT_PUBLIC_DIR: &str = "public";
 const DEFAULT_BIND_ATTEMPTS: u16 = 100;
@@ -115,6 +116,9 @@ pub struct AppConfig {
     /// Whether `/transc/v1` may produce streaming video previews. When false
     /// the route answers `501 Not Implemented`.
     pub transcode_enabled: bool,
+    /// Optional `TRANSCODE_ENCODER` override. `None` auto-detects a hardware
+    /// encoder and falls back to a software one.
+    pub transcode_encoder: Option<String>,
 }
 
 impl AppConfig {
@@ -139,6 +143,7 @@ impl AppConfig {
             support: MediaSupport::default(),
             disabled_tools: Vec::new(),
             transcode_enabled: true,
+            transcode_encoder: None,
             data_dir,
         }
     }
@@ -188,11 +193,12 @@ impl AppConfig {
                 .map(|url| url.trim_end_matches('/').to_owned())
                 .filter(|url| !url.is_empty()),
             bind_attempts: env_number("BIND_ATTEMPTS").unwrap_or(defaults.bind_attempts),
-            ffmpeg_bin: env_path("FFMPEG_BIN").unwrap_or(defaults.ffmpeg_bin),
-            ffprobe_bin: env_path("FFPROBE_BIN").unwrap_or(defaults.ffprobe_bin),
+            ffmpeg_bin: env_path("FFMPEG_BIN").unwrap_or_else(|| resolve_tool("ffmpeg")),
+            ffprobe_bin: env_path("FFPROBE_BIN").unwrap_or_else(|| resolve_tool("ffprobe")),
             support,
             disabled_tools: tool_list(env_string("DISABLED_TOOLS").as_deref()),
             transcode_enabled: env_bool("TRANSCODE_ENABLED").unwrap_or(defaults.transcode_enabled),
+            transcode_encoder: env_string("TRANSCODE_ENCODER"),
             data_dir,
         })
     }
@@ -294,6 +300,60 @@ fn env_path(name: &str) -> Option<PathBuf> {
     env_string(name).map(PathBuf::from)
 }
 
+/// Locates a bundled media tool.
+///
+/// Lookup order: next to the executable (`tools/ffmpeg/`, `ffmpeg/`,
+/// `ffmpeg/bin/`, `bin/`), then platform resource directories (`../Resources`
+/// on macOS, `../lib` on Linux), then the working directory, and finally the
+/// bare name on `PATH`. A packaged build ships `tools/ffmpeg/ffmpeg` beside
+/// the server, while development keeps using the system installation.
+fn resolve_tool(name: &str) -> PathBuf {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
+        dirs.push(dir.join("bin"));
+        dirs.push(dir.join("ffmpeg"));
+        dirs.push(dir.join("ffmpeg").join("bin"));
+        dirs.push(dir.join("tools"));
+        dirs.push(dir.join("tools").join("ffmpeg"));
+        dirs.push(dir.join("tools").join("ffmpeg").join("bin"));
+        // App bundles and Linux packages keep resources one level above the
+        // binary: macOS in `Contents/Resources`, Deb in `usr/lib`.
+        if let Some(contents) = dir.parent() {
+            dirs.push(contents.join("Resources"));
+            dirs.push(contents.join("Resources").join("bin"));
+            dirs.push(contents.join("Resources").join("ffmpeg").join("bin"));
+            dirs.push(contents.join("Resources").join("tools").join("ffmpeg"));
+            dirs.push(contents.join("lib"));
+            dirs.push(contents.join("lib").join("ffmpeg").join("bin"));
+            dirs.push(contents.join("lib").join("tools").join("ffmpeg"));
+        }
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_default();
+    dirs.push(cwd.join("bin"));
+    dirs.push(cwd.join("ffmpeg"));
+    dirs.push(cwd.join("runtime").join("ffmpeg"));
+    dirs.push(cwd.join("runtime").join("tools").join("ffmpeg"));
+    dirs.push(cwd.join("runtime").join("tools").join("ffmpeg").join("bin"));
+    dirs.push(cwd.join("tools").join("ffmpeg"));
+    dirs.push(cwd.join("tools").join("ffmpeg").join("bin"));
+    dirs.push(cwd.join("tools").join("vips").join("bin"));
+
+    for dir in dirs {
+        let candidate = dir.join(&file);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    PathBuf::from(name)
+}
+
 /// Reads a boolean environment variable. An unrecognized value is ignored with
 /// a warning, so a typo cannot silently turn a feature on or off.
 fn env_bool(name: &str) -> Option<bool> {
@@ -392,6 +452,14 @@ mod tests {
         assert_eq!(parse_bool("0"), Some(false));
         assert_eq!(parse_bool("Off"), Some(false));
         assert_eq!(parse_bool("maybe"), None);
+    }
+
+    #[test]
+    fn missing_tool_falls_back_to_its_path_name() {
+        assert_eq!(
+            resolve_tool("definitely-not-a-real-media-tool"),
+            PathBuf::from("definitely-not-a-real-media-tool")
+        );
     }
 
     #[test]

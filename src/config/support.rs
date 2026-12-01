@@ -366,19 +366,14 @@ impl MediaSupport {
                 &mut lines,
                 "ffmpeg missing (the route redirects to the original)",
             );
-        } else {
-            push_row(
-                &mut lines,
-                "animations",
-                &self.animations,
-                "ffmpeg -> H.264 MP4",
+        } else if let Some(encoder) = capabilities.encoder {
+            let codec = format!(
+                "ffmpeg -> H.264 MP4 via {} ({})",
+                encoder.name(),
+                encoder.label()
             );
-            push_row(
-                &mut lines,
-                "video",
-                &self.video_containers,
-                "ffmpeg -> H.264 MP4",
-            );
+            push_row(&mut lines, "animations", &self.animations, &codec);
+            push_row(&mut lines, "video", &self.video_containers, &codec);
             push_row(
                 &mut lines,
                 "codecs",
@@ -388,10 +383,20 @@ impl MediaSupport {
             push_note(
                 &mut lines,
                 format!(
-                    "first {} s, {} fps, no audio",
+                    "first {} s, {} fps, no audio{}",
                     crate::helpers::video::TRANSCODE_SECONDS,
-                    crate::helpers::video::TRANSCODE_FPS
+                    crate::helpers::video::TRANSCODE_FPS,
+                    if encoder.is_hardware() {
+                        ", hardware bitrate target is 2x the software baseline"
+                    } else {
+                        ""
+                    }
                 ),
+            );
+        } else {
+            push_note(
+                &mut lines,
+                "no usable H.264 encoder (the route redirects to the original)",
             );
         }
 
@@ -678,6 +683,8 @@ mod tests {
         assert!(lines.contains("lofty"));
         assert!(lines.contains("libvips"));
         assert!(lines.contains("ffmpeg"));
+        // Streaming previews name the selected encoder.
+        assert!(lines.contains("libx264"));
     }
 
     #[test]
@@ -687,6 +694,7 @@ mod tests {
             vips: false,
             ffmpeg: true,
             ffprobe: false,
+            encoder: Some(crate::helpers::video::VideoEncoder::Software),
         };
         let lines = support.report_lines(capabilities, true).join("\n");
 
@@ -708,5 +716,20 @@ mod tests {
 
         assert!(lines.contains("TRANSCODE_ENABLED=false"));
         assert!(lines.contains("501"));
+    }
+
+    #[test]
+    fn report_redirects_without_an_h264_encoder() {
+        let support = MediaSupport::default();
+        let capabilities = Capabilities {
+            vips: true,
+            ffmpeg: true,
+            ffprobe: true,
+            encoder: None,
+        };
+        let lines = support.report_lines(capabilities, true).join("\n");
+
+        assert!(lines.contains("no usable H.264 encoder"));
+        assert!(lines.contains("redirects to the original"));
     }
 }

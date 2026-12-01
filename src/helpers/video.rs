@@ -47,6 +47,273 @@ impl VideoMeta {
     }
 }
 
+/// H.264 encoder used for streaming previews.
+///
+/// Hardware encoders are preferred on every platform. The software entries are
+/// only fallbacks: an LGPL FFmpeg build usually has `h264_mf` on Windows and a
+/// vendor encoder elsewhere, but no `libx264` (which is GPL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoEncoder {
+    /// NVIDIA NVENC (`h264_nvenc`).
+    Nvenc,
+    /// Intel Quick Sync (`h264_qsv`).
+    Qsv,
+    /// AMD AMF (`h264_amf`).
+    Amf,
+    /// Apple VideoToolbox (`h264_videotoolbox`).
+    VideoToolbox,
+    /// Windows Media Foundation (`h264_mf`), hardware or hybrid.
+    MediaFoundation,
+    /// `libx264`, present only in GPL builds.
+    Software,
+    /// Cisco OpenH264 (`libopenh264`), BSD and patent-encumbered.
+    OpenH264,
+}
+
+impl VideoEncoder {
+    /// FFmpeg encoder name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Nvenc => "h264_nvenc",
+            Self::Qsv => "h264_qsv",
+            Self::Amf => "h264_amf",
+            Self::VideoToolbox => "h264_videotoolbox",
+            Self::MediaFoundation => "h264_mf",
+            Self::Software => "libx264",
+            Self::OpenH264 => "libopenh264",
+        }
+    }
+
+    /// Human-readable label for startup reports.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nvenc => "NVIDIA NVENC",
+            Self::Qsv => "Intel Quick Sync",
+            Self::Amf => "AMD AMF",
+            Self::VideoToolbox => "Apple VideoToolbox",
+            Self::MediaFoundation => "Windows Media Foundation",
+            Self::Software => "libx264 (software)",
+            Self::OpenH264 => "OpenH264 (software)",
+        }
+    }
+
+    pub const fn is_hardware(self) -> bool {
+        !matches!(self, Self::Software | Self::OpenH264)
+    }
+
+    /// Parses a `TRANSCODE_ENCODER` value.
+    pub fn from_name(value: &str) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "h264_nvenc" | "nvenc" | "nvidia" => Some(Self::Nvenc),
+            "h264_qsv" | "qsv" | "intel" => Some(Self::Qsv),
+            "h264_amf" | "amf" | "amd" => Some(Self::Amf),
+            "h264_videotoolbox" | "videotoolbox" | "apple" => Some(Self::VideoToolbox),
+            "h264_mf" | "mf" | "mediafoundation" => Some(Self::MediaFoundation),
+            "libx264" | "x264" | "software" => Some(Self::Software),
+            "libopenh264" | "openh264" => Some(Self::OpenH264),
+            _ => None,
+        }
+    }
+
+    /// Picks the first encoder that can actually encode a tiny frame.
+    ///
+    /// `forced` is the optional `TRANSCODE_ENCODER` value. An unknown or
+    /// unusable name is reported and ignored, so a typo falls back to
+    /// auto-detection instead of silently disabling transcodes.
+    pub fn detect(ffmpeg: &Path, forced: Option<&str>) -> Option<Self> {
+        let forced = forced
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"));
+
+        if let Some(value) = forced {
+            if value.eq_ignore_ascii_case("none") {
+                return None;
+            }
+
+            match Self::from_name(value) {
+                Some(encoder) if encoder.probe(ffmpeg) => return Some(encoder),
+                Some(encoder) => eprintln!(
+                    "Warning:  TRANSCODE_ENCODER={value} ({}) is not usable on this machine; \
+                     falling back to auto-detection",
+                    encoder.name()
+                ),
+                None => eprintln!(
+                    "Warning:  ignoring unknown TRANSCODE_ENCODER `{value}`; falling back to \
+                     auto-detection"
+                ),
+            }
+        }
+
+        Self::candidates()
+            .iter()
+            .copied()
+            .find(|encoder| encoder.probe(ffmpeg))
+    }
+
+    /// Encoders tried in order, most desirable first.
+    fn candidates() -> &'static [Self] {
+        #[cfg(target_os = "windows")]
+        const CANDIDATES: &[VideoEncoder] = &[
+            VideoEncoder::Nvenc,
+            VideoEncoder::Qsv,
+            VideoEncoder::Amf,
+            VideoEncoder::MediaFoundation,
+            VideoEncoder::Software,
+            VideoEncoder::OpenH264,
+        ];
+        #[cfg(target_os = "macos")]
+        const CANDIDATES: &[VideoEncoder] = &[
+            VideoEncoder::VideoToolbox,
+            VideoEncoder::Software,
+            VideoEncoder::OpenH264,
+        ];
+        #[cfg(all(unix, not(target_os = "macos")))]
+        const CANDIDATES: &[VideoEncoder] = &[
+            VideoEncoder::Nvenc,
+            VideoEncoder::Qsv,
+            VideoEncoder::Software,
+            VideoEncoder::OpenH264,
+        ];
+        #[cfg(not(any(windows, unix)))]
+        const CANDIDATES: &[VideoEncoder] = &[VideoEncoder::Software, VideoEncoder::OpenH264];
+
+        CANDIDATES
+    }
+
+    /// Runs a one-frame encode into the null muxer.
+    ///
+    /// The probe uses the same encoder arguments as a real transcode, so an
+    /// option that the installed FFmpeg does not understand rejects the
+    /// encoder now instead of failing every preview later. The frame is
+    /// 640x360 because NVENC rejects very small inputs.
+    fn probe(self, ffmpeg: &Path) -> bool {
+        let mut command = Command::new(ffmpeg);
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:r=30:d=0.2",
+        ]);
+        command.args(self.args(1_000));
+        command
+            .args(["-frames:v", "1", "-an", "-sn", "-dn", "-f", "null", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// Target bitrate for one output size, in kbit/s.
+    ///
+    /// Hardware encoders trade compression efficiency for speed, so their
+    /// target is twice the software baseline. The value is only a starting
+    /// point; `-maxrate` and `-bufsize` bound the peaks.
+    pub fn target_bitrate_kbps(self, width: u32, height: u32) -> u32 {
+        const BITS_PER_PIXEL: f64 = 0.11;
+
+        let baseline =
+            (f64::from(width) * f64::from(height) * f64::from(TRANSCODE_FPS) * BITS_PER_PIXEL
+                / 1000.0)
+                .round()
+                .clamp(400.0, 20_000.0) as u32;
+
+        if self.is_hardware() {
+            baseline.saturating_mul(2).min(40_000)
+        } else {
+            baseline
+        }
+    }
+
+    /// Encoder-specific FFmpeg arguments.
+    fn args(self, bitrate_kbps: u32) -> Vec<String> {
+        let bitrate = format!("{bitrate_kbps}k");
+        let maxrate = format!("{}k", bitrate_kbps.saturating_mul(3) / 2);
+        let bufsize = format!("{}k", bitrate_kbps.saturating_mul(3));
+
+        let mut args = vec!["-c:v".to_string(), self.name().to_string()];
+
+        match self {
+            Self::Software => {
+                for arg in ["-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"] {
+                    args.push(arg.to_string());
+                }
+            }
+            Self::OpenH264 => {
+                args.extend([
+                    "-b:v".to_string(),
+                    bitrate,
+                    "-pix_fmt".to_string(),
+                    "yuv420p".to_string(),
+                ]);
+            }
+            Self::Nvenc => {
+                for arg in ["-preset", "p5", "-tune", "hq", "-rc", "vbr"] {
+                    args.push(arg.to_string());
+                }
+                args.extend(rate_args(&bitrate, &maxrate, &bufsize));
+                for arg in ["-pix_fmt", "yuv420p"] {
+                    args.push(arg.to_string());
+                }
+            }
+            Self::Qsv => {
+                for arg in ["-preset", "medium"] {
+                    args.push(arg.to_string());
+                }
+                args.extend(rate_args(&bitrate, &maxrate, &bufsize));
+                for arg in ["-pix_fmt", "nv12"] {
+                    args.push(arg.to_string());
+                }
+            }
+            Self::Amf => {
+                for arg in ["-quality", "quality", "-rc", "vbr_peak"] {
+                    args.push(arg.to_string());
+                }
+                args.extend(rate_args(&bitrate, &maxrate, &bufsize));
+                for arg in ["-pix_fmt", "yuv420p"] {
+                    args.push(arg.to_string());
+                }
+            }
+            Self::VideoToolbox => {
+                args.extend(rate_args(&bitrate, &maxrate, &bufsize));
+                for arg in ["-pix_fmt", "yuv420p"] {
+                    args.push(arg.to_string());
+                }
+            }
+            Self::MediaFoundation => {
+                for arg in ["-rate_control", "pc_vbr"] {
+                    args.push(arg.to_string());
+                }
+                args.extend(rate_args(&bitrate, &maxrate, &bufsize));
+                for arg in ["-pix_fmt", "yuv420p"] {
+                    args.push(arg.to_string());
+                }
+            }
+        }
+
+        // A two-second GOP keeps the fragmented MP4 starting quickly.
+        args.extend(["-g".to_string(), (TRANSCODE_FPS * 2).to_string()]);
+        args
+    }
+}
+
+fn rate_args(bitrate: &str, maxrate: &str, bufsize: &str) -> Vec<String> {
+    vec![
+        "-b:v".to_string(),
+        bitrate.to_string(),
+        "-maxrate".to_string(),
+        maxrate.to_string(),
+        "-bufsize".to_string(),
+        bufsize.to_string(),
+    ]
+}
+
 /// Reads metadata without starting a process, for containers that have a
 /// compiled-in parser.
 ///
@@ -571,31 +838,87 @@ pub const TRANSCODE_SECONDS: u32 = 10;
 /// Output frame rate of a streaming preview.
 pub const TRANSCODE_FPS: u32 = 30;
 
+/// What to encode for one streaming preview request.
+pub struct TranscodeRequest<'a> {
+    pub source: &'a Path,
+    pub direction: char,
+    pub size: u32,
+    /// Stored source dimensions, used only to estimate the output bitrate.
+    /// `0` falls back to a 16:9 aspect ratio.
+    pub source_width: i64,
+    pub source_height: i64,
+    pub encoder: VideoEncoder,
+}
+
+/// Output size after capping one axis and keeping both axes even.
+///
+/// H.264 4:2:0 requires even dimensions. The result mirrors the FFmpeg scale
+/// filter, which is important because the same values drive the bitrate guess.
+pub fn scaled_dimensions(
+    direction: char,
+    size: u32,
+    source_width: i64,
+    source_height: i64,
+) -> (u32, u32) {
+    let limit = size.max(2);
+    let (width, height) = if source_width > 0 && source_height > 0 {
+        (source_width as f64, source_height as f64)
+    } else {
+        // A large 16:9 frame makes the requested cap decide the output size.
+        (1600.0, 900.0)
+    };
+
+    match direction {
+        'w' => {
+            let out_width = even(width.min(f64::from(limit)) as u32);
+            let out_height = even((height * f64::from(out_width) / width).round() as u32);
+            (out_width, out_height)
+        }
+        'h' => {
+            let out_height = even(height.min(f64::from(limit)) as u32);
+            let out_width = even((width * f64::from(out_height) / height).round() as u32);
+            (out_width, out_height)
+        }
+        _ => (even(limit), even(limit)),
+    }
+}
+
+fn even(value: u32) -> u32 {
+    (value.max(2) / 2) * 2
+}
+
 /// Starts an FFmpeg process that writes a fragmented MP4 of the first
 /// [`TRANSCODE_SECONDS`] seconds to stdout.
 ///
 /// The output is capped at the requested width or height without upscaling,
 /// has no audio and runs at a constant [`TRANSCODE_FPS`], mirroring what the
-/// thumbnail endpoint produces for still images. Fragmented MP4 lets the
-/// player start before the whole clip is encoded.
+/// thumbnail endpoint produces for still images. Hardware encoders receive a
+/// bitrate target (roughly twice the software baseline) because their
+/// compression efficiency is lower.
 pub fn spawn_transcode(
     ffmpeg: &Path,
-    source: &Path,
-    direction: char,
-    size: u32,
+    request: &TranscodeRequest<'_>,
 ) -> Result<tokio::process::Child, String> {
     // `-2` keeps the other axis proportional and even; the rounded expression
     // keeps the requested axis even too, which H.264 4:2:0 requires.
-    let scale = match direction {
-        'w' => format!("scale='trunc(min(iw,{size})/2)*2':-2"),
-        'h' => format!("scale=-2:'trunc(min(ih,{size})/2)*2'"),
+    let scale = match request.direction {
+        'w' => format!("scale='trunc(min(iw,{})/2)*2':-2", request.size),
+        'h' => format!("scale=-2:'trunc(min(ih,{})/2)*2'", request.size),
         _ => return Err("transcode direction must be w or h".to_string()),
     };
+
+    let (out_width, out_height) = scaled_dimensions(
+        request.direction,
+        request.size,
+        request.source_width,
+        request.source_height,
+    );
+    let bitrate = request.encoder.target_bitrate_kbps(out_width, out_height);
 
     tokio::process::Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         .arg("-i")
-        .arg(source)
+        .arg(request.source)
         .args([
             "-map",
             "0:V:0",
@@ -608,14 +931,9 @@ pub fn spawn_transcode(
             "-an",
             "-sn",
             "-dn",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "23",
-            "-pix_fmt",
-            "yuv420p",
+        ])
+        .args(request.encoder.args(bitrate))
+        .args([
             "-movflags",
             "frag_keyframe+empty_moov+default_base_moof",
             "-f",
@@ -791,5 +1109,36 @@ mod tests {
         assert_eq!(frame_timestamp(Some(10.0)), 2.0);
         assert_eq!(frame_timestamp(Some(1.0)), 0.5);
         assert_eq!(frame_timestamp(None), 0.0);
+    }
+
+    #[test]
+    fn scaled_dimensions_cap_one_axis_and_stay_even() {
+        assert_eq!(scaled_dimensions('h', 144, 1280, 720), (256, 144));
+        assert_eq!(scaled_dimensions('w', 320, 1280, 720), (320, 180));
+        assert_eq!(scaled_dimensions('h', 9999, 320, 240), (320, 240));
+        // Unknown dimensions fall back to 16:9 instead of a zero bitrate.
+        assert_eq!(scaled_dimensions('h', 144, 0, 0), (256, 144));
+        // Odd sizes are rounded down to the nearest even value.
+        assert_eq!(scaled_dimensions('h', 145, 1280, 720), (256, 144));
+    }
+
+    #[test]
+    fn hardware_bitrate_is_twice_the_software_baseline() {
+        let software = VideoEncoder::Software.target_bitrate_kbps(1280, 720);
+        let hardware = VideoEncoder::Nvenc.target_bitrate_kbps(1280, 720);
+
+        assert_eq!(hardware, software * 2);
+        assert!(hardware > software);
+    }
+
+    #[test]
+    fn encoder_arguments_name_the_expected_codec() {
+        let nvenc = VideoEncoder::Nvenc.args(6_000);
+        assert!(nvenc.windows(2).any(|pair| pair == ["-c:v", "h264_nvenc"]));
+        assert!(nvenc.windows(2).any(|pair| pair == ["-b:v", "6000k"]));
+
+        let software = VideoEncoder::Software.args(3_000);
+        assert!(software.windows(2).any(|pair| pair == ["-c:v", "libx264"]));
+        assert!(software.windows(2).any(|pair| pair == ["-crf", "23"]));
     }
 }
