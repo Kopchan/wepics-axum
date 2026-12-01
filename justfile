@@ -38,6 +38,16 @@ prod:
   @cargo run --release
 
 
+# Build and run the application in release mode with bundled media tools
+[group: 'Development & Run']
+[env("PATH", vips_dir / "bin" + path_sep + env("PATH"))]
+[env("LIBVIPS_LIB_DIR",     vips_dir / "lib")]
+[env("LIBVIPS_INCLUDE_DIR", vips_dir / "include")]
+[env("PKG_CONFIG_PATH",     pkg_config_path)]
+prod-bundled: tools
+  @cargo run --release
+
+
 # --- Build & Distribution ---
 
 # Build release binary (optionally: just build --data-dir=<>)
@@ -67,7 +77,7 @@ package:
 [env("LIBVIPS_INCLUDE_DIR", vips_dir / "include")]
 [env("PKG_CONFIG_PATH",     pkg_config_path)]
 package-bundled:
-    @cargo packager --release
+  @cargo packager --release
 
 # Build release binary and package the installer
 [group: 'Build & Distribution']
@@ -152,12 +162,12 @@ audit:
 # Update dependencies to latest compatible versions in Cargo.lock
 [group: 'Dependencies']
 update:
-  cargo update
+  @cargo update
 
 # Display the dependency graph
 [group: 'Dependencies']
 tree:
-  cargo tree
+  @cargo tree
 
 
 # --- Environment diagnostics ---
