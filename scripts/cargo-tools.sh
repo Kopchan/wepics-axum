@@ -21,6 +21,13 @@ fi
 
 if [[ "$has_libvips" -eq 1 ]]; then
     export LIBVIPS_LIB_DIR="$VIPS/lib"
+    # Some cargo layouts (e.g. test harnesses under `target/<profile>/build/`)
+    # sit outside the baked-in rpath. Make the bundled library discoverable at
+    # run time too, not just at link time.
+    case "$(uname -s)" in
+        Darwin) export DYLD_LIBRARY_PATH="$VIPS/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" ;;
+        *) export LD_LIBRARY_PATH="$VIPS/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+    esac
     [[ -d "$VIPS/include" ]] && export LIBVIPS_INCLUDE_DIR="$VIPS/include"
     if [[ -d "$VIPS/lib/pkgconfig" ]]; then
         export PKG_CONFIG_PATH="$VIPS/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
