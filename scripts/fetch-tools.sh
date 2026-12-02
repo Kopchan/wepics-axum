@@ -93,12 +93,17 @@ fetch_ffmpeg() {
     require tar
     mkdir -p "$CACHE" "$FFMPEG_DIR"
     step "Fetching LGPL shared FFmpeg for $platform"
-    # BtbN publishes stable versioned assets and moving master assets. Pick the
-    # first matching versioned asset from the latest release.
-    url="$(curl -fsSL -H 'User-Agent: wepics-tools' \
-        https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest \
+    # BtbN publishes stable versioned assets and moving master assets. Prefer a
+    # versioned build: the moving master asset is briefly replaced/retagged and
+    # can return 403 while GitHub regenerates it.
+    assets="$(curl -fsSL -H 'User-Agent: wepics-tools' \
+        https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest \
         | grep -o '"browser_download_url": *"[^"]*'"$platform"'-lgpl-shared[^"]*"' \
-        | head -n 1 | sed 's/.*"\(https[^"]*\)".*/\1/')"
+        | sed 's/.*"\(https[^"]*\)".*/\1/')"
+    url="$(printf '%s\n' "$assets" | grep -v 'ffmpeg-master' | head -n 1 || true)"
+    if [[ -z "$url" ]]; then
+        url="$(printf '%s\n' "$assets" | head -n 1 || true)"
+    fi
 
     if [[ -z "$url" ]]; then
         echo "No LGPL shared FFmpeg asset found for $platform." >&2
@@ -107,9 +112,9 @@ fetch_ffmpeg() {
 
     archive="$CACHE/ffmpeg-${platform}.tar.xz"
     asset="$(basename "$url")"
-    # GitHub's release-asset CDN can return a transient 403 to unauthenticated
-    # CI requests. Prefer an authenticated `gh` download when a token is
-    # available, and fall back to curl with retries.
+    # GitHub's release-asset CDN can return a transient 403. Prefer an
+    # authenticated `gh` download when a token is available, then retry curl
+    # explicitly (curl does not reliably retry a 403 on its own).
     downloaded=0
     if [[ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]] && command -v gh >/dev/null 2>&1; then
         if gh release download latest --repo FFmpeg-Builds/FFmpeg-Builds \
@@ -119,7 +124,18 @@ fetch_ffmpeg() {
         fi
     fi
     if [[ "$downloaded" -eq 0 ]]; then
-        curl --retry 5 --retry-all-errors --retry-delay 5 -fL "$url" -o "$archive"
+        for attempt in 1 2 3 4 5 6; do
+            if curl -fL "$url" -o "$archive"; then
+                downloaded=1
+                break
+            fi
+            echo "download attempt $attempt failed; retrying in 10s" >&2
+            sleep 10
+        done
+    fi
+    if [[ "$downloaded" -eq 0 ]]; then
+        echo "Failed to download $url" >&2
+        return 1
     fi
     mkdir -p "$FFMPEG_DIR"
     tar -xJf "$archive" -C "$FFMPEG_DIR" --strip-components=1
