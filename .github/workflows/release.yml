@@ -108,12 +108,6 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
-      - name: Install AppImage tooling
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
-
       - name: Install WiX for MSI
         if: matrix.name == 'windows-x64'
         shell: pwsh
@@ -164,6 +158,18 @@ jobs:
           # FFmpeg live in our tools directory, so point it there.
           if [[ "${{ runner.os }}" == "Linux" ]]; then
             export LD_LIBRARY_PATH="$PWD/tools/ffmpeg/lib:$PWD/tools/vips/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+            # cargo-packager writes the AppRun helper with mode 0764. The
+            # current appimagetool rejects anything below 0755, so pre-seed
+            # the cache with an executable copy and it will be reused as-is.
+            cache="$HOME/.cache/.cargo-packager/AppImage"
+            arch="$(uname -m)"
+            mkdir -p "$cache"
+            if [[ ! -f "$cache/AppRun-$arch" ]]; then
+              curl -fL --retry 5 --retry-all-errors -o "$cache/AppRun-$arch" \
+                "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch"
+            fi
+            chmod 755 "$cache/AppRun-$arch"
           fi
           cargo packager --release --formats "${{ matrix.formats }}"
 
