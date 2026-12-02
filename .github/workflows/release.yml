@@ -97,8 +97,6 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
-      - uses: extractions/setup-just@v2
-
       - name: Install AppImage tooling
         if: runner.os == 'Linux'
         run: |
@@ -122,19 +120,39 @@ jobs:
         run: bash scripts/fetch-ffmpeg-macos.sh
 
       - name: Fetch and stage media tools
+        if: runner.os != 'Windows'
         shell: bash
-        run: just tools
+        run: bash scripts/fetch-tools.sh all
+
+      - name: Fetch and stage media tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/fetch-tools.ps1 -Mode all
 
       - name: Install cargo-packager
         run: cargo install --locked cargo-packager
 
       - name: Build release
+        if: runner.os != 'Windows'
         shell: bash
-        run: just build
+        run: bash scripts/cargo-tools.sh build --release
+
+      - name: Build release (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/cargo-tools.ps1 build --release
 
       - name: Package installers
         shell: bash
-        run: cargo packager --release --formats "${{ matrix.formats }}"
+        run: |
+          set -euo pipefail
+          # linuxdeploy scans the binary's NEEDED entries and looks the shared
+          # libraries up in system paths / LD_LIBRARY_PATH. libvips lives in
+          # our tools directory, so point it there.
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            export LD_LIBRARY_PATH="$PWD/tools/vips/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          fi
+          cargo packager --release --formats "${{ matrix.formats }}"
 
       - name: Create portable archive (Windows)
         if: runner.os == 'Windows'
