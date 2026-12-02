@@ -18,7 +18,7 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 
 use crate::error::AppError;
-use crate::helpers::thumb::{parse_spec, render};
+use crate::helpers::thumb::{NO_COVER, parse_spec, render, render_cover};
 use crate::models::{Media, MediaType};
 use crate::resolvers::{resolve_album, resolve_media};
 use crate::state::AppState;
@@ -40,10 +40,14 @@ pub async fn get_thumb(
 
     if !matches!(
         media.r#type,
-        MediaType::Image | MediaType::Animated | MediaType::Vector | MediaType::Video
+        MediaType::Image
+            | MediaType::Animated
+            | MediaType::Vector
+            | MediaType::Video
+            | MediaType::Audio
     ) {
         return Err(AppError::BadRequest(
-            "previews are only available for images and videos".into(),
+            "previews are only available for images, videos and audio".into(),
         ));
     }
 
@@ -98,6 +102,7 @@ pub async fn get_thumb(
     let key = format!("{direction}{size}/{}", media.hash);
     let width = media.width;
     let height = media.height;
+    let media_type = media.r#type;
     let cache_path_clone = cache_path.clone();
     let render_source = render_source.unwrap_or(source);
 
@@ -109,8 +114,9 @@ pub async fn get_thumb(
                 return Ok(existing);
             }
 
-            let bytes = tokio::task::spawn_blocking(move || {
-                render(&render_source, direction, size, width, height)
+            let bytes = tokio::task::spawn_blocking(move || match media_type {
+                MediaType::Audio => render_cover(&render_source, direction, size),
+                _ => render(&render_source, direction, size, width, height),
             })
             .await
             .map_err(|err| format!("thumbnail worker failed: {err}"))??;
@@ -130,7 +136,13 @@ pub async fn get_thumb(
             Ok(bytes)
         })
         .await
-        .map_err(AppError::Internal)?;
+        .map_err(|err| {
+            if err.as_str() == NO_COVER {
+                AppError::NotFound
+            } else {
+                AppError::Internal(err)
+            }
+        })?;
 
     // Извлекаем Vec<u8> без копирования, если мы последний владелец Arc, или клонируем при необходимости
     let bytes = Arc::unwrap_or_clone(shared_bytes);
@@ -215,9 +227,7 @@ async fn degraded_preview(
                 ))),
             }
         }
-        _ => Err(AppError::BadRequest(
-            "previews are only available for images and videos".into(),
-        )),
+        MediaType::Audio => Err(AppError::NotFound),
     }
 }
 
