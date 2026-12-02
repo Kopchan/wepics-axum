@@ -95,6 +95,8 @@ fn bundled_prefix() -> Option<std::path::PathBuf> {
         dirs.push(dir.join("..").join("tools").join("vips"));
         dirs.push(dir.join("..").join("..").join("tools").join("vips"));
         dirs.push(dir.join("..").join("lib").join("tools").join("vips"));
+        // macOS .app: Contents/MacOS -> Contents/Resources.
+        dirs.push(dir.join("..").join("Resources").join("tools").join("vips"));
     }
 
     if let Ok(cwd) = std::env::current_dir() {

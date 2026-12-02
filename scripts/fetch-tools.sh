@@ -4,8 +4,9 @@
 # Both Linux and macOS get a prebuilt, self-contained libvips shared library
 # from `@img/sharp-libvips-*` (lovell/sharp-libvips) — one ~19 MB file with all
 # codecs compiled in, no system libvips, no sudo, and no GPL/AGPL components.
-# FFmpeg comes from BtbN's LGPL shared builds on Linux; macOS uses Homebrew
-# until an official LGPL macOS archive is wired up.
+# FFmpeg comes from BtbN's LGPL shared builds on Linux. macOS has no BtbN
+# asset and Homebrew's FFmpeg is GPL, so `scripts/fetch-ffmpeg-macos.sh` builds
+# a minimal `--disable-gpl` FFmpeg from source for the portable bundle.
 #
 # The server degrades gracefully when a tool is missing, so this script is
 # optional during development.
@@ -83,7 +84,7 @@ fetch_ffmpeg() {
     local platform url archive
     if ! platform="$(ffmpeg_platform)"; then
         case $? in
-            1) echo "macOS: install FFmpeg with Homebrew (brew install ffmpeg)." >&2; return 0 ;;
+            1) echo "macOS: install FFmpeg with Homebrew (brew install ffmpeg), or run scripts/fetch-ffmpeg-macos.sh for the portable LGPL bundle." >&2; return 0 ;;
             *) return 1 ;;
         esac
     fi
