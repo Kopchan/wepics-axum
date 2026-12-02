@@ -34,7 +34,7 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       changed: ${{ steps.check.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -95,12 +95,12 @@ jobs:
             arch: arm64
             formats: nsis
           - name: macos-arm64
-            os: macos-14
+            os: macos-15
             arch: arm64
             formats: dmg
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -133,6 +133,8 @@ jobs:
       - name: Fetch and stage media tools
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/fetch-tools.sh all
 
       - name: Fetch and stage media tools (Windows)
@@ -158,10 +160,10 @@ jobs:
         run: |
           set -euo pipefail
           # linuxdeploy scans the binary's NEEDED entries and looks the shared
-          # libraries up in system paths / LD_LIBRARY_PATH. libvips lives in
-          # our tools directory, so point it there.
+          # libraries up in system paths / LD_LIBRARY_PATH. Both libvips and
+          # FFmpeg live in our tools directory, so point it there.
           if [[ "${{ runner.os }}" == "Linux" ]]; then
-            export LD_LIBRARY_PATH="$PWD/tools/vips/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export LD_LIBRARY_PATH="$PWD/tools/ffmpeg/lib:$PWD/tools/vips/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           fi
           cargo packager --release --formats "${{ matrix.formats }}"
 
@@ -203,7 +205,7 @@ jobs:
             \( -name '*.AppImage' -o -name '*.deb' -o -name '*.dmg' \) \
             -exec cp {} "dist/" \;
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: dist/*
@@ -215,12 +217,12 @@ jobs:
     if: needs.version.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.version.outputs.version }}
           name: v${{ needs.version.outputs.version }}
