@@ -40,7 +40,7 @@ $Available = [bool]($HasLib -or $HasSystem)
 
 # Only commands that link binaries need libvips; `cargo check`/`clippy` do not.
 $Sub = if ($args.Count -gt 0) { [string]$args[0] } else { "" }
-$Links = $Sub -in @("build", "run", "test", "bench", "install", "packager")
+$Links = $Sub -in @("build", "run", "test", "bench", "install")
 
 if ($Links -and -not $Available) {
     Write-Host "note: libvips was not found (no tools\vips and no system libvips)." -ForegroundColor Yellow

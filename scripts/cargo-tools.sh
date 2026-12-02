@@ -37,7 +37,7 @@ fi
 
 # Only commands that link binaries need libvips; `cargo check`/`clippy` do not.
 case "${1:-}" in
-    build|run|test|bench|install|packager) links=1 ;;
+    build|run|test|bench|install) links=1 ;;
     *) links=0 ;;
 esac
 

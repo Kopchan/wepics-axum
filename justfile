@@ -39,7 +39,7 @@ build $WEPICS_DATA_DIR="":
 # Package the installer
 [group: 'Build & Distribution']
 package:
-  @{{ cargo_cmd }} packager --release
+  @cargo packager --release
 
 # Build release binary and package the installer
 [group: 'Build & Distribution']
@@ -71,12 +71,12 @@ tools: tools-fetch tools-check tools-stage
 # Check main code for compilation errors
 [group: 'Code Quality & Testing']
 check:
-  @{{ cargo_cmd }} check
+  @cargo check
 
 # Check all targets (main code, tests, examples...) for compilation errors
 [group: 'Code Quality & Testing']
 check-all:
-  @{{ cargo_cmd }} check --all-targets
+  @cargo check --all-targets
 
 # Run all tests across the workspace
 [group: 'Code Quality & Testing']
@@ -86,7 +86,7 @@ test:
 # Run Clippy linter with strict warnings
 [group: 'Code Quality & Testing']
 lint:
-  @{{ cargo_cmd }} clippy --all-targets --all-features -- -D warnings
+  @cargo clippy --all-targets --all-features -- -D warnings
 
 
 # --- Dependencies ---
