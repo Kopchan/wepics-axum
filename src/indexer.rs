@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
+use lofty::file::{AudioFile, TaggedFileExt};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -1320,12 +1321,49 @@ fn needs_video_metadata(media_type: MediaType) -> bool {
     matches!(media_type, MediaType::Video | MediaType::Animated)
 }
 
+/// Reads audio duration and the embedded cover dimensions with `lofty`.
+///
+/// Cover art is only used for its intrinsic size here; previews for audio are
+/// not rendered yet. Tags lie, so a malformed file simply yields no metadata
+/// instead of failing the index pass.
+fn probe_audio(path: &Path) -> Option<ProbedMetadata> {
+    let tagged = lofty::read_from_path(path).ok()?;
+    let seconds = tagged.properties().duration().as_secs_f64();
+    let duration_sec = (seconds.is_finite() && seconds > 0.0).then_some(seconds);
+
+    let (width, height) = tagged
+        .primary_tag()
+        .or_else(|| tagged.first_tag())
+        .and_then(|tag| tag.pictures().first())
+        .and_then(|picture| imagesize::blob_size(picture.data()).ok())
+        .map(|size| {
+            (
+                i64::try_from(size.width).unwrap_or(i64::MAX),
+                i64::try_from(size.height).unwrap_or(i64::MAX),
+            )
+        })
+        .unwrap_or((0, 0));
+
+    Some(ProbedMetadata {
+        width,
+        height,
+        duration_sec,
+        ..ProbedMetadata::default()
+    })
+}
+
 fn probe_metadata(
     path: &Path,
     media_type: MediaType,
     ffprobe: &Path,
     ffprobe_available: bool,
 ) -> ProbedMetadata {
+    // Audio tags/properties and embedded cover art are read in-process with
+    // `lofty`; no external program is needed for mp3/flac/ogg/wav/m4a/...
+    if media_type == MediaType::Audio {
+        return probe_audio(path).unwrap_or_default();
+    }
+
     // MP4/M4V/MOV and MKV/WebM are parsed in-process; FFprobe covers other
     // containers, GIF/APNG timing, and codecs the built-in parsers cannot
     // name. Without either parser, videos cannot be indexed, while animations
@@ -1407,4 +1445,49 @@ type IndexResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// Adds the failing step to an error, so a bare `(code: 14)` becomes actionable.
 fn step<E: std::fmt::Display>(context: &str, error: E) -> Box<dyn std::error::Error + Send + Sync> {
     format!("{context}: {error}").into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal PCM WAV header followed by silence. `lofty` derives the
+    /// duration from the data-chunk size and the format byte rate.
+    fn wav_bytes(seconds: u32) -> Vec<u8> {
+        let sample_rate = 8_000u32;
+        let channels = 1u16;
+        let bits = 8u16;
+        let data_len = seconds * sample_rate * u32::from(channels) * u32::from(bits) / 8;
+        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits) / 8;
+        let block_align = channels * bits / 8;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(44 + data_len as usize, 0);
+        out
+    }
+
+    #[test]
+    fn audio_duration_is_read_in_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, wav_bytes(2)).unwrap();
+
+        let metadata = probe_audio(&path).expect("wav header is readable");
+        let duration = metadata.duration_sec.expect("duration");
+        assert!((duration - 2.0).abs() < 0.01, "duration={duration}");
+        assert_eq!(metadata.width, 0);
+        assert_eq!(metadata.height, 0);
+    }
 }
