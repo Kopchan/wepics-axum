@@ -218,6 +218,8 @@ async fn changed_static_file_is_recompressed_on_the_fly() {
     config.media_dir = dir.path().join("media");
     config.cache_dir = dir.path().join("cache");
     config.public_dir = public.clone();
+    // This test rewrites the source and expects the next request to pick it up.
+    config.static_cache_recheck = Duration::ZERO;
     let config = Arc::new(config);
 
     let pool = test_pool().await;

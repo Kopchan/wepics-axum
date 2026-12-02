@@ -14,7 +14,7 @@
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -34,6 +34,11 @@ use crate::config::AppConfig;
 const MIN_COMPRESS_BYTES: u64 = 512;
 /// Refuse to load huge files into memory on cache misses.
 const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+/// How long a cached entry is trusted without re-checking the source `mtime`.
+/// Static assets are build artifacts, so a few seconds of staleness is fine and
+/// avoids one `stat` syscall per request. Overridable via
+/// `STATIC_CACHE_RECHECK_MS` / [`AppConfig::static_cache_recheck`].
+const DEFAULT_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Encoding {
@@ -85,12 +90,15 @@ struct Entry {
     content_type: HeaderValue,
     etag: HeaderValue,
     last_modified: Option<HeaderValue>,
+    /// When the source metadata was last checked; throttles `stat` calls.
+    checked_at: Instant,
 }
 
 #[derive(Clone)]
 pub struct StaticCompressionCache {
     public_dir: PathBuf,
     compressed_dir: PathBuf,
+    recheck_interval: Duration,
     entries: Arc<DashMap<(PathBuf, Encoding), Entry>>,
 }
 
@@ -99,13 +107,19 @@ impl StaticCompressionCache {
         Self {
             public_dir: public_dir.into(),
             compressed_dir: compressed_dir.into(),
+            recheck_interval: DEFAULT_RECHECK_INTERVAL,
             entries: Arc::new(DashMap::new()),
         }
     }
 
     /// Builds the cache from the application config.
     pub fn from_config(config: &AppConfig) -> Self {
-        Self::new(&config.public_dir, config.compressed_public_dir())
+        Self {
+            public_dir: config.public_dir.clone(),
+            compressed_dir: config.compressed_public_dir(),
+            recheck_interval: config.static_cache_recheck,
+            entries: Arc::new(DashMap::new()),
+        }
     }
 
     fn compressed_path(&self, relative: &Path, encoding: Encoding) -> PathBuf {
@@ -114,24 +128,34 @@ impl StaticCompressionCache {
 
     /// Returns fresh metadata for one representation, compressing the source
     /// first when the cached file is missing or older than the source.
-    async fn ensure(
-        &self,
-        relative: &Path,
-        encoding: Encoding,
-        source: &Path,
-        source_metadata: &std::fs::Metadata,
-    ) -> Option<Entry> {
+    ///
+    /// The source `mtime` is only read once per [`RECHECK_INTERVAL`]; within
+    /// that window the in-memory entry is returned without touching the disk.
+    async fn ensure(&self, relative: &Path, encoding: Encoding, source: &Path) -> Option<Entry> {
+        let key = (relative.to_path_buf(), encoding);
+        let now = Instant::now();
+
+        if let Some(entry) = self.entries.get(&key)
+            && now.saturating_duration_since(entry.checked_at) < self.recheck_interval
+        {
+            return Some((*entry).clone());
+        }
+
+        let source_metadata = tokio::fs::metadata(source).await.ok()?;
+        if !source_metadata.is_file() || source_metadata.len() < MIN_COMPRESS_BYTES {
+            return None;
+        }
         let source_len = source_metadata.len();
         let Ok(source_modified) = source_metadata.modified() else {
             return None;
         };
-        let key = (relative.to_path_buf(), encoding);
 
-        if let Some(entry) = self.entries.get(&key)
+        if let Some(mut entry) = self.entries.get_mut(&key)
             && entry.source_len == source_len
             && entry.source_modified == source_modified
         {
-            return Some(entry.clone());
+            entry.checked_at = now;
+            return Some((*entry).clone());
         }
 
         let destination = self.compressed_path(relative, encoding);
@@ -173,6 +197,7 @@ impl StaticCompressionCache {
             content_type: content_type(relative),
             etag: etag(source_len, source_modified, encoding),
             last_modified: HeaderValue::from_str(&httpdate::fmt_http_date(source_modified)).ok(),
+            checked_at: now,
         };
 
         self.entries.insert(key, entry.clone());
@@ -291,7 +316,7 @@ fn compressed_is_fresh(destination: &Path, source_modified: SystemTime) -> bool 
 fn compress_to_file(source: &Path, destination: &Path, encoding: Encoding) -> std::io::Result<()> {
     let metadata = std::fs::metadata(source)?;
     if metadata.len() > MAX_SOURCE_BYTES {
-        return Err(std::io::Error::other("file is too large to compress"));
+        return Err(std::io::Error::other("WARN: file is too large to compress"));
     }
 
     let data = std::fs::read(source)?;
@@ -361,17 +386,7 @@ pub async fn compress_and_cache_static(
     }
 
     let source = cache.public_dir.join(&relative);
-    let Ok(source_metadata) = tokio::fs::metadata(&source).await else {
-        return next.run(req).await;
-    };
-    if !source_metadata.is_file() || source_metadata.len() < MIN_COMPRESS_BYTES {
-        return next.run(req).await;
-    }
-
-    let Some(entry) = cache
-        .ensure(&relative, encoding, &source, &source_metadata)
-        .await
-    else {
+    let Some(entry) = cache.ensure(&relative, encoding, &source).await else {
         return next.run(req).await;
     };
 
