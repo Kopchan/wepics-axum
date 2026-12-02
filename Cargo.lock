@@ -2644,7 +2644,6 @@ dependencies = [
  "dashmap",
  "flate2",
  "getrandom 0.4.3",
- "hex",
  "hmac",
  "httpdate",
  "ico",
