@@ -47,6 +47,7 @@
 //! | `DISABLED_TOOLS` | force tools off for testing degradation (`vips,ffmpeg,ffprobe`) | — |
 //! | `TRANSCODE_ENABLED` | serve streaming video previews under `/transc/v1` | `true` |
 //! | `TRANSCODE_ENCODER` | force an H.264 encoder (`h264_nvenc`, `h264_qsv`, `h264_amf`, `h264_mf`, `h264_videotoolbox`, `libx264`, `libopenh264`, `none`) | auto-detect |
+//! | `STATIC_CACHE_RECHECK_MS` | how long a precompressed static file is trusted before re-checking its `mtime` | `5000` |
 //!
 //! Media lists are comma-separated; unknown codecs are ignored and an empty
 //! result restores the default. See [`support`] for the exact rules and the
@@ -63,6 +64,7 @@ pub mod vips;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use support::MediaSupport;
 
@@ -124,6 +126,9 @@ pub struct AppConfig {
     /// Optional `TRANSCODE_ENCODER` override. `None` auto-detects a hardware
     /// encoder and falls back to a software one.
     pub transcode_encoder: Option<String>,
+    /// How long a precompressed static entry is trusted before the source
+    /// `mtime` is checked again. `0` re-checks every request.
+    pub static_cache_recheck: Duration,
 }
 
 impl AppConfig {
@@ -150,6 +155,7 @@ impl AppConfig {
             disabled_tools: Vec::new(),
             transcode_enabled: true,
             transcode_encoder: None,
+            static_cache_recheck: Duration::from_secs(5),
             data_dir,
         }
     }
@@ -206,6 +212,9 @@ impl AppConfig {
             disabled_tools: tool_list(env_string("DISABLED_TOOLS").as_deref()),
             transcode_enabled: env_bool("TRANSCODE_ENABLED").unwrap_or(defaults.transcode_enabled),
             transcode_encoder: env_string("TRANSCODE_ENCODER"),
+            static_cache_recheck: env_number("STATIC_CACHE_RECHECK_MS")
+                .map(Duration::from_millis)
+                .unwrap_or(defaults.static_cache_recheck),
             data_dir,
         })
     }
