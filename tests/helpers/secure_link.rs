@@ -17,6 +17,19 @@ fn token_is_stable_and_covers_every_field() {
 }
 
 #[test]
+fn token_is_unpadded_base64url() {
+    let signature = token(SECRET, "album", "media", 1000);
+
+    // 32 digest bytes encode to 43 base64 characters without padding.
+    assert_eq!(signature.len(), 43);
+    assert!(
+        signature
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    );
+}
+
+#[test]
 fn expiry_is_quantized_into_three_hour_buckets() {
     // A link issued at the start of a bucket lives exactly the full TTL.
     let start = BUCKET_SECONDS;
