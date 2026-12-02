@@ -106,7 +106,21 @@ fetch_ffmpeg() {
     fi
 
     archive="$CACHE/ffmpeg-${platform}.tar.xz"
-    curl -fL "$url" -o "$archive"
+    asset="$(basename "$url")"
+    # GitHub's release-asset CDN can return a transient 403 to unauthenticated
+    # CI requests. Prefer an authenticated `gh` download when a token is
+    # available, and fall back to curl with retries.
+    downloaded=0
+    if [[ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]] && command -v gh >/dev/null 2>&1; then
+        if gh release download latest --repo FFmpeg-Builds/FFmpeg-Builds \
+            --pattern "$asset" --dir "$CACHE" --clobber; then
+            mv -f "$CACHE/$asset" "$archive"
+            downloaded=1
+        fi
+    fi
+    if [[ "$downloaded" -eq 0 ]]; then
+        curl --retry 5 --retry-all-errors --retry-delay 5 -fL "$url" -o "$archive"
+    fi
     mkdir -p "$FFMPEG_DIR"
     tar -xJf "$archive" -C "$FFMPEG_DIR" --strip-components=1
     printf 'asset: %s\n' "$url" > "$CACHE/ffmpeg-source.txt"
@@ -289,7 +303,12 @@ stage_tools() {
         mkdir -p "$runtime_tools/ffmpeg/bin" "$runtime_tools/ffmpeg/lib"
         cp -a "$FFMPEG_DIR/bin/." "$runtime_tools/ffmpeg/bin/"
         if [[ -d "$FFMPEG_DIR/lib" ]]; then
-            cp -a "$FFMPEG_DIR/lib/." "$runtime_tools/ffmpeg/lib/"
+            # Dereference the soname symlinks: linuxdeploy copies them verbatim
+            # into the AppDir and then cannot resolve the target (e.g.
+            # `libavutil.so.61` -> `libavutil.so.61.x`). Drop the unversioned
+            # linker alias, which is not needed at runtime.
+            cp -aL "$FFMPEG_DIR/lib/." "$runtime_tools/ffmpeg/lib/"
+            find "$runtime_tools/ffmpeg/lib" -maxdepth 1 -type f -name '*.so' -delete
         fi
     fi
 
