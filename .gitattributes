@@ -1,0 +1,8 @@
+# sqlx hashes migration files at compile time, line endings included. Keep the
+# migrations LF on every platform so a Windows checkout and a CI build embed the
+# same checksums (otherwise `_sqlx_migrations` fails with VersionMismatch).
+*.sql text eol=lf
+
+# Shell scripts are executed by bash/WSL, where CRLF breaks parsing.
+*.sh text eol=lf
+justfile text eol=lf
