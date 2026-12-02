@@ -139,10 +139,23 @@ jobs:
       - name: Install cargo-packager
         run: cargo install --locked cargo-packager
 
-      - name: Build release
-        if: runner.os != 'Windows'
+      - name: Build release (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: bash scripts/cargo-tools.sh build --release
+
+      - name: Build release (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          # sharp-libvips already bundles glib/gobject. The runner's Homebrew
+          # glib.pc points at a missing Cellar path, and vips-sys would turn
+          # that into `-lgobject-2.0` which fails to link. Point pkg-config at
+          # the (empty) bundled prefix so that probe finds nothing.
+          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/tools/vips/lib/pkgconfig
+        run: |
+          cargo clean -p vips-sys
+          bash scripts/cargo-tools.sh build --release
 
       - name: Build release (Windows)
         if: runner.os == 'Windows'
