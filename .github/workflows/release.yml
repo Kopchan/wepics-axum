@@ -184,6 +184,21 @@ jobs:
             fi
             chmod 755 "$cache/AppRun-$arch"
           fi
+
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            # hdiutil occasionally reports "Resource busy" on CI runners.
+            for attempt in 1 2 3; do
+              rm -rf "target/release/.cargo-packager"
+              rm -f target/release/*.dmg
+              if cargo packager --release --formats "${{ matrix.formats }}"; then
+                exit 0
+              fi
+              echo "packaging attempt $attempt failed; retrying in 15s" >&2
+              sleep 15
+            done
+            exit 1
+          fi
+
           cargo packager --release --formats "${{ matrix.formats }}"
 
       - name: Create portable archive (Windows)
