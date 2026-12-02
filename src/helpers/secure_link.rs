@@ -5,7 +5,7 @@
 //! expiry timestamp; the expiry is also sent alongside it and checked on every
 //! request.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 /// Media links are valid for 3 to 6 hours, quantized into 3-hour buckets
