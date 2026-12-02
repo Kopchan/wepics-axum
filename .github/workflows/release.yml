@@ -10,7 +10,6 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml]
   workflow_dispatch:
     inputs:
       force:
@@ -70,7 +69,6 @@ jobs:
   test:
     name: Test
     needs: version
-    if: needs.version.outputs.changed == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
