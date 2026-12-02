@@ -40,7 +40,7 @@ pub async fn load(cfg: &AppConfig) -> Result<RustlsConfig, Box<dyn std::error::E
     let certified_key = rcgen::generate_simple_self_signed(subject_alt_names)?;
 
     let cert_pem = certified_key.cert.pem();
-    let key_pem = certified_key.key_pair.serialize_pem();
+    let key_pem = certified_key.signing_key.serialize_pem();
 
     tokio::fs::write(&cert_path, &cert_pem).await?;
     tokio::fs::write(&key_path, &key_pem).await?;
