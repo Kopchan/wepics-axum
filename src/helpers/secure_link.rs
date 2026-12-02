@@ -5,6 +5,8 @@
 //! expiry timestamp; the expiry is also sent alongside it and checked on every
 //! request.
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
@@ -20,11 +22,14 @@ pub fn expires_at(now: i64) -> i64 {
     (now / BUCKET_SECONDS) * BUCKET_SECONDS + TOKEN_TTL_SECONDS
 }
 
-/// Hex-encoded HMAC-SHA256 of `album_hash:media_hash:exp`.
+/// Unpadded base64url HMAC-SHA256 of `album_hash:media_hash:exp`.
+///
+/// The digest is safe to place directly in a query string: it only uses
+/// `A-Z`, `a-z`, `0-9`, `-` and `_`.
 pub fn token(secret: &[u8], album_hash: &str, media_hash: &str, exp: i64) -> String {
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts keys of any length");
     mac.update(format!("{album_hash}:{media_hash}:{exp}").as_bytes());
-    hex::encode(mac.finalize().into_bytes())
+    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
 /// Checks a link token and its expiry.
@@ -32,7 +37,7 @@ pub fn verify(
     secret: &[u8],
     album_hash: &str,
     media_hash: &str,
-    token_hex: &str,
+    signature: &str,
     exp: i64,
     now: i64,
 ) -> bool {
@@ -41,7 +46,7 @@ pub fn verify(
     }
 
     let expected = token(secret, album_hash, media_hash, exp);
-    constant_time_eq(expected.as_bytes(), token_hex.as_bytes())
+    constant_time_eq(expected.as_bytes(), signature.as_bytes())
 }
 
 /// Compares two byte strings without an early exit, so a wrong token does not
