@@ -20,9 +20,9 @@ tools/
 `tools` beside the executable, so the layout above is what a packaged install
 gets. No staging notes or build instructions are copied into the package.
 
-On Windows libvips lives in `tools/vips`, not next to the exe. Bundled builds
-delay-load the vips/glib/gobject DLLs and install a loader hook that searches
-`tools/vips`, so the server still starts when the DLLs are in that subfolder.
+When `tools/vips` is used, Windows delay-loads the vips/glib/gobject DLLs and
+installs a loader hook that searches `tools/vips`, so the server still starts
+when the DLLs are in that subfolder.
 
 On Linux and macOS `just tools-fetch` downloads the prebuilt, self-contained
 `libvips` library from `@img/sharp-libvips-*` (`lovell/sharp-libvips`) — a
@@ -45,14 +45,17 @@ the host builds against a libvips with `libde265`.
 | `just tools-check` | Verifies the binaries/library and rejects FFmpeg builds with `--enable-gpl` or `--enable-nonfree`. |
 | `just tools-stage` | Builds `runtime/tools/ffmpeg` and `runtime/tools/vips`, then copies the vendored LGPL texts and writes `SOURCES.txt`. Works offline. |
 | `just tools` | Runs all three. |
-| `just build-bundled` | Builds release against `tools/vips` and stages the runtime (optional `--data-dir=<path>`). |
-| `just package-bundled` | Packages the already-built release with `runtime/tools` mapped to `tools` beside the server. |
-| `just dist-bundled` | Runs `build-bundled` and `package-bundled` (optional `--data-dir=<path>`). |
-| `just dev-bundled` | Runs in development with the bundled `tools/vips`. |
+| `just build` | Builds release, using `tools/vips` when present and the system libvips otherwise (optional `--data-dir=<path>`). |
+| `just dev` / `just prod` | Runs in development/release with the same `tools/vips`-if-present rule. |
+| `just package` | Packages the already-built release; `runtime/tools` becomes `tools` beside the server. |
+| `just dist` | Runs `build` and `package` (optional `--data-dir=<path>`). |
 
-The normal `just build` and `just dev` still use the system tools on `PATH`, so
-development does not require the download. The server resolves tools in this
-order:
+There are no separate `-bundled` recipes: every `cargo` call goes through
+`scripts/cargo-tools.sh` / `scripts/cargo-tools.ps1`, which sets
+`LIBVIPS_LIB_DIR` (plus include and pkg-config paths) to `tools/vips/lib` when
+that directory contains a libvips library, and otherwise leaves the system
+installation untouched. At runtime the server also prefers `tools/` and falls
+back to the system tools, resolving `ffmpeg`/`ffprobe` in this order:
 
 1. `FFMPEG_BIN` / `FFPROBE_BIN`, when set.
 2. Next to the executable (`tools/ffmpeg/ffmpeg[.exe]`, `ffmpeg[.exe]`,

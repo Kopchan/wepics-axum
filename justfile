@@ -2,12 +2,11 @@
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
 # Variables
-vips_dir := justfile_directory() / "tools/vips"
-path_sep := if os_family() == "windows" { ";" } else { ":" }
-pkg_config_path := if env("PKG_CONFIG_PATH", "") != "" {
-  vips_dir / "lib/pkgconfig" + path_sep + env("PKG_CONFIG_PATH", "")
+# Cargo wrapper: uses tools/vips when present, otherwise the system libvips.
+cargo_cmd := if os_family() == "windows" {
+  'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + justfile_directory() + '/scripts/cargo-tools.ps1"'
 } else {
-  vips_dir / "lib/pkgconfig"
+  'bash "' + justfile_directory() + '/scripts/cargo-tools.sh"'
 }
 
 # List available recipes by default
@@ -21,31 +20,12 @@ default:
 # Build and run the application in development mode
 [group: 'Development & Run']
 dev:
-  @cargo run
-
-# Build and run the application in development mode with bundled media tools
-[group: 'Development & Run']
-[env("PATH", vips_dir / "bin" + path_sep + env("PATH"))]
-[env("LIBVIPS_LIB_DIR",     vips_dir / "lib")]
-[env("LIBVIPS_INCLUDE_DIR", vips_dir / "include")]
-[env("PKG_CONFIG_PATH",     pkg_config_path)]
-dev-bundled: tools
-  @cargo run
+  @{{ cargo_cmd }} run
 
 # Build and run the application in release mode
 [group: 'Development & Run']
 prod:
-  @cargo run --release
-
-
-# Build and run the application in release mode with bundled media tools
-[group: 'Development & Run']
-[env("PATH", vips_dir / "bin" + path_sep + env("PATH"))]
-[env("LIBVIPS_LIB_DIR",     vips_dir / "lib")]
-[env("LIBVIPS_INCLUDE_DIR", vips_dir / "include")]
-[env("PKG_CONFIG_PATH",     pkg_config_path)]
-prod-bundled: tools
-  @cargo run --release
+  @{{ cargo_cmd }} run --release
 
 
 # --- Build & Distribution ---
@@ -54,40 +34,17 @@ prod-bundled: tools
 [group: 'Build & Distribution']
 [arg("WEPICS_DATA_DIR", long="data-dir")]
 build $WEPICS_DATA_DIR="":
-  @cargo build --release
-
-# Build release binary with bundled FFmpeg and libVIPS
-[group: 'Build & Distribution']
-[arg("WEPICS_DATA_DIR", long="data-dir")]
-[env("PATH", vips_dir / "bin" + path_sep + env("PATH"))]
-[env("LIBVIPS_LIB_DIR",     vips_dir / "lib")]
-[env("LIBVIPS_INCLUDE_DIR", vips_dir / "include")]
-[env("PKG_CONFIG_PATH",     pkg_config_path)]
-build-bundled $WEPICS_DATA_DIR="": tools
-  @cargo build --release
+  @{{ cargo_cmd }} build --release
 
 # Package the installer
 [group: 'Build & Distribution']
 package:
-  @cargo packager --release
-
-# Package the installer with tools/ next to the server
-[group: 'Build & Distribution']
-[env("LIBVIPS_LIB_DIR",     vips_dir / "lib")]
-[env("LIBVIPS_INCLUDE_DIR", vips_dir / "include")]
-[env("PKG_CONFIG_PATH",     pkg_config_path)]
-package-bundled:
-  @cargo packager --release
+  @{{ cargo_cmd }} packager --release
 
 # Build release binary and package the installer
 [group: 'Build & Distribution']
 [arg("WEPICS_DATA_DIR", long="data-dir")]
 dist $WEPICS_DATA_DIR="": (build WEPICS_DATA_DIR) package
-
-# Build release binary and package the installer with tools
-[group: 'Build & Distribution']
-[arg("WEPICS_DATA_DIR", long="data-dir")]
-dist-bundled $WEPICS_DATA_DIR="": (build-bundled WEPICS_DATA_DIR) package-bundled
 
 
 # --- Media Tools ---
@@ -114,22 +71,22 @@ tools: tools-fetch tools-check tools-stage
 # Check main code for compilation errors
 [group: 'Code Quality & Testing']
 check:
-  @cargo check
+  @{{ cargo_cmd }} check
 
 # Check all targets (main code, tests, examples...) for compilation errors
 [group: 'Code Quality & Testing']
 check-all:
-  @cargo check --all-targets
+  @{{ cargo_cmd }} check --all-targets
 
 # Run all tests across the workspace
 [group: 'Code Quality & Testing']
 test:
-  @cargo test
+  @{{ cargo_cmd }} test
 
 # Run Clippy linter with strict warnings
 [group: 'Code Quality & Testing']
 lint:
-  @cargo clippy --all-targets --all-features -- -D warnings
+  @{{ cargo_cmd }} clippy --all-targets --all-features -- -D warnings
 
 
 # --- Dependencies ---
@@ -142,7 +99,7 @@ fetch:
 # Pre-compile all project dependencies (warms up target/ cache)
 [group: 'Dependencies']
 deps-build:
-  @cargo test --no-run
+  @{{ cargo_cmd }} test --no-run
 
 # Check for newer compatible versions in Cargo.lock
 [group: 'Dependencies']
@@ -336,7 +293,7 @@ _doctor-dev:
     }
 
 
-# --- Bundled media tools (OS-specific) ---
+# --- Media tools (OS-specific) ---
 
 [windows]
 [private]
