@@ -93,16 +93,66 @@ fetch_ffmpeg() {
     require tar
     mkdir -p "$CACHE" "$FFMPEG_DIR"
     step "Fetching LGPL shared FFmpeg for $platform"
-    # BtbN publishes stable versioned assets and moving master assets. Prefer a
-    # versioned build: the moving master asset is briefly replaced/retagged and
-    # can return 403 while GitHub regenerates it.
-    assets="$(curl -fsSL -H 'User-Agent: wepics-tools' \
-        https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest \
-        | grep -o '"browser_download_url": *"[^"]*'"$platform"'-lgpl-shared[^"]*"' \
-        | sed 's/.*"\(https[^"]*\)".*/\1/')"
-    url="$(printf '%s\n' "$assets" | grep -v 'ffmpeg-master' | head -n 1 || true)"
+    # Authenticate the API calls when a token is available: unauthenticated
+    # requests are limited to 60/hour per IP, which shared CI runners can hit.
+    api=(-H 'User-Agent: wepics-tools')
+    if [[ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]]; then
+        api+=(-H "Authorization: Bearer ${GH_TOKEN:-${GITHUB_TOKEN:-}}")
+    fi
+
+    # `latest` is a rolling release: its assets are rewritten in place, so a
+    # download can briefly answer 403 while GitHub swaps them. Prefer the
+    # newest `autobuild-*` snapshot, whose assets are immutable.
+    releases="$CACHE/ffmpeg-releases.json"
+    selection=""
+    if curl -fsSL "${api[@]}" \
+        "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=10" \
+        -o "$releases"; then
+        selection="$(python3 - "$platform" "$releases" <<'PY' 2>/dev/null || true
+import json, sys
+
+platform, path = sys.argv[1], sys.argv[2]
+for release in json.load(open(path)):
+    if release.get("draft") or release.get("prerelease"):
+        continue
+    tag = release.get("tag_name", "")
+    if tag == "latest":
+        continue
+    assets = [
+        asset
+        for asset in release.get("assets", [])
+        if f"{platform}-lgpl-shared" in asset.get("name", "")
+    ]
+    if not assets:
+        continue
+    # Prefer a versioned FFmpeg branch over the nightly master asset.
+    assets.sort(key=lambda asset: (not asset["name"].startswith("ffmpeg-n"), asset["name"]))
+    print(tag, assets[0]["browser_download_url"], sep="\t")
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+)"
+    fi
+
+    tag=""
+    url=""
+    if [[ -n "$selection" ]]; then
+        tag="${selection%%$'\t'*}"
+        url="${selection#*$'\t'}"
+    fi
+
+    # Fallback to the rolling `latest` release when the list could not be
+    # parsed (for example on a machine without python3).
     if [[ -z "$url" ]]; then
-        url="$(printf '%s\n' "$assets" | head -n 1 || true)"
+        tag="latest"
+        assets="$(curl -fsSL "${api[@]}" \
+            https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest \
+            | grep -o '"browser_download_url": *"[^"]*'"$platform"'-lgpl-shared[^"]*"' \
+            | sed 's/.*"\(https[^"]*\)".*/\1/')"
+        url="$(printf '%s\n' "$assets" | grep -v 'ffmpeg-master' | head -n 1 || true)"
+        if [[ -z "$url" ]]; then
+            url="$(printf '%s\n' "$assets" | head -n 1 || true)"
+        fi
     fi
 
     if [[ -z "$url" ]]; then
@@ -112,12 +162,11 @@ fetch_ffmpeg() {
 
     archive="$CACHE/ffmpeg-${platform}.tar.xz"
     asset="$(basename "$url")"
-    # GitHub's release-asset CDN can return a transient 403. Prefer an
-    # authenticated `gh` download when a token is available, then retry curl
-    # explicitly (curl does not reliably retry a 403 on its own).
+    # Prefer an authenticated `gh` download (stable tag), then retry curl
+    # explicitly: curl does not reliably retry a 403 on its own.
     downloaded=0
     if [[ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]] && command -v gh >/dev/null 2>&1; then
-        if gh release download latest --repo FFmpeg-Builds/FFmpeg-Builds \
+        if gh release download "$tag" --repo FFmpeg-Builds/FFmpeg-Builds \
             --pattern "$asset" --dir "$CACHE" --clobber; then
             mv -f "$CACHE/$asset" "$archive"
             downloaded=1
