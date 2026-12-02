@@ -10,7 +10,14 @@ name: Release
 on:
   push:
     branches: [main]
+    paths: [Cargo.toml]
   workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and re-publish even if the version tag already exists
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -41,6 +48,10 @@ jobs:
             exit 1
           fi
 
+          # Only pushes that change the package version (or a manual run with
+          # `force`) publish a release. A manual run skips the diff check when
+          # there is nothing to compare against.
+          force='${{ inputs.force }}'
           before='${{ github.event.before }}'
           previous=""
           if [[ -n "$before" && "$before" != "0000000000000000000000000000000000000000" ]]; then
@@ -51,8 +62,8 @@ jobs:
               | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1 || true)
           fi
 
-          echo "current=${current} previous=${previous:-<none>}"
-          if [[ "$current" != "$previous" ]]; then
+          echo "current=${current} previous=${previous:-<none>} force=${force}"
+          if [[ "$current" != "$previous" || "$force" == "true" ]]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
