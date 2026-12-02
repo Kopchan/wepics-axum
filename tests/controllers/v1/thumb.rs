@@ -314,7 +314,7 @@ async fn video_previews_fail_without_libvips_and_a_frame() {
 }
 
 #[tokio::test]
-async fn only_images_and_videos_have_previews() {
+async fn audio_without_a_readable_cover_has_no_preview() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
 
@@ -335,7 +335,7 @@ async fn only_images_and_videos_have_previews() {
     let app = app(state.clone());
     let query = link(&state, "root", "aud");
     let (status, _, _) = send(&app, &format!("/thumb/v1/root/aud/w144?{query}")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     drop(dir);
 }
@@ -420,6 +420,110 @@ async fn preview_does_not_leak_outside_the_media_tree() {
     let app = app(state.clone());
     let query = link(&state, "root", "evil");
     let (status, _, _) = send(&app, &format!("/thumb/v1/root/evil/w144?{query}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    drop(dir);
+}
+
+/// Minimal PCM WAV, optionally with an ID3v2 cover picture.
+fn write_audio(path: &std::path::Path, with_cover: bool) {
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::tag::{Tag, TagType};
+
+    let sample_rate = 8_000u32;
+    let channels = 1u16;
+    let bits = 8u16;
+    let seconds = 1u32;
+    let data_len = seconds * sample_rate * u32::from(channels) * u32::from(bits) / 8;
+    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits) / 8;
+    let block_align = channels * bits / 8;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.resize(44 + data_len as usize, 0);
+    std::fs::write(path, out).unwrap();
+
+    if !with_cover {
+        return;
+    }
+
+    let png = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/public/assets/icon/app24.png"
+    ))
+    .unwrap();
+    let mut tagged = lofty::read_from_path(path).unwrap();
+    let mut tag = Tag::new(TagType::Id3v2);
+    tag.push_picture(
+        Picture::unchecked(png)
+            .pic_type(PictureType::CoverFront)
+            .mime_type(MimeType::Png)
+            .build(),
+    );
+    tagged.insert_tag(tag);
+    tagged
+        .save_to_path(path, lofty::config::WriteOptions::default())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn audio_cover_is_served_as_webp_and_missing_cover_is_404() {
+    let (dir, state) = setup().await;
+    let root_id = root_album_id(&state).await;
+
+    let with_cover = state.config.media_dir.join("cover.wav");
+    write_audio(&with_cover, true);
+    insert_typed_media(
+        &state.db,
+        root_id,
+        "cover.wav",
+        "audio1",
+        MediaType::Audio,
+        24,
+        24,
+        None,
+        10,
+    )
+    .await;
+
+    let app = app(state.clone());
+    let query = link(&state, "root", "audio1");
+    let (status, headers, body) = send(&app, &format!("/thumb/v1/root/audio1/w144?{query}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[axum::http::header::CONTENT_TYPE], "image/webp");
+    let preview = image::load_from_memory(&body).unwrap();
+    assert_eq!((preview.width(), preview.height()), (24, 24));
+    assert!(state.thumb_dir().join("w144").join("audio1.webp").is_file());
+
+    let without_cover = state.config.media_dir.join("plain.wav");
+    write_audio(&without_cover, false);
+    insert_typed_media(
+        &state.db,
+        root_id,
+        "plain.wav",
+        "audio2",
+        MediaType::Audio,
+        0,
+        0,
+        None,
+        10,
+    )
+    .await;
+
+    let query = link(&state, "root", "audio2");
+    let (status, _, _) = send(&app, &format!("/thumb/v1/root/audio2/w144?{query}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     drop(dir);
