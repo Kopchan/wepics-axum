@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   version:
-    name: Check version bump
+    name: Check release tag
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.check.outputs.version }}
@@ -48,31 +48,52 @@ jobs:
             exit 1
           fi
 
-          # Only pushes that change the package version (or a manual run with
-          # `force`) publish a release. A manual run skips the diff check when
-          # there is nothing to compare against.
+          # Publish when this version has not been released yet. Checking the
+          # tag (instead of comparing the previous commit) makes retries work:
+          # if tests fail on the first push, the tag is never created and the
+          # next push retries the whole pipeline.
+          tag="v${current}"
           force='${{ inputs.force }}'
-          before='${{ github.event.before }}'
-          previous=""
-          if [[ -n "$before" && "$before" != "0000000000000000000000000000000000000000" ]]; then
-            previous=$(git show "${before}:Cargo.toml" 2>/dev/null \
-              | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1 || true)
-          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
-            previous=$(git show "HEAD^:Cargo.toml" 2>/dev/null \
-              | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1 || true)
+          exists=false
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            exists=true
           fi
 
-          echo "current=${current} previous=${previous:-<none>} force=${force}"
-          if [[ "$current" != "$previous" || "$force" == "true" ]]; then
+          echo "current=${current} tag=${tag} exists=${exists} force=${force}"
+          if [[ "$exists" == "false" || "$force" == "true" ]]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
           echo "version=${current}" >> "$GITHUB_OUTPUT"
 
+  test:
+    name: Test
+    needs: version
+    if: needs.version.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+
+      - name: Fetch media tools
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch-tools.sh fetch
+
+      - name: Run tests
+        shell: bash
+        run: bash scripts/cargo-tools.sh test
+
   build:
     name: ${{ matrix.name }}
-    needs: version
+    needs: [version, test]
     if: needs.version.outputs.changed == 'true'
     strategy:
       fail-fast: false
