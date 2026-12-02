@@ -32,5 +32,30 @@ if ($HasLib) {
     }
 }
 
+$HasSystem =
+    ($env:LIBVIPS_LIB_DIR -and (Get-ChildItem -LiteralPath $env:LIBVIPS_LIB_DIR -Filter "libvips*.lib" -ErrorAction SilentlyContinue | Select-Object -First 1)) -or
+    ($env:VCPKG_ROOT -and (Get-ChildItem -Path (Join-Path $env:VCPKG_ROOT "installed\*\lib\vips.lib") -ErrorAction SilentlyContinue | Select-Object -First 1))
+
+$Available = [bool]($HasLib -or $HasSystem)
+
+# Only commands that link binaries need libvips; `cargo check`/`clippy` do not.
+$Sub = if ($args.Count -gt 0) { [string]$args[0] } else { "" }
+$Links = $Sub -in @("build", "run", "test", "bench", "install", "packager")
+
+if ($Links -and -not $Available) {
+    Write-Host "note: libvips was not found (no tools\vips and no system libvips)." -ForegroundColor Yellow
+    Write-Host "      Linking wepics-axum needs libvips. Run 'just tools-fetch' for the" -ForegroundColor Yellow
+    Write-Host "      portable bundle, or 'just setup-image-handler' for a system install." -ForegroundColor Yellow
+}
+
 & cargo @args
-exit $LASTEXITCODE
+$Status = $LASTEXITCODE
+
+if ($Status -ne 0 -and $Links -and -not $Available) {
+    Write-Host "hint: the build failed without libvips. Run:" -ForegroundColor Yellow
+    Write-Host "        just tools-fetch           # portable tools into tools\" -ForegroundColor Yellow
+    Write-Host "        just tools                 # also stage runtime/tools for packaging" -ForegroundColor Yellow
+    Write-Host "        just setup-image-handler   # system libvips (vcpkg/scoop)" -ForegroundColor Yellow
+}
+
+exit $Status

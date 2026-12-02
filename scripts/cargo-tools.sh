@@ -26,6 +26,41 @@ if [[ "$has_libvips" -eq 1 ]]; then
         export PKG_CONFIG_PATH="$VIPS/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     fi
     [[ -d "$VIPS/bin" ]] && export PATH="$VIPS/bin:$PATH"
+else
+    # Best-effort check for a system libvips (the same sources `vips-sys` uses).
+    if [[ -n "${LIBVIPS_LIB_DIR:-}" ]] && compgen -G "$LIBVIPS_LIB_DIR/libvips*" >/dev/null; then
+        has_libvips=1
+    elif pkg-config --exists vips 2>/dev/null; then
+        has_libvips=1
+    fi
 fi
 
-exec cargo "$@"
+# Only commands that link binaries need libvips; `cargo check`/`clippy` do not.
+case "${1:-}" in
+    build|run|test|bench|install|packager) links=1 ;;
+    *) links=0 ;;
+esac
+
+if [[ "$links" -eq 1 && "$has_libvips" -eq 0 ]]; then
+    cat >&2 <<'EOF'
+note: libvips was not found (no tools/vips and no system libvips).
+      Linking wepics-axum needs libvips. Run `just tools-fetch` for the
+      portable bundle, or `just setup-image-handler` for a system install.
+EOF
+fi
+
+set +e
+cargo "$@"
+status=$?
+set -e
+
+if [[ "$status" -ne 0 && "$links" -eq 1 && "$has_libvips" -eq 0 ]]; then
+    cat >&2 <<'EOF'
+hint: the build failed without libvips. Run:
+        just tools-fetch           # portable tools into tools/
+        just tools                 # also stage runtime/tools for packaging
+        just setup-image-handler   # system libvips (may need sudo)
+EOF
+fi
+
+exit "$status"
