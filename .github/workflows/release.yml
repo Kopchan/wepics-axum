@@ -1,0 +1,199 @@
+# Builds installers and portable archives for every supported platform and
+# publishes them as a GitHub Release when the version in Cargo.toml changes on
+# `main`.
+#
+# There is no cross-compilation here on purpose: `vips-sys` links the native
+# libvips for the target, so every target is built on a runner of that
+# architecture (x64/arm64 Linux, x64/arm64 Windows, Apple Silicon macOS).
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Check version bump
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          current=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [[ -z "$current" ]]; then
+            echo "Cargo.toml has no package version" >&2
+            exit 1
+          fi
+
+          before='${{ github.event.before }}'
+          previous=""
+          if [[ -n "$before" && "$before" != "0000000000000000000000000000000000000000" ]]; then
+            previous=$(git show "${before}:Cargo.toml" 2>/dev/null \
+              | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1 || true)
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            previous=$(git show "HEAD^:Cargo.toml" 2>/dev/null \
+              | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1 || true)
+          fi
+
+          echo "current=${current} previous=${previous:-<none>}"
+          if [[ "$current" != "$previous" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=${current}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.name }}
+    needs: version
+    if: needs.version.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-24.04
+            arch: x64
+            formats: appimage,deb
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            arch: arm64
+            formats: appimage,deb
+          - name: windows-x64
+            os: windows-latest
+            arch: x64
+            formats: nsis,wix
+          - name: windows-arm64
+            os: windows-11-arm
+            arch: arm64
+            formats: nsis
+          - name: macos-arm64
+            os: macos-14
+            arch: arm64
+            formats: dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - uses: extractions/setup-just@v2
+
+      - name: Install AppImage tooling
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
+
+      - name: Install WiX for MSI
+        if: matrix.name == 'windows-x64'
+        shell: pwsh
+        run: |
+          choco install wixtoolset -y --no-progress
+          $wix = Get-ChildItem "C:\Program Files (x86)\WiX Toolset*" -Directory -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if ($wix) {
+            Add-Content $env:GITHUB_PATH (Join-Path $wix.FullName "bin")
+          }
+
+      - name: Build LGPL FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/fetch-ffmpeg-macos.sh
+
+      - name: Fetch and stage media tools
+        shell: bash
+        run: just tools
+
+      - name: Install cargo-packager
+        run: cargo install --locked cargo-packager
+
+      - name: Build release
+        shell: bash
+        run: just build
+
+      - name: Package installers
+        shell: bash
+        run: cargo packager --release --formats "${{ matrix.formats }}"
+
+      - name: Create portable archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.version }}"
+          $name = "wepics-axum-$version-${{ matrix.name }}"
+          $dir = "dist/$name"
+
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "target/release/wepics-axum.exe" $dir
+          Copy-Item -Recurse "public" "$dir/public"
+          Copy-Item -Recurse "runtime/tools" "$dir/tools"
+
+          Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
+
+          Get-ChildItem "target/release" -File |
+            Where-Object { $_.Name -like "*-setup.exe" -or $_.Name -like "*.msi" } |
+            Copy-Item -Destination "dist" -Force
+
+      - name: Create portable archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.version.outputs.version }}"
+          name="wepics-axum-${version}-${{ matrix.name }}"
+
+          mkdir -p "dist/${name}"
+          cp "target/release/wepics-axum" "dist/${name}/"
+          cp -a "public" "dist/${name}/public"
+          cp -a "runtime/tools" "dist/${name}/tools"
+
+          ( cd dist && tar -czf "${name}.tar.gz" "${name}" )
+
+          find "target/release" -maxdepth 1 -type f \
+            \( -name '*.AppImage' -o -name '*.deb' -o -name '*.dmg' \) \
+            -exec cp {} "dist/" \;
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [version, build]
+    if: needs.version.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          name: v${{ needs.version.outputs.version }}
+          files: artifacts/*
+          generate_release_notes: true

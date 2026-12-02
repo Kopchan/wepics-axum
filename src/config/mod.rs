@@ -392,11 +392,24 @@ fn base_dir() -> PathBuf {
         return PathBuf::new();
     }
 
-    std::env::current_exe()
+    let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .filter(|dir| dir.join(DEFAULT_PUBLIC_DIR).is_dir())
-        .unwrap_or_default()
+    else {
+        return PathBuf::new();
+    };
+
+    if dir.join(DEFAULT_PUBLIC_DIR).is_dir() {
+        return dir;
+    }
+
+    // macOS .app: Contents/MacOS/<exe> -> Contents/Resources/public.
+    let resources = dir.join("..").join("Resources");
+    if resources.join(DEFAULT_PUBLIC_DIR).is_dir() {
+        return resources;
+    }
+
+    PathBuf::new()
 }
 
 fn env_number<T: std::str::FromStr>(name: &str) -> Option<T> {
