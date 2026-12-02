@@ -1,6 +1,6 @@
 //! Bare query flags.
 
-use wepics_axum::helpers::flags::flag;
+use wepics_server::helpers::flags::flag;
 
 #[test]
 fn bare_flags_mean_true_and_falsey_values_mean_false() {

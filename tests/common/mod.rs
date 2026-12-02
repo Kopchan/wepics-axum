@@ -18,10 +18,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use wepics_axum::config::AppConfig;
-use wepics_axum::models::{Album, Media, MediaType, ROOT_ALBUM_HASH, natural_sort_key};
-use wepics_axum::routes;
-use wepics_axum::state::AppState;
+use wepics_server::config::AppConfig;
+use wepics_server::models::{Album, Media, MediaType, ROOT_ALBUM_HASH, natural_sort_key};
+use wepics_server::routes;
+use wepics_server::state::AppState;
 
 /// Temporary directory under `target/`.
 ///

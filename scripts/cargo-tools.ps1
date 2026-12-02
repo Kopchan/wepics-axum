@@ -44,7 +44,7 @@ $Links = $Sub -in @("build", "run", "test", "bench", "install")
 
 if ($Links -and -not $Available) {
     Write-Host "note: libvips was not found (no tools\vips and no system libvips)." -ForegroundColor Yellow
-    Write-Host "      Linking wepics-axum needs libvips. Run 'just tools-fetch' for the" -ForegroundColor Yellow
+    Write-Host "      Linking wepics-server needs libvips. Run 'just tools-fetch' for the" -ForegroundColor Yellow
     Write-Host "      portable bundle, or 'just setup-image-handler' for a system install." -ForegroundColor Yellow
 }
 

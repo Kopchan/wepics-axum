@@ -1,7 +1,7 @@
 //! Media rows, constraints and natural sorting.
 
 use crate::common::{insert_album, insert_typed_media, test_pool};
-use wepics_axum::models::{MediaType, natural_sort_key};
+use wepics_server::models::{MediaType, natural_sort_key};
 
 #[tokio::test]
 async fn media_rows_roundtrip_with_metadata() {

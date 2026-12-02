@@ -3,7 +3,7 @@
 The server ships everything it needs beside the executable:
 
 ```
-wepics-axum[.exe]
+wepics-server[.exe]
 public/
 tools/
   ffmpeg/

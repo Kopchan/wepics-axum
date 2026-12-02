@@ -3,7 +3,7 @@
 use sqlx::SqlitePool;
 
 use crate::common::{insert_typed_media, test_pool};
-use wepics_axum::models::{Album, MediaType, natural_sort_key};
+use wepics_server::models::{Album, MediaType, natural_sort_key};
 
 async fn insert_album(pool: &SqlitePool, name: &str, hash: &str, parent_id: Option<i64>) -> Album {
     sqlx::query_as(

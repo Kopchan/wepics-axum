@@ -1,6 +1,6 @@
 //! Short-lived media link signatures.
 
-use wepics_axum::helpers::secure_link::{
+use wepics_server::helpers::secure_link::{
     BUCKET_SECONDS, TOKEN_TTL_SECONDS, expires_at, token, verify,
 };
 

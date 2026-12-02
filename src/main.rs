@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use wepics_axum::config::{self, AppConfig};
-use wepics_axum::layers;
-use wepics_axum::routes;
-use wepics_axum::state::AppState;
+use wepics_server::config::{self, AppConfig};
+use wepics_server::layers;
+use wepics_server::routes;
+use wepics_server::state::AppState;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build the config before the runtime exists so a bundled libvips can be

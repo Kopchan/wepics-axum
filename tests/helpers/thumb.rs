@@ -1,6 +1,6 @@
 //! Preview geometry and request parsing.
 
-use wepics_axum::helpers::thumb::{ALLOWED_SIZES, parse_spec, target_box};
+use wepics_server::helpers::thumb::{ALLOWED_SIZES, parse_spec, target_box};
 
 #[test]
 fn spec_parsing_snaps_sizes_up() {

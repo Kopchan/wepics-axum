@@ -7,7 +7,7 @@ use crate::common::{
     NewMedia, app, at, insert_child, insert_media, insert_typed_media, parse_v1, root_album_id,
     send, set_indexed_at, setup, setup_raw, v1_names, wait_for_indexed,
 };
-use wepics_axum::models::{MediaType, ROOT_ALBUM_HASH};
+use wepics_server::models::{MediaType, ROOT_ALBUM_HASH};
 
 #[tokio::test]
 async fn root_album_is_created_at_startup() {

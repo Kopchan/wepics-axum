@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 
-use wepics_axum::config::AppConfig;
-use wepics_axum::layers::static_cache::precompress_public;
-use wepics_axum::state::AppState;
+use wepics_server::config::AppConfig;
+use wepics_server::layers::static_cache::precompress_public;
+use wepics_server::state::AppState;
 
 use crate::common::{app, send, send_with, setup, test_pool, workspace_tempdir};
 

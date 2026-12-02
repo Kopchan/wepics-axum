@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use chrono::{Duration, Utc};
-use wepics_axum::indexer::{media_type_for, needs_sync};
-use wepics_axum::models::{Album, MediaType};
+use wepics_server::indexer::{media_type_for, needs_sync};
+use wepics_server::models::{Album, MediaType};
 
 fn album(indexed_at: Option<chrono::DateTime<Utc>>) -> Album {
     let now = Utc::now();

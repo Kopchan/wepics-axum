@@ -14,8 +14,8 @@ use crate::common::{
     send_with, set_indexed_at, setup, wait_for_indexed, wait_for_media_count,
     write_sample_audio_container, write_sample_video, write_sample_webp,
 };
-use wepics_axum::config::support::MediaSupport;
-use wepics_axum::models::{Album, Media, MediaType};
+use wepics_server::config::support::MediaSupport;
+use wepics_server::models::{Album, Media, MediaType};
 
 #[tokio::test]
 async fn manual_index_honours_force_and_bare_flags() {
@@ -569,7 +569,7 @@ async fn unchanged_files_keep_their_hash_without_reading_content() {
         "name + size + mtime are unchanged, so hashing must be skipped"
     );
     assert_ne!(
-        wepics_axum::helpers::hashes::media_hash(&path).unwrap(),
+        wepics_server::helpers::hashes::media_hash(&path).unwrap(),
         after,
         "the test overwrote the contents, so a real read would change the hash"
     );
@@ -984,7 +984,7 @@ async fn audio_only_mkv_with_cover_is_not_a_video() {
 }
 
 /// Clears `indexed_at`, runs a forced root index and waits for it to finish.
-async fn index_root(state: &wepics_axum::state::AppState, root_id: i64) {
+async fn index_root(state: &wepics_server::state::AppState, root_id: i64) {
     set_indexed_at(state, root_id, None).await;
     let app = app(state.clone());
     let since = Utc::now() - chrono::Duration::seconds(1);

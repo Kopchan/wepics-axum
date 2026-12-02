@@ -80,22 +80,27 @@ jobs:
         include:
           - name: linux-x64
             os: ubuntu-24.04
+            platform: linux
             arch: x64
             formats: appimage,deb
           - name: linux-arm64
             os: ubuntu-24.04-arm
+            platform: linux
             arch: arm64
             formats: appimage,deb
           - name: windows-x64
             os: windows-latest
+            platform: windows
             arch: x64
             formats: nsis,wix
           - name: windows-arm64
             os: windows-11-arm
+            platform: windows
             arch: arm64
             formats: nsis
           - name: macos-arm64
             os: macos-15
+            platform: macos
             arch: arm64
             formats: dmg
     runs-on: ${{ matrix.os }}
@@ -206,11 +211,11 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ needs.version.outputs.version }}"
-          $name = "wepics-axum-$version-${{ matrix.name }}"
+          $name = "wepics-server_${version}_portable_${{ matrix.platform }}_${{ matrix.arch }}"
           $dir = "dist/$name"
 
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item "target/release/wepics-axum.exe" $dir
+          Copy-Item "target/release/wepics-server.exe" $dir
           Copy-Item -Recurse "public" "$dir/public"
           Copy-Item -Recurse "runtime/tools" "$dir/tools"
 
@@ -218,7 +223,10 @@ jobs:
 
           Get-ChildItem "target/release" -File |
             Where-Object { $_.Name -like "*-setup.exe" -or $_.Name -like "*.msi" } |
-            Copy-Item -Destination "dist" -Force
+            ForEach-Object {
+              $new = $_.Name -replace '^wepics-server_([0-9.]+)_', 'wepics-server_$1_windows_'
+              Copy-Item $_.FullName "dist/$new" -Force
+            }
 
       - name: Create portable archive (Unix)
         if: runner.os != 'Windows'
@@ -226,18 +234,32 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ needs.version.outputs.version }}"
-          name="wepics-axum-${version}-${{ matrix.name }}"
+          name="wepics-server_${version}_portable_${{ matrix.platform }}_${{ matrix.arch }}"
 
           mkdir -p "dist/${name}"
-          cp "target/release/wepics-axum" "dist/${name}/"
+          cp "target/release/wepics-server" "dist/${name}/"
           cp -a "public" "dist/${name}/public"
           cp -a "runtime/tools" "dist/${name}/tools"
 
           ( cd dist && tar -czf "${name}.tar.gz" "${name}" )
 
-          find "target/release" -maxdepth 1 -type f \
-            \( -name '*.AppImage' -o -name '*.deb' -o -name '*.dmg' \) \
-            -exec cp {} "dist/" \;
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            os="macos"
+            globs=(target/release/*.dmg)
+          else
+            os="linux"
+            globs=(target/release/*.AppImage target/release/*.deb)
+          fi
+
+          shopt -s nullglob
+          for f in "${globs[@]}"; do
+            base="$(basename "$f")"
+            # Insert the OS after the version; the macOS DMG is named after the
+            # display product name (`Wepics Server`) rather than the binary.
+            new="$(printf '%s' "$base" | sed -E \
+              "s/^wepics-server_([0-9.]+)_/wepics-server_\\1_${os}_/; s/^Wepics Server_([0-9.]+)_/wepics-server_\\1_${os}_/")"
+            cp "$f" "dist/$new"
+          done
 
       - uses: actions/upload-artifact@v7
         with:

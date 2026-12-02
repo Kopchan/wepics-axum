@@ -1,10 +1,10 @@
 //! Query parsing shared by the v1 endpoints.
 
-use wepics_axum::controllers::v1::types::{
+use wepics_server::controllers::v1::types::{
     AlbumSortField, Limit, MediaSortField, parse_album_sort, parse_layer_bools, parse_layer_limits,
     parse_limit, parse_media_sort, parse_media_types,
 };
-use wepics_axum::models::MediaType;
+use wepics_server::models::MediaType;
 
 #[test]
 fn sort_arrays_accept_reverse_prefixes() {

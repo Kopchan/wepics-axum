@@ -1,6 +1,6 @@
 //! `?page=&limit=` validation.
 
-use wepics_axum::helpers::pagination::{DEFAULT_LIMIT, MAX_LIMIT, Pagination};
+use wepics_server::helpers::pagination::{DEFAULT_LIMIT, MAX_LIMIT, Pagination};
 
 #[test]
 fn defaults_are_page_one_and_thirty_items() {
