@@ -44,7 +44,7 @@ esac
 if [[ "$links" -eq 1 && "$has_libvips" -eq 0 ]]; then
     cat >&2 <<'EOF'
 note: libvips was not found (no tools/vips and no system libvips).
-      Linking wepics-axum needs libvips. Run `just tools-fetch` for the
+      Linking wepics-server needs libvips. Run `just tools-fetch` for the
       portable bundle, or `just setup-image-handler` for a system install.
 EOF
 fi

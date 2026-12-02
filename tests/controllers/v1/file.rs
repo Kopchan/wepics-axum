@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use crate::common::{
     NewMedia, app, at, insert_media, link, root_album_id, send, send_range, send_with, setup,
 };
-use wepics_axum::models::ROOT_ALBUM_HASH;
+use wepics_server::models::ROOT_ALBUM_HASH;
 
 #[tokio::test]
 async fn files_are_served_with_inline_disposition_and_caching() {

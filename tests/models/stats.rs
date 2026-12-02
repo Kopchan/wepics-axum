@@ -6,8 +6,8 @@
 
 use sqlx::SqlitePool;
 
-use wepics_axum::controllers::v1::types::load_album_stats_map;
-use wepics_axum::models::MediaType;
+use wepics_server::controllers::v1::types::load_album_stats_map;
+use wepics_server::models::MediaType;
 
 use crate::common::{at, insert_album, insert_child, insert_typed_media, test_pool};
 
@@ -341,7 +341,7 @@ async fn nested_stats_sum_the_subtree_without_the_root() {
     assert_eq!(root_stats.direct.size, 7);
     assert_eq!(
         root_stats.nested,
-        wepics_axum::controllers::v1::types::AlbumStats {
+        wepics_server::controllers::v1::types::AlbumStats {
             medias_count: 3,
             images_count: 2,
             videos_count: 0,
@@ -368,7 +368,7 @@ async fn nested_stats_sum_the_subtree_without_the_root() {
     assert_eq!(bravo_stats.nested.duplica_count, 0);
     assert_eq!(
         bravo_stats.nested,
-        wepics_axum::controllers::v1::types::AlbumStats::default(),
+        wepics_server::controllers::v1::types::AlbumStats::default(),
         "a leaf album has no nested counters"
     );
 

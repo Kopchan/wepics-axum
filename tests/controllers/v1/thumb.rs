@@ -6,7 +6,7 @@ use crate::common::{
     NewMedia, app, at, ffmpeg_available, insert_media, insert_typed_media, link, root_album_id,
     send, setup, write_png, write_sample_animation, write_sample_video,
 };
-use wepics_axum::models::MediaType;
+use wepics_server::models::MediaType;
 
 #[tokio::test]
 async fn previews_are_resized_encoded_and_cached() {

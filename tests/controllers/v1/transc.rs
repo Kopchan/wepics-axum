@@ -12,8 +12,8 @@ use tower::ServiceExt;
 use crate::common::{
     app, ffmpeg_available, insert_typed_media, link, root_album_id, send, setup, write_sample_video,
 };
-use wepics_axum::hubs::transcode::MAX_CONCURRENT_TRANSCODES;
-use wepics_axum::models::MediaType;
+use wepics_server::hubs::transcode::MAX_CONCURRENT_TRANSCODES;
+use wepics_server::models::MediaType;
 
 #[tokio::test]
 async fn transcodes_stream_a_scaled_h264_clip_without_audio() {

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use wepics_axum::hubs::thumb::ThumbHub;
+use wepics_server::hubs::thumb::ThumbHub;
 
 #[tokio::test]
 async fn concurrent_requests_share_one_generation() {

@@ -6,7 +6,7 @@ use crate::common::{
     NewMedia, app, at, insert_child, insert_media, insert_typed_media, parse_v1, root_album_id,
     send, setup, v1_names,
 };
-use wepics_axum::models::MediaType;
+use wepics_server::models::MediaType;
 
 #[tokio::test]
 async fn media_paginates_sorts_and_filters() {
@@ -322,7 +322,7 @@ async fn single_media_info_carries_signature_without_album() {
     drop(dir);
 }
 
-async fn insert_media_album(state: &wepics_axum::state::AppState) -> i64 {
+async fn insert_media_album(state: &wepics_server::state::AppState) -> i64 {
     crate::common::insert_album(&state.db, "Trip", "abc123")
         .await
         .id

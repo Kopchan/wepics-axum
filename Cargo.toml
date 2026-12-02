@@ -1,5 +1,5 @@
 [package]
-name = "wepics-axum"
+name = "wepics-server"
 version = "0.1.2"
 edition = "2024"
 
