@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "wepics-server"
-version = "0.1.2"
+version = "0.1.0"
 dependencies = [
  "axum",
  "axum-server",
