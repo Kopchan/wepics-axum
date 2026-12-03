@@ -1,0 +1,110 @@
+# Docker
+
+The image builds the server from source, downloads the portable LGPL FFmpeg and
+libvips toolchain, and copies only the runtime payload into a slim Debian image.
+
+## Quick start
+
+```bash
+docker compose up -d --build
+```
+
+Open `http://127.0.0.1` or `https://127.0.0.1`. The HTTPS certificate is
+self-signed and generated on first start under `/data/cert`, so the browser
+shows a warning until you provide a real certificate.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `/app/wepics-server` | Server binary |
+| `/app/public` | Frontend (read-only) |
+| `/app/tools` | Bundled FFmpeg and libvips |
+| `/data` | `config.toml`, SQLite database, preview/transcode cache, TLS certs |
+| `/media` | Media library (read by the indexer) |
+
+`/data` is a named volume in `compose.yaml`; `/media` is a bind mount to
+`./media`. Put your files there or change the mount to point at an existing
+folder:
+
+```yaml
+volumes:
+  - /srv/photos:/media
+```
+
+The server only reads `/media`, so `:ro` is safe:
+
+```yaml
+  - /srv/photos:/media:ro
+```
+
+## Configuration
+
+The image pins the container layout with environment variables:
+
+| Variable | Value |
+| --- | --- |
+| `PATH_DATA` | `/data` |
+| `PATH_MEDIA` | `/media` |
+| `PATH_PUBLIC` | `/app/public` |
+| `SERVE_HOST` | `0.0.0.0` |
+| `SERVE_HTTP_PORT` | `80` |
+| `SERVE_HTTPS_PORT` | `443` |
+| `SERVE_BIND_ATTEMPTS` | `1` |
+
+Override them in `compose.yaml` when needed:
+
+```yaml
+environment:
+  SERVE_PUBLIC_URL: https://gallery.example.com
+  PREVIEW_TRANSCODE_ENCODER: libx264
+```
+
+Other settings (indexer extensions/codecs, preview sizes, transcode time,
+cache) live in `/data/config/config.toml`. The file is created with documented
+defaults on first start; edit it and restart the container.
+
+Because `SERVE_HTTP_PORT` and `SERVE_HTTPS_PORT` are set by the image, changing
+the ports in `config.toml` has no effect. Change the environment variables and
+the `ports:` mapping in `compose.yaml` together instead.
+
+## Ports
+
+The container always listens on 80 and 443. To publish different host ports,
+change only the left side of the mapping:
+
+```yaml
+ports:
+  - "8080:80"
+  - "8443:443"
+```
+
+## Building without Compose
+
+```bash
+docker build -f docker/Dockerfile -t wepics-server .
+docker run -d --name wepics-server --init \
+  -p 80:80 -p 443:443 \
+  -v wepics-data:/data \
+  -v "$PWD/media:/media" \
+  wepics-server:latest
+```
+
+If the unauthenticated GitHub API rate limit is hit while downloading FFmpeg,
+pass a token as a BuildKit secret (never as a build argument):
+
+```bash
+printf '%s' "$GITHUB_TOKEN" > token.txt
+docker build --secret id=github_token,src=token.txt -f docker/Dockerfile -t wepics-server .
+rm token.txt
+```
+
+## Notes
+
+- The container runs as the unprivileged user `wepics` (UID 10001). The
+  `wepics-server` binary has `cap_net_bind_service`, so it can bind 80/443
+  without root.
+- A fresh named volume inherits the `/data` ownership from the image. A bind
+  mount does not: make sure the host directory is readable by UID 10001.
+- To use real TLS certificates, mount them into `/data/cert` or set
+  `SERVE_TLS_CERT` / `SERVE_TLS_KEY`.

@@ -1,0 +1,16 @@
+# Keep the build context to the sources and scripts the image needs.
+.git
+.github
+.vscode
+.zed
+target
+data
+media
+tools
+runtime
+examples
+tests
+compose.yaml
+docker
+*.md
+*.log

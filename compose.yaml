@@ -1,0 +1,44 @@
+# Wepics Server — portable media gallery.
+#
+#   docker compose up -d --build
+#
+# The container listens on 80 (HTTP) and 443 (HTTPS), keeps everything it
+# writes under /data and reads the media library from /media.
+name: wepics
+
+services:
+  wepics:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: wepics-server:latest
+    container_name: wepics-server
+    restart: unless-stopped
+    init: true
+
+    ports:
+      - "80:80"
+      - "443:443"
+
+    volumes:
+      # SQLite database, preview/transcode cache, generated TLS certificate and
+      # config.toml. Back this volume up.
+      - wepics-data:/data
+      # Media library. Point it at an existing folder, or drop files into
+      # ./media. Append ":ro" to mount it read-only.
+      - ./media:/media
+
+    # The image already sets the container layout:
+    #   PATH_DATA=/data          PATH_MEDIA=/media
+    #   PATH_PUBLIC=/app/public  SERVE_HOST=0.0.0.0
+    #   SERVE_HTTP_PORT=80       SERVE_HTTPS_PORT=443
+    #   SERVE_BIND_ATTEMPTS=1
+    #
+    # Override any of them here, for example:
+    # environment:
+    #   SERVE_PUBLIC_URL: https://gallery.example.com
+    #   PREVIEW_TRANSCODE_ENCODER: libx264
+    #   TOOLS_DISABLED: ffmpeg
+
+volumes:
+  wepics-data:
