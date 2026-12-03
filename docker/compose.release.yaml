@@ -5,7 +5,7 @@
 # The image is pulled from GitHub Container Registry. To pin a version instead
 # of `latest`, set WEPICS_IMAGE:
 #
-#   WEPICS_IMAGE=ghcr.io/kopchan/wepics-server:0.1.0 docker compose up -d
+#   WEPICS_IMAGE=ghcr.io/kopchan/wepics-server:0.1.1 docker compose up -d
 #
 # If the GHCR package is private, log in first: docker login ghcr.io
 name: wepics-server
