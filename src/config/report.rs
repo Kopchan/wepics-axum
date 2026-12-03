@@ -12,6 +12,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use crate::config::AppConfig;
+use crate::config::probe::ToolSupport;
+use crate::config::support::{self, MediaSupport};
 use crate::config::tls::{TlsInfo, TlsStatus};
 use crate::config::tools::{Capabilities, binary_version};
 use crate::helpers::video::TRANSCODE_FPS;
@@ -181,7 +183,9 @@ enum Note {
 struct Row {
     label: &'static str,
     data: String,
+    unsupported: Vec<String>,
     note: Option<Note>,
+    extra: Option<Note>,
 }
 
 impl Row {
@@ -189,7 +193,9 @@ impl Row {
         Self {
             label,
             data: data.into(),
+            unsupported: Vec::new(),
             note: Some(Note::Gray(note.into())),
+            extra: None,
         }
     }
 
@@ -197,8 +203,48 @@ impl Row {
         Self {
             label,
             data: data.into(),
+            unsupported: Vec::new(),
             note: None,
+            extra: None,
         }
+    }
+
+    fn list(
+        label: &'static str,
+        values: &[String],
+        note: impl Into<String>,
+        supported: impl Fn(&str) -> bool,
+    ) -> Option<Self> {
+        if values.is_empty() {
+            return None;
+        }
+
+        let mut ok = Vec::new();
+        let mut unsupported = Vec::new();
+        for value in values {
+            if supported(value) {
+                ok.push(value.clone());
+            } else {
+                unsupported.push(value.clone());
+            }
+        }
+
+        Some(Self {
+            label,
+            data: ok.join(","),
+            unsupported,
+            note: Some(Note::Gray(note.into())),
+            extra: None,
+        })
+    }
+
+    fn extensions(
+        label: &'static str,
+        values: &[String],
+        note: impl Into<String>,
+        supported: impl Fn(&str) -> bool,
+    ) -> Option<Self> {
+        Self::list(label, &support::display_extensions(values), note, supported)
     }
 }
 
@@ -206,6 +252,7 @@ impl Row {
 pub struct Report<'a> {
     pub config: &'a AppConfig,
     pub capabilities: Capabilities,
+    pub support: &'a ToolSupport,
     pub tls: TlsInfo,
     pub static_written: usize,
     pub http_addr: SocketAddr,
@@ -215,7 +262,6 @@ pub struct Report<'a> {
 impl Report<'_> {
     pub fn print(&self) {
         let palette = Palette::detect();
-        self.config.indexer.support.warn_ignored_codecs();
 
         for line in self.lines(palette) {
             println!("{line}");
@@ -236,10 +282,17 @@ impl Report<'_> {
     fn index_rows(&self) -> Vec<Row> {
         let support = &self.config.indexer.support;
         let caps = self.capabilities;
+        let tools = self.support;
         let mut rows = Vec::new();
 
-        push_extensions(&mut rows, "images", &support.images, "self by imagesize");
-        push_extensions(
+        push_list(
+            &mut rows,
+            "images",
+            &support.images,
+            "self by imagesize",
+            |extension| tools.imagesize(extension),
+        );
+        push_list(
             &mut rows,
             "vectors",
             &support.vectors,
@@ -248,37 +301,77 @@ impl Report<'_> {
             } else {
                 "indexed without dimensions (libvips missing)"
             },
+            |extension| tools.vips(extension),
         );
-        push_extensions(
+        push_list(
             &mut rows,
             "animas",
             &support.animations,
             if caps.ffprobe {
                 "ffprobe"
             } else {
-                "self by imagesize; ffprobe missing"
+                "imagesize; ffprobe missing"
             },
+            |extension| tools.imagesize(extension),
         );
-        push_extensions(&mut rows, "audios", &support.audio, "self by lofty");
+        push_list(
+            &mut rows,
+            "audios",
+            &support.audio,
+            "self by lofty",
+            |extension| tools.lofty(extension),
+        );
 
         let native = support.native_video_containers();
         let extra = support.ffprobe_video_containers();
-        let mut parts = Vec::new();
-        if !native.is_empty() {
-            parts.push(native.join(","));
-        }
-        if caps.ffprobe && !extra.is_empty() {
-            parts.push(extra.join(","));
-        }
-        if !parts.is_empty() {
-            let note = if caps.ffprobe && !extra.is_empty() {
-                "self by mp4parse,matroska + ffprobe"
-            } else if caps.ffprobe {
-                "self by mp4parse,matroska"
+        let native = support::display_extensions(&native);
+        let extra = support::display_extensions(&extra);
+
+        let mut native_ok = Vec::new();
+        let mut unsupported = Vec::new();
+        for extension in &native {
+            if tools.native_video(extension) {
+                native_ok.push(extension.clone());
             } else {
-                "self by mp4parse,matroska; ffprobe missing"
-            };
-            rows.push(Row::new("videos", parts.join("+"), note));
+                unsupported.push(extension.clone());
+            }
+        }
+        let mut extra_ok = Vec::new();
+        if caps.ffprobe {
+            for extension in &extra {
+                if tools.ffmpeg_container(extension) {
+                    extra_ok.push(extension.clone());
+                } else {
+                    unsupported.push(extension.clone());
+                }
+            }
+        } else {
+            unsupported.extend(extra.iter().cloned());
+        }
+        let mut data_parts = Vec::new();
+        if !native_ok.is_empty() {
+            data_parts.push(native_ok.join(","));
+        }
+        if !extra_ok.is_empty() {
+            data_parts.push(extra_ok.join(","));
+        }
+
+        if !data_parts.is_empty() || !unsupported.is_empty() {
+            rows.push(Row {
+                label: "videos",
+                data: data_parts.join("+"),
+                unsupported,
+                note: Some(Note::Gray(
+                    if caps.ffprobe {
+                        "self by mp4parse,matroska"
+                    } else {
+                        "self by mp4parse,matroska; ffprobe missing"
+                    }
+                    .to_string(),
+                )),
+                extra: (caps.ffprobe && !extra.is_empty())
+                    .then(|| Note::Gray("ffprobe".to_string())),
+            });
         }
 
         rows
@@ -287,28 +380,32 @@ impl Report<'_> {
     fn thumbnail_rows(&self) -> Vec<Row> {
         let support = &self.config.indexer.support;
         let caps = self.capabilities;
+        let tools = self.support;
         let mut rows = Vec::new();
         let no_vips = "redirects to original (libvips missing)";
 
-        push_extensions(
+        push_list(
             &mut rows,
             "images",
             &support.images,
             if caps.vips { "libvips" } else { no_vips },
+            |extension| tools.vips(extension),
         );
-        push_extensions(
+        push_list(
             &mut rows,
             "vectors",
             &support.vectors,
             if caps.vips { "libvips" } else { no_vips },
+            |extension| tools.vips(extension),
         );
-        push_extensions(
+        push_list(
             &mut rows,
             "animas",
             &support.animations,
             animation_note(caps.ffmpeg, caps.vips),
+            |extension| tools.ffmpeg_container(extension),
         );
-        push_extensions(
+        push_list(
             &mut rows,
             "audios",
             &support.audio,
@@ -317,19 +414,22 @@ impl Report<'_> {
             } else {
                 "self by lofty; libvips missing"
             },
+            |extension| tools.lofty(extension),
         );
-        push_extensions(
+        push_list(
             &mut rows,
             "videos",
             &support.video_containers,
             video_note(caps.ffmpeg, caps.vips),
+            |extension| tools.ffmpeg_container(extension),
         );
         if caps.ffmpeg {
-            push_extensions(
+            push_values(
                 &mut rows,
                 "codecs",
                 &support.video_codecs,
-                "ffmpeg; unknown codecs are attempted",
+                codec_note(support),
+                |codec| tools.codec(codec),
             );
         }
         rows.push(Row::output("output", "webp[Q90]"));
@@ -341,6 +441,7 @@ impl Report<'_> {
         let support = &self.config.indexer.support;
         let caps = self.capabilities;
         let transcode = &self.config.preview.transcode;
+        let tools = self.support;
         let mut rows = Vec::new();
 
         if !transcode.enabled {
@@ -368,13 +469,26 @@ impl Report<'_> {
             return rows;
         };
 
-        push_extensions(&mut rows, "animas", &support.animations, "ffmpeg");
-        push_extensions(&mut rows, "videos", &support.video_containers, "ffmpeg");
-        push_extensions(
+        push_list(
+            &mut rows,
+            "animas",
+            &support.animations,
+            "ffmpeg",
+            |extension| tools.ffmpeg_container(extension),
+        );
+        push_list(
+            &mut rows,
+            "videos",
+            &support.video_containers,
+            "ffmpeg",
+            |extension| tools.ffmpeg_container(extension),
+        );
+        push_values(
             &mut rows,
             "codecs",
             &support.video_codecs,
-            "ffmpeg; unknown codecs are attempted",
+            codec_note(support),
+            |codec| tools.codec(codec),
         );
 
         let bitrate = encoder.target_bitrate_kbps(1280, 720);
@@ -564,20 +678,43 @@ impl Report<'_> {
         let data_width = rows
             .iter()
             .filter(|row| row.note.is_some())
-            .map(|row| row.data.chars().count())
+            .map(|row| cell_plain(&row.data, &row.unsupported).chars().count())
             .max()
             .unwrap_or(0);
 
         let mut lines = vec![palette.header(title)];
         for row in rows {
-            let label = palette.label(format!("{:<LABEL_WIDTH$}", row.label));
+            let Row {
+                label,
+                data,
+                unsupported,
+                note,
+                extra,
+            } = row;
+            let label = palette.label(format!("{:<LABEL_WIDTH$}", label));
             let mut line = format!(" {label}");
-            if let Some(note) = row.note {
-                line.push_str(&palette.data(format!("{:<data_width$}", row.data)));
-                line.push(' ');
-                line.push_str(&self.note(palette, &note));
-            } else {
-                line.push_str(&palette.data(row.data));
+
+            match note {
+                Some(note) => {
+                    let cell = cell_colored(palette, &data, &unsupported);
+                    let padding = data_width - cell_plain(&data, &unsupported).chars().count();
+                    line.push_str(&cell);
+                    line.push_str(&" ".repeat(padding));
+                    line.push(' ');
+                    line.push_str(&self.note(palette, &note));
+
+                    if !unsupported.is_empty() {
+                        line.push_str(&palette.paint(RED, "-[unsupported]"));
+                    }
+                    if let Some(extra) = extra {
+                        line.push(' ');
+                        line.push_str(&palette.gray("+"));
+                        line.push_str(&self.note(palette, &extra));
+                    }
+                }
+                None => {
+                    line.push_str(&cell_colored(palette, &data, &unsupported));
+                }
             }
             lines.push(line);
         }
@@ -635,10 +772,53 @@ fn tool_status(disabled: &[String], tool: &str, available: bool) -> Status {
     }
 }
 
-fn push_extensions(rows: &mut Vec<Row>, label: &'static str, values: &[String], note: &str) {
-    if !values.is_empty() {
-        rows.push(Row::new(label, values.join(","), note));
+fn push_list(
+    rows: &mut Vec<Row>,
+    label: &'static str,
+    values: &[String],
+    note: &str,
+    supported: impl Fn(&str) -> bool,
+) {
+    if let Some(row) = Row::extensions(label, values, note, supported) {
+        rows.push(row);
     }
+}
+
+fn push_values(
+    rows: &mut Vec<Row>,
+    label: &'static str,
+    values: &[String],
+    note: &str,
+    supported: impl Fn(&str) -> bool,
+) {
+    if let Some(row) = Row::list(label, values, note, supported) {
+        rows.push(row);
+    }
+}
+
+fn codec_note(support: &MediaSupport) -> &'static str {
+    if support.has_wildcard_codec() {
+        "ffmpeg; unknown codecs are attempted"
+    } else {
+        "ffmpeg"
+    }
+}
+
+fn cell_plain(data: &str, unsupported: &[String]) -> String {
+    if unsupported.is_empty() {
+        data.to_string()
+    } else {
+        format!("{data}-{}", unsupported.join(","))
+    }
+}
+
+fn cell_colored(palette: Palette, data: &str, unsupported: &[String]) -> String {
+    let mut cell = palette.data(data);
+    if !unsupported.is_empty() {
+        cell.push_str(&palette.gray("-"));
+        cell.push_str(&palette.paint(RED, unsupported.join(",")));
+    }
+    cell
 }
 
 fn animation_note(ffmpeg: bool, vips: bool) -> &'static str {
@@ -701,9 +881,11 @@ mod tests {
     use crate::config::tools::Capabilities;
 
     fn report_with(config: &AppConfig, caps: Capabilities) -> Report<'_> {
+        static SUPPORT: std::sync::OnceLock<ToolSupport> = std::sync::OnceLock::new();
         Report {
             config,
             capabilities: caps,
+            support: SUPPORT.get_or_init(ToolSupport::all_supported),
             tls: TlsInfo {
                 cert_path: "data/cert/cert.pem".into(),
                 status: TlsStatus::Loaded,
@@ -753,7 +935,8 @@ mod tests {
 
         assert!(text.contains("self by imagesize"));
         assert!(text.contains("self by lofty"));
-        assert!(text.contains("self by mp4parse,matroska + ffprobe"));
+        assert!(text.contains("self by mp4parse,matroska"));
+        assert!(text.contains("+[ffprobe]"));
         assert!(text.contains("webp[Q90]"));
         assert!(text.contains("first 10 sec, 30 fps"));
         assert!(text.contains("[OK]"));
@@ -824,6 +1007,32 @@ mod tests {
         assert!(text.contains("\u{1b}[31mmissing"));
         assert!(text.contains("\u{1b}[38;5;178mlibvips"));
         assert!(text.contains("\u{1b}[38;5;178mffprobe"));
+    }
+
+    #[test]
+    fn unsupported_names_are_marked_red_and_summarized() {
+        let config = AppConfig::defaults();
+        let support = ToolSupport::none_supported();
+        let report = Report {
+            config: &config,
+            capabilities: Capabilities::assume_available(),
+            support: &support,
+            tls: TlsInfo {
+                cert_path: "data/cert/cert.pem".into(),
+                status: TlsStatus::Loaded,
+            },
+            static_written: 0,
+            http_addr: "0.0.0.0:33680".parse().unwrap(),
+            https_addr: "0.0.0.0:33643".parse().unwrap(),
+        };
+
+        let plain = report.lines(Palette::plain()).join("\n");
+        assert!(plain.contains("-[unsupported]"));
+        assert!(plain.contains("-jpg,png"));
+
+        let colored = report.lines(Palette::colored()).join("\n");
+        assert!(colored.contains("\u{1b}[31mjpg,png"));
+        assert!(colored.contains("\u{1b}[31m-[unsupported]"));
     }
 
     #[test]

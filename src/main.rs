@@ -21,6 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState::connect(cfg.clone()).await?;
+    let tool_support = config::probe::ToolSupport::detect(&cfg, state.capabilities);
 
     // Готовим сжатые копии фронтенда до открытия портов: первый посетитель
     // должен получить `.br`/`.gz` уже с диска.
@@ -40,6 +41,7 @@ async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
     config::report::Report {
         config: &cfg,
         capabilities: state.capabilities,
+        support: &tool_support,
         tls: tls_info,
         static_written: written,
         http_addr,

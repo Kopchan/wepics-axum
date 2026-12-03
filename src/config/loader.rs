@@ -435,6 +435,8 @@ public = {public}
 # database_url = "sqlite://data/database/wepics.db"
 
 [indexer]
+# "..." expands to the built-in defaults for that list.
+# "*" accepts any value and makes the server attempt it.
 image_extensions = {images}
 animation_extensions = {animations}
 vector_extensions = {vectors}
@@ -730,6 +732,8 @@ Options:
   --indexer-audio-containers <LIST>      INDEXER_AUDIO_CONTAINERS
   --indexer-skip-animated-extensions <LIST>  INDEXER_SKIP_ANIMATED_EXTENSIONS
 
+  Lists accept \"...\" to include the defaults and \"*\" to accept any value.
+
   --preview-sizes <LIST>           Allowed sizes (PREVIEW_SIZES)
   --preview-transcode-enabled <BOOL>  PREVIEW_TRANSCODE_ENABLED
   --preview-transcode-encoder <NAME>  PREVIEW_TRANSCODE_ENCODER
@@ -979,6 +983,10 @@ fn extension_setting(
     let mut cleaned = Vec::with_capacity(values.len());
     for value in values {
         let value = value.trim();
+        if value == "..." || value == "*" {
+            cleaned.push(value.to_string());
+            continue;
+        }
         let extension = value.trim_start_matches('.');
         if extension.is_empty() {
             return Err(format!("{key} must not contain empty entries").into());
@@ -1249,6 +1257,14 @@ mod tests {
                 false
             )
             .is_err()
+        );
+        assert!(
+            extension_setting(
+                "indexer.image_extensions",
+                Some(vec!["...".to_string(), "*".to_string()]),
+                false
+            )
+            .is_ok()
         );
 
         // Empty optional lists and paths mean "not set", not an error.
