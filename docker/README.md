@@ -34,7 +34,7 @@ docker compose up -d
 Pin a version with `WEPICS_IMAGE`:
 
 ```bash
-WEPICS_IMAGE=ghcr.io/kopchan/wepics-server:0.1.0 docker compose up -d
+WEPICS_IMAGE=ghcr.io/kopchan/wepics-server:0.1.1 docker compose up -d
 ```
 
 The GHCR package is private by default. Make it public in the package settings
