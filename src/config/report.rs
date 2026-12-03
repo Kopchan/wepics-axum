@@ -80,11 +80,11 @@ impl Palette {
     }
 
     fn bracket(&self, text: &str, color: &str) -> String {
-        if next_tool(text).is_none() {
+        if next_token(text).is_none() {
             return self.paint(color, format!("[{text}]"));
         }
 
-        let inner = self.highlight_tools(text, color);
+        let inner = self.highlight_note(text, color);
         format!(
             "{}{}{}",
             self.paint(color, "["),
@@ -93,17 +93,20 @@ impl Palette {
         )
     }
 
-    /// Paints external tool names inside a bracket a darker yellow.
-    fn highlight_tools(&self, text: &str, base: &str) -> String {
+    /// Paints external tool names dark yellow and a following `missing` red.
+    fn highlight_note(&self, text: &str, base: &str) -> String {
         let mut out = String::new();
         let mut rest = text;
 
-        while let Some((index, tool)) = next_tool(rest) {
+        while let Some((index, token, kind)) = next_token(rest) {
             if index > 0 {
                 out.push_str(&self.paint(base, &rest[..index]));
             }
-            out.push_str(&self.dark_yellow(tool));
-            rest = &rest[index + tool.len()..];
+            match kind {
+                TokenKind::Tool => out.push_str(&self.dark_yellow(token)),
+                TokenKind::Missing => out.push_str(&self.paint(RED, token)),
+            }
+            rest = &rest[index + token.len()..];
         }
         if !rest.is_empty() {
             out.push_str(&self.paint(base, rest));
@@ -122,11 +125,35 @@ impl Palette {
     }
 }
 
-fn next_tool(text: &str) -> Option<(usize, &'static str)> {
-    ["libvips", "ffmpeg", "ffprobe"]
-        .iter()
-        .filter_map(|tool| text.find(tool).map(|index| (index, *tool)))
-        .min_by_key(|(index, _)| *index)
+#[derive(Clone, Copy)]
+enum TokenKind {
+    Tool,
+    Missing,
+}
+
+fn next_token(text: &str) -> Option<(usize, &'static str, TokenKind)> {
+    let mut best: Option<(usize, &'static str, TokenKind)> = None;
+
+    for tool in ["libvips", "ffmpeg", "ffprobe"] {
+        if let Some(index) = text.find(tool) {
+            best = pick_earlier(best, (index, tool, TokenKind::Tool));
+        }
+    }
+    if let Some(index) = text.find("missing") {
+        best = pick_earlier(best, (index, "missing", TokenKind::Missing));
+    }
+
+    best
+}
+
+fn pick_earlier(
+    current: Option<(usize, &'static str, TokenKind)>,
+    candidate: (usize, &'static str, TokenKind),
+) -> Option<(usize, &'static str, TokenKind)> {
+    match current {
+        Some(existing) if existing.0 <= candidate.0 => Some(existing),
+        _ => Some(candidate),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -229,7 +256,7 @@ impl Report<'_> {
             if caps.ffprobe {
                 "ffprobe"
             } else {
-                "self by imagesize; timing unavailable"
+                "self by imagesize; ffprobe missing"
             },
         );
         push_extensions(&mut rows, "audios", &support.audio, "self by lofty");
@@ -380,7 +407,7 @@ impl Report<'_> {
             label: "libvips",
             status: Some(tool_status(disabled, "vips", caps.vips)),
             data: vips_data,
-            note: "(still/vector previews, frame resizing)".to_string(),
+            note: "(still previews, frame resizing)".to_string(),
         });
 
         rows.push(tool_row(
@@ -748,7 +775,7 @@ mod tests {
             .join("\n");
 
         assert_eq!(text.matches("[MISSING]").count(), 3);
-        assert!(text.contains("(still/vector previews, frame resizing)"));
+        assert!(text.contains("(still previews, frame resizing)"));
         assert!(text.contains("webp[Q90]"));
         assert!(text.contains("ffmpeg missing; redirects to the original"));
     }
@@ -780,6 +807,23 @@ mod tests {
         // Default statuses are gray.
         assert!(text.contains("\u{1b}[90m[is up to date]"));
         assert!(text.contains("\u{1b}[90m[loading certificate]"));
+    }
+
+    #[test]
+    fn missing_after_tool_name_is_red() {
+        let config = AppConfig::defaults();
+        let caps = Capabilities {
+            vips: false,
+            ffprobe: false,
+            ..Capabilities::assume_available()
+        };
+        let text = report_with(&config, caps)
+            .lines(Palette::colored())
+            .join("\n");
+
+        assert!(text.contains("\u{1b}[31mmissing"));
+        assert!(text.contains("\u{1b}[38;5;178mlibvips"));
+        assert!(text.contains("\u{1b}[38;5;178mffprobe"));
     }
 
     #[test]
