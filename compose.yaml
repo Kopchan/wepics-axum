@@ -2,9 +2,10 @@
 #
 #   docker compose up -d --build
 #
-# The container listens on 80 (HTTP) and 443 (HTTPS), keeps everything it
-# writes under /data and reads the media library from /media.
-name: wepics
+# The container listens on 80 (HTTP) and 443 (HTTPS) and is published on the
+# host as 33680/33643. Everything it writes lives under /data; the media
+# library is read from /media.
+name: wepics-server
 
 services:
   wepics:
@@ -17,8 +18,13 @@ services:
     init: true
 
     ports:
-      - "80:80"
-      - "443:443"
+      - "33680:80"
+      - "33643:443"
+
+    # Let the unprivileged `wepics` user bind :80/:443 inside the container
+    # without file capabilities. Namespaced, so it does not touch the host.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
 
     volumes:
       # SQLite database, preview/transcode cache, generated TLS certificate and

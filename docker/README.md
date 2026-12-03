@@ -9,9 +9,9 @@ libvips toolchain, and copies only the runtime payload into a slim Debian image.
 docker compose up -d --build
 ```
 
-Open `http://127.0.0.1` or `https://127.0.0.1`. The HTTPS certificate is
-self-signed and generated on first start under `/data/cert`, so the browser
-shows a warning until you provide a real certificate.
+Open `http://127.0.0.1:33680` or `https://127.0.0.1:33643`. The HTTPS
+certificate is self-signed and generated on first start under `/data/cert`, so
+the browser shows a warning until you provide a real certificate.
 
 ## Layout
 
@@ -70,8 +70,9 @@ the `ports:` mapping in `compose.yaml` together instead.
 
 ## Ports
 
-The container always listens on 80 and 443. To publish different host ports,
-change only the left side of the mapping:
+The container always listens on 80 and 443; `compose.yaml` publishes them as
+`33680` and `33643` on the host. To use other host ports, change only the left
+side of the mapping:
 
 ```yaml
 ports:
@@ -79,12 +80,18 @@ ports:
   - "8443:443"
 ```
 
+The unprivileged `wepics` user binds the low container ports because
+`compose.yaml` sets the namespaced sysctl
+`net.ipv4.ip_unprivileged_port_start=0`. When running without Compose, pass it
+explicitly with `--sysctl`.
+
 ## Building without Compose
 
 ```bash
 docker build -f docker/Dockerfile -t wepics-server .
 docker run -d --name wepics-server --init \
-  -p 80:80 -p 443:443 \
+  --sysctl net.ipv4.ip_unprivileged_port_start=0 \
+  -p 33680:80 -p 33643:443 \
   -v wepics-data:/data \
   -v "$PWD/media:/media" \
   wepics-server:latest
@@ -101,10 +108,17 @@ rm token.txt
 
 ## Notes
 
-- The container runs as the unprivileged user `wepics` (UID 10001). The
-  `wepics-server` binary has `cap_net_bind_service`, so it can bind 80/443
-  without root.
+- The container runs as the unprivileged user `wepics` (UID 10001) and binds
+  80/443 via the `net.ipv4.ip_unprivileged_port_start=0` sysctl. File
+  capabilities are intentionally not used: `setcap` puts the loader into
+  secure-execution mode, which disables the `$ORIGIN` RPATH that locates the
+  bundled libvips.
 - A fresh named volume inherits the `/data` ownership from the image. A bind
   mount does not: make sure the host directory is readable by UID 10001.
+- On Docker Desktop the `./media` bind mount needs file sharing for the
+  repository path. If the container fails with *"path ... is not shared from
+  the host"*, allow the folder in Settings → Resources → File Sharing, or
+  replace the mount with a named volume:
+  `- wepics-media:/media`.
 - To use real TLS certificates, mount them into `/data/cert` or set
   `SERVE_TLS_CERT` / `SERVE_TLS_KEY`.

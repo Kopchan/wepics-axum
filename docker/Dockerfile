@@ -27,13 +27,23 @@ WORKDIR /src
 #
 #   docker build --secret id=github_token,src=token.txt -f docker/Dockerfile .
 COPY scripts ./scripts
+
+# Windows checkouts can carry CRLF; bash rejects `set -euo pipefail\r`.
+RUN sed -i 's/\r$//' scripts/*.sh
+
 RUN --mount=type=secret,id=github_token,required=false \
     if [ -s /run/secrets/github_token ]; then \
         export GH_TOKEN="$(cat /run/secrets/github_token)"; \
     fi; \
     bash scripts/fetch-tools.sh all
 
-COPY . .
+# Copy the build inputs explicitly so `scripts/` keeps its normalized line
+# endings and a source edit does not invalidate the downloaded tools.
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY .cargo ./.cargo
+COPY src ./src
+COPY migrations ./migrations
+COPY public ./public
 
 # cargo-tools.sh points the linker (and the rpath baked into the binary) at the
 # bundled tools/vips/lib, so the release binary matches the runtime layout.
@@ -45,17 +55,18 @@ RUN bash scripts/cargo-tools.sh build --release --locked
 FROM ${RUNTIME_IMAGE} AS runtime
 
 # FFmpeg and libvips ship their own shared libraries under /app/tools; the base
-# image only supplies glibc and the C/C++ runtime. `setcap` lets the
-# unprivileged user bind :80 and :443, and `curl` backs the health check.
+# image only supplies glibc and the C/C++ runtime, plus `curl` for the health
+# check. Low ports are allowed through a namespaced sysctl (see compose.yaml)
+# instead of file capabilities: `setcap` puts the loader into secure-execution
+# mode, which disables the `$ORIGIN` RPATH that locates the bundled libvips.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        libcap2-bin \
         libgcc-s1 \
         libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --user-group --uid 10001 \
+    && useradd --user-group --uid 10001 --no-create-home \
         --home-dir /home/wepics --shell /usr/sbin/nologin wepics
 
 WORKDIR /app
@@ -64,8 +75,7 @@ COPY --from=build /src/target/release/wepics-server /app/wepics-server
 COPY --from=build /src/public /app/public
 COPY --from=build /src/runtime/tools /app/tools
 
-RUN setcap cap_net_bind_service=+ep /app/wepics-server \
-    && mkdir -p /home/wepics /data /media \
+RUN mkdir -p /home/wepics /data /media \
     && chown -R wepics:wepics /home/wepics /data /media
 
 # Container layout. The media library lives at /media; everything the server
