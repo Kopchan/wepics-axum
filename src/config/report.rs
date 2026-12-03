@@ -17,7 +17,7 @@ use crate::config::tools::{Capabilities, binary_version};
 use crate::helpers::video::TRANSCODE_FPS;
 
 const HEADER: &str = "1;36";
-const LABEL: &str = "34";
+const LABEL: &str = "38;5;30";
 const DATA: &str = "97";
 const GRAY: &str = "90";
 const GREEN: &str = "32";
@@ -473,15 +473,15 @@ impl Report<'_> {
         ));
 
         let tls_note = match self.tls.status {
-            TlsStatus::Loaded => "loading certificate",
-            TlsStatus::Generated => "generated self-signed certificate",
-            TlsStatus::Fallback => "set but not readable; using default",
+            TlsStatus::Loaded => Note::Gray("loading certificate".to_string()),
+            TlsStatus::Generated => Note::Yellow("generated self-signed certificate".to_string()),
+            TlsStatus::Fallback => Note::Yellow("set but not readable; using default".to_string()),
         };
         lines.push(path_line(
             palette,
             "TLS",
             &display_path(&self.tls.cert_path),
-            Some(Note::Yellow(tls_note.to_string())),
+            Some(tls_note),
         ));
 
         lines.push(path_line(
@@ -491,15 +491,15 @@ impl Report<'_> {
             None,
         ));
         let static_note = if self.static_written > 0 {
-            format!("compressed {} files", self.static_written)
+            Note::Yellow(format!("compressed {} files", self.static_written))
         } else {
-            "is up to date".to_string()
+            Note::Gray("is up to date".to_string())
         };
         lines.push(path_line(
             palette,
             "Static",
             &display_path(&cfg.compressed_public_dir()),
-            Some(Note::Yellow(static_note)),
+            Some(static_note),
         ));
         lines.push(path_line(
             palette,
@@ -774,9 +774,22 @@ mod tests {
         let text = default_report().lines(Palette::colored()).join("\n");
 
         assert!(text.contains("\u{1b}[1;36mIndex:"));
-        assert!(text.contains("\u{1b}[34mimages"));
+        assert!(text.contains("\u{1b}[38;5;30mimages"));
         assert!(text.contains("\u{1b}[32m[OK]"));
         assert!(text.contains("\u{1b}[38;5;178mlibvips"));
-        assert!(text.contains("\u{1b}[33m[is up to date]"));
+        // Default statuses are gray.
+        assert!(text.contains("\u{1b}[90m[is up to date]"));
+        assert!(text.contains("\u{1b}[90m[loading certificate]"));
+    }
+
+    #[test]
+    fn work_brackets_are_yellow() {
+        let mut report = default_report();
+        report.static_written = 3;
+        report.tls.status = TlsStatus::Generated;
+        let text = report.lines(Palette::colored()).join("\n");
+
+        assert!(text.contains("\u{1b}[33m[compressed 3 files]"));
+        assert!(text.contains("\u{1b}[33m[generated self-signed certificate]"));
     }
 }
