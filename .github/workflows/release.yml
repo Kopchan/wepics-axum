@@ -90,7 +90,7 @@ jobs:
         run: bash scripts/cargo-tools.sh test
 
   build:
-    name: ${{ matrix.name }}
+    name: Build native (${{ matrix.name }})
     needs: [version, test]
     if: needs.version.outputs.changed == 'true'
     strategy:
@@ -287,14 +287,14 @@ jobs:
           if-no-files-found: error
 
   docker:
-    name: Docker image (${{ matrix.name }})
+    name: Build container image (docker-${{ matrix.name }})
     needs: [version, test]
     if: needs.version.outputs.changed == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: amd64
+          - name: x64
             platform: linux/amd64
             os: ubuntu-latest
             digest: amd
