@@ -75,12 +75,10 @@ impl ToolSupport {
             ffmpeg_decoders: HashSet::new(),
         };
 
-        if capabilities.vips {
-            if let Some(suffixes) = query_vips(config) {
-                support.vips = suffixes;
-            }
-        } else {
-            support.vips.clear();
+        if capabilities.vips
+            && let Some(suffixes) = query_vips(config)
+        {
+            support.vips = suffixes;
         }
 
         if capabilities.ffmpeg {
@@ -116,6 +114,9 @@ impl ToolSupport {
             return true;
         }
         let demuxers = ffmpeg_demuxers(extension);
+        if self.ffmpeg_demuxers.is_empty() {
+            return !demuxers.is_empty();
+        }
         if demuxers.is_empty() {
             return self.ffmpeg_demuxers.contains(extension);
         }

@@ -184,6 +184,7 @@ struct Row {
     label: &'static str,
     data: String,
     unsupported: Vec<String>,
+    missing: Vec<&'static str>,
     note: Option<Note>,
     extra: Option<Note>,
 }
@@ -194,6 +195,7 @@ impl Row {
             label,
             data: data.into(),
             unsupported: Vec::new(),
+            missing: Vec::new(),
             note: Some(Note::Gray(note.into())),
             extra: None,
         }
@@ -204,6 +206,7 @@ impl Row {
             label,
             data: data.into(),
             unsupported: Vec::new(),
+            missing: Vec::new(),
             note: None,
             extra: None,
         }
@@ -233,6 +236,7 @@ impl Row {
             label,
             data: ok.join(","),
             unsupported,
+            missing: Vec::new(),
             note: Some(Note::Gray(note.into())),
             extra: None,
         })
@@ -292,16 +296,13 @@ impl Report<'_> {
             "self by imagesize",
             |extension| tools.imagesize(extension),
         );
-        push_list(
+        push_list_missing(
             &mut rows,
             "vectors",
             &support.vectors,
-            if caps.vips {
-                "libvips"
-            } else {
-                "indexed without dimensions (libvips missing)"
-            },
-            |extension| tools.vips(extension),
+            "indexed without dimensions",
+            |extension| caps.vips && tools.vips(extension),
+            if caps.vips { &[] } else { &["libvips"] },
         );
         push_list(
             &mut rows,
@@ -361,14 +362,12 @@ impl Report<'_> {
                 label: "videos",
                 data: data_parts.join("+"),
                 unsupported,
-                note: Some(Note::Gray(
-                    if caps.ffprobe {
-                        "self by mp4parse,matroska"
-                    } else {
-                        "self by mp4parse,matroska; ffprobe missing"
-                    }
-                    .to_string(),
-                )),
+                missing: if !caps.ffprobe && !extra.is_empty() {
+                    vec!["ffprobe"]
+                } else {
+                    Vec::new()
+                },
+                note: Some(Note::Gray("self by mp4parse,matroska".to_string())),
                 extra: (caps.ffprobe && !extra.is_empty())
                     .then(|| Note::Gray("ffprobe".to_string())),
             });
@@ -382,46 +381,67 @@ impl Report<'_> {
         let caps = self.capabilities;
         let tools = self.support;
         let mut rows = Vec::new();
-        let no_vips = "redirects to original (libvips missing)";
 
-        push_list(
+        push_list_missing(
             &mut rows,
             "images",
             &support.images,
-            if caps.vips { "libvips" } else { no_vips },
-            |extension| tools.vips(extension),
+            if caps.vips {
+                "libvips"
+            } else {
+                "redirects to original"
+            },
+            |extension| caps.vips && tools.vips(extension),
+            if caps.vips { &[] } else { &["libvips"] },
         );
-        push_list(
+        push_list_missing(
             &mut rows,
             "vectors",
             &support.vectors,
-            if caps.vips { "libvips" } else { no_vips },
-            |extension| tools.vips(extension),
+            if caps.vips {
+                "libvips"
+            } else {
+                "redirects to original"
+            },
+            |extension| caps.vips && tools.vips(extension),
+            if caps.vips { &[] } else { &["libvips"] },
         );
-        push_list(
+        let anima_missing: &[&str] = match (caps.ffmpeg, caps.vips) {
+            (false, false) => &["ffmpeg", "libvips"],
+            (false, true) => &["ffmpeg"],
+            (true, false) => &["libvips"],
+            (true, true) => &[],
+        };
+        push_list_missing(
             &mut rows,
             "animas",
             &support.animations,
             animation_note(caps.ffmpeg, caps.vips),
-            |extension| tools.ffmpeg_container(extension),
+            |extension| {
+                (caps.ffmpeg && tools.ffmpeg_container(extension))
+                    || (caps.vips && tools.vips(extension))
+            },
+            anima_missing,
         );
-        push_list(
+        push_list_missing(
             &mut rows,
             "audios",
             &support.audio,
             if caps.vips {
                 "self by lofty, libvips"
             } else {
-                "self by lofty; libvips missing"
+                "self by lofty"
             },
-            |extension| tools.lofty(extension),
+            |extension| caps.vips && tools.lofty(extension),
+            if caps.vips { &[] } else { &["libvips"] },
         );
-        push_list(
+        push_list_missing(
             &mut rows,
             "videos",
             &support.video_containers,
             video_note(caps.ffmpeg, caps.vips),
-            |extension| tools.ffmpeg_container(extension),
+            |extension| caps.ffmpeg && tools.ffmpeg_container(extension),
+            if caps.ffmpeg { &[] } else { &["ffmpeg"] },
         );
         if caps.ffmpeg {
             push_values(
@@ -688,6 +708,7 @@ impl Report<'_> {
                 label,
                 data,
                 unsupported,
+                missing,
                 note,
                 extra,
             } = row;
@@ -704,7 +725,15 @@ impl Report<'_> {
                     line.push_str(&self.note(palette, &note));
 
                     if !unsupported.is_empty() {
-                        line.push_str(&palette.paint(RED, "-[unsupported]"));
+                        if missing.is_empty() {
+                            line.push(' ');
+                            line.push_str(&palette.paint(RED, "-[unsupported]"));
+                        } else {
+                            for tool in &missing {
+                                line.push(' ');
+                                line.push_str(&missing_suffix(palette, tool));
+                            }
+                        }
                     }
                     if let Some(extra) = extra {
                         line.push(' ');
@@ -779,7 +808,19 @@ fn push_list(
     note: &str,
     supported: impl Fn(&str) -> bool,
 ) {
-    if let Some(row) = Row::extensions(label, values, note, supported) {
+    push_list_missing(rows, label, values, note, supported, &[]);
+}
+
+fn push_list_missing(
+    rows: &mut Vec<Row>,
+    label: &'static str,
+    values: &[String],
+    note: &str,
+    supported: impl Fn(&str) -> bool,
+    missing: &'static [&'static str],
+) {
+    if let Some(mut row) = Row::extensions(label, values, note, supported) {
+        row.missing = missing.to_vec();
         rows.push(row);
     }
 }
@@ -821,21 +862,29 @@ fn cell_colored(palette: Palette, data: &str, unsupported: &[String]) -> String 
     cell
 }
 
+fn missing_suffix(palette: Palette, tool: &str) -> String {
+    format!(
+        "{}{}{}",
+        palette.paint(RED, "-["),
+        palette.dark_yellow(tool),
+        palette.paint(RED, " missing]")
+    )
+}
+
 fn animation_note(ffmpeg: bool, vips: bool) -> &'static str {
     match (ffmpeg, vips) {
         (true, true) => "ffmpeg frame, libvips",
-        (true, false) => "ffmpeg frame (libvips missing)",
+        (true, false) => "ffmpeg frame",
         (false, true) => "libvips first frame",
-        (false, false) => "unavailable (ffmpeg and libvips missing)",
+        (false, false) => "unavailable",
     }
 }
 
 fn video_note(ffmpeg: bool, vips: bool) -> &'static str {
     match (ffmpeg, vips) {
         (true, true) => "ffmpeg frame, libvips",
-        (true, false) => "ffmpeg frame (libvips missing)",
-        (false, true) => "ffmpeg missing",
-        (false, false) => "ffmpeg missing",
+        (true, false) => "ffmpeg frame",
+        (false, _) => "unavailable",
     }
 }
 
@@ -1007,6 +1056,39 @@ mod tests {
         assert!(text.contains("\u{1b}[31mmissing"));
         assert!(text.contains("\u{1b}[38;5;178mlibvips"));
         assert!(text.contains("\u{1b}[38;5;178mffprobe"));
+    }
+
+    #[test]
+    fn missing_tool_replaces_the_unsupported_suffix() {
+        let config = AppConfig::defaults();
+        let caps = Capabilities {
+            vips: false,
+            ..Capabilities::assume_available()
+        };
+        let text = report_with(&config, caps)
+            .lines(Palette::plain())
+            .join("\n");
+
+        assert!(text.contains("-jpg,png"));
+        assert!(text.contains("[redirects to original] -[libvips missing]"));
+        assert!(!text.contains("[unsupported]"));
+    }
+
+    #[test]
+    fn missing_ffprobe_names_extra_containers() {
+        let config = AppConfig::defaults();
+        let caps = Capabilities {
+            ffprobe: false,
+            ..Capabilities::assume_available()
+        };
+        let text = report_with(&config, caps)
+            .lines(Palette::plain())
+            .join("\n");
+
+        assert!(text.contains(
+            "mp4,m4v,mkv,mov,webm-avi,mpg,mpeg [self by mp4parse,matroska] -[ffprobe missing]"
+        ));
+        assert!(!text.contains("+[ffprobe]"));
     }
 
     #[test]

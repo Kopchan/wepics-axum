@@ -37,7 +37,7 @@ use serde::Serialize;
 use crate::models::MediaType;
 
 /// Still-image extensions accepted by default.
-pub const DEFAULT_IMAGES: &[&str] = &["jpg", "png", "webp", "bmp", "tiff", "heic", "heif", "avif"];
+pub const DEFAULT_IMAGES: &[&str] = &["jpg", "png", "webp", "tiff", "heic", "heif", "avif"];
 /// Animated-image extensions accepted by default.
 ///
 /// `webp` and `avif` are listed both here and in [`DEFAULT_IMAGES`]: the header
