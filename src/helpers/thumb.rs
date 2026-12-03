@@ -7,8 +7,8 @@ use vips::{VipsImage, VipsInteresting, VipsSize};
 
 use crate::error::AppError;
 
-/// Sizes exposed by the client.
-pub const ALLOWED_SIZES: [u32; 6] = [144, 240, 360, 480, 720, 1080];
+/// Sizes exposed when `preview.sizes` is not configured.
+pub const DEFAULT_SIZES: &[u32] = crate::config::DEFAULT_PREVIEW_SIZES;
 
 /// WebP encoder settings applied to every preview.
 pub const WEBP_SUFFIX: &str = ".webp[Q=90]";
@@ -20,8 +20,9 @@ pub const NO_COVER: &str = "audio file has no embedded cover";
 const UNCONSTRAINED: u32 = 10_000_000;
 
 /// Parses `w480` / `q240`; sizes between the allowed steps are snapped up,
-/// matching Laravel's redirect behaviour without an extra round-trip.
-pub fn parse_spec(spec: &str) -> Result<(char, u32), AppError> {
+/// matching Laravel's redirect behaviour without an extra round-trip. `sizes`
+/// comes from `preview.sizes`; an empty list restores the defaults.
+pub fn parse_spec(spec: &str, sizes: &[u32]) -> Result<(char, u32), AppError> {
     let mut chars = spec.chars();
     let direction = chars
         .next()
@@ -40,11 +41,16 @@ pub fn parse_spec(spec: &str) -> Result<(char, u32), AppError> {
         return Err(AppError::BadRequest("preview size must be positive".into()));
     }
 
-    let size = ALLOWED_SIZES
+    let sizes = if sizes.is_empty() {
+        DEFAULT_SIZES
+    } else {
+        sizes
+    };
+    let size = sizes
         .iter()
         .copied()
         .find(|allowed| *allowed >= requested)
-        .unwrap_or_else(|| *ALLOWED_SIZES.last().expect("sizes are not empty"));
+        .unwrap_or_else(|| *sizes.last().expect("sizes are not empty"));
 
     Ok((direction, size))
 }

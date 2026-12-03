@@ -21,7 +21,7 @@ use wepics_server::models::{Album, Media, MediaType};
 async fn manual_index_honours_force_and_bare_flags() {
     let (dir, state) = setup().await;
     let album = insert_album(&state.db, "Trip", "trip").await;
-    let album_dir = state.config.media_dir.join("trip");
+    let album_dir = state.config.path.media.join("trip");
     std::fs::create_dir_all(&album_dir).unwrap();
     std::fs::write(album_dir.join("a.jpg"), b"a").unwrap();
     set_indexed_at(&state, album.id, Some(Utc::now())).await;
@@ -63,7 +63,7 @@ async fn manual_index_honours_force_and_bare_flags() {
 async fn nested_index_walks_descendants() {
     let (dir, state) = setup().await;
     let root = insert_album(&state.db, "Trip", "trip").await;
-    let root_dir = state.config.media_dir.join("trip");
+    let root_dir = state.config.path.media.join("trip");
     let winter_dir = root_dir.join("winter");
     let deep_dir = winter_dir.join("deep");
     std::fs::create_dir_all(&deep_dir).unwrap();
@@ -99,7 +99,7 @@ async fn nested_index_walks_descendants() {
 async fn index_sse_reports_progress_and_completion() {
     let (dir, state) = setup().await;
     let album = insert_album(&state.db, "Trip", "trip").await;
-    let album_dir = state.config.media_dir.join("trip");
+    let album_dir = state.config.path.media.join("trip");
     std::fs::create_dir_all(&album_dir).unwrap();
     std::fs::write(album_dir.join("a.jpg"), b"a").unwrap();
 
@@ -163,7 +163,7 @@ async fn index_sse_reports_progress_and_completion() {
 async fn unchanged_rescan_reports_no_changes() {
     let (dir, state) = setup().await;
     let album = insert_album(&state.db, "Trip", "trip").await;
-    let album_dir = state.config.media_dir.join("trip");
+    let album_dir = state.config.path.media.join("trip");
     std::fs::create_dir_all(&album_dir).unwrap();
     std::fs::write(album_dir.join("a.jpg"), b"a").unwrap();
 
@@ -221,7 +221,7 @@ async fn unchanged_rescan_reports_no_changes() {
 async fn global_index_sse_covers_every_album() {
     let (dir, state) = setup().await;
     let album = insert_album(&state.db, "Trip", "trip").await;
-    let album_dir = state.config.media_dir.join("trip");
+    let album_dir = state.config.path.media.join("trip");
     std::fs::create_dir_all(&album_dir).unwrap();
     std::fs::write(album_dir.join("b.jpg"), b"b").unwrap();
 
@@ -276,7 +276,7 @@ async fn global_index_sse_covers_every_album() {
 async fn sync_indexes_files_and_discovers_child_albums() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
-    let media_dir = state.config.media_dir.clone();
+    let media_dir = state.config.path.media.clone();
 
     std::fs::write(media_dir.join("photo10.jpg"), b"0123456789").unwrap();
     std::fs::write(media_dir.join("photo2.png"), b"png").unwrap();
@@ -428,7 +428,7 @@ async fn sync_indexes_files_and_discovers_child_albums() {
 async fn resync_removes_media_that_disappeared() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
-    let media_dir = state.config.media_dir.clone();
+    let media_dir = state.config.path.media.clone();
 
     std::fs::write(media_dir.join("keep.jpg"), b"keep").unwrap();
     std::fs::write(media_dir.join("drop.jpg"), b"drop").unwrap();
@@ -463,7 +463,7 @@ async fn resync_removes_media_that_disappeared() {
 async fn duplicates_share_one_media_row_and_are_counted() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
-    let media_dir = state.config.media_dir.clone();
+    let media_dir = state.config.path.media.clone();
 
     std::fs::write(media_dir.join("original.jpg"), b"same-content").unwrap();
     std::fs::write(media_dir.join("copy.jpg"), b"same-content").unwrap();
@@ -528,7 +528,7 @@ async fn duplicates_share_one_media_row_and_are_counted() {
 async fn unchanged_files_keep_their_hash_without_reading_content() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
-    let path = state.config.media_dir.join("photo.jpg");
+    let path = state.config.path.media.join("photo.jpg");
     std::fs::write(&path, b"first").unwrap();
     let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
 
@@ -584,7 +584,7 @@ async fn symlinked_album_directory_is_indexed() {
     std::fs::create_dir_all(&target).unwrap();
     std::fs::write(target.join("photo.jpg"), b"x").unwrap();
 
-    let link_path = state.config.media_dir.join("Moe");
+    let link_path = state.config.path.media.join("Moe");
     if !create_dir_link(&link_path, &target) {
         eprintln!("skipping symlink test: cannot create directory link");
         return;
@@ -636,9 +636,9 @@ async fn indexing_stores_image_and_vector_dimensions() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
 
-    crate::common::write_png(&state.config.media_dir.join("tiny.png"), 40, 20);
+    crate::common::write_png(&state.config.path.media.join("tiny.png"), 40, 20);
     std::fs::write(
-        state.config.media_dir.join("logo.svg"),
+        state.config.path.media.join("logo.svg"),
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"></svg>"#,
     )
     .unwrap();
@@ -684,7 +684,7 @@ async fn indexing_stores_video_timing_metadata() {
     }
 
     let root_id = root_album_id(&state).await;
-    let source = state.config.media_dir.join("clip.mp4");
+    let source = state.config.path.media.join("clip.mp4");
     if !write_sample_video(&source, 320, 240, 3) {
         return;
     }
@@ -738,7 +738,7 @@ async fn mp4_videos_are_indexed_without_ffprobe() {
     }
 
     let root_id = root_album_id(&state).await;
-    let source = state.config.media_dir.join("native.mp4");
+    let source = state.config.path.media.join("native.mp4");
     if !write_sample_video(&source, 320, 240, 2) {
         return;
     }
@@ -779,7 +779,7 @@ async fn mkv_videos_are_indexed_without_ffprobe() {
     }
 
     let root_id = root_album_id(&state).await;
-    let source = state.config.media_dir.join("native.mkv");
+    let source = state.config.path.media.join("native.mkv");
     if !write_sample_video(&source, 256, 144, 2) {
         return;
     }
@@ -817,14 +817,14 @@ async fn videos_with_a_disallowed_codec_are_not_indexed() {
     }
 
     let root_id = root_album_id(&state).await;
-    let source = state.config.media_dir.join("h264.mp4");
+    let source = state.config.path.media.join("h264.mp4");
     if !write_sample_video(&source, 320, 240, 1) {
         return;
     }
 
     // Only VP9 is accepted, so an H.264 sample must be skipped even though its
     // metadata is perfectly readable.
-    Arc::make_mut(&mut state.config).support =
+    Arc::make_mut(&mut state.config).indexer.support =
         MediaSupport::parse(None, None, None, None, None, Some("vp9"));
 
     set_indexed_at(&state, root_id, None).await;
@@ -848,7 +848,11 @@ async fn videos_are_skipped_without_ffprobe() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
 
-    std::fs::write(state.config.media_dir.join("clip.mp4"), b"not a real video").unwrap();
+    std::fs::write(
+        state.config.path.media.join("clip.mp4"),
+        b"not a real video",
+    )
+    .unwrap();
 
     let mut state = state;
     state.capabilities.ffprobe = false;
@@ -874,7 +878,7 @@ async fn videos_without_readable_dimensions_are_not_stored() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
 
-    std::fs::write(state.config.media_dir.join("clip.mp4"), b"garbage").unwrap();
+    std::fs::write(state.config.path.media.join("clip.mp4"), b"garbage").unwrap();
 
     set_indexed_at(&state, root_id, None).await;
     let app = app(state.clone());
@@ -901,8 +905,8 @@ async fn animated_webp_is_classified_by_content_and_can_be_skipped() {
         return;
     }
 
-    let still = state.config.media_dir.join("still.webp");
-    let animated = state.config.media_dir.join("anim.webp");
+    let still = state.config.path.media.join("still.webp");
+    let animated = state.config.path.media.join("anim.webp");
     if !write_sample_webp(&still, false) || !write_sample_webp(&animated, true) {
         return;
     }
@@ -926,7 +930,7 @@ async fn animated_webp_is_classified_by_content_and_can_be_skipped() {
 
     // Skipping animations must not remove the still image with the same
     // extension.
-    Arc::make_mut(&mut state.config).support =
+    Arc::make_mut(&mut state.config).indexer.support =
         MediaSupport::default().with_extra(None, Some("webp"));
     index_root(&state, root_id).await;
 
@@ -953,7 +957,7 @@ async fn audio_only_mkv_with_cover_is_not_a_video() {
         return;
     }
 
-    let source = state.config.media_dir.join("track.mkv");
+    let source = state.config.path.media.join("track.mkv");
     if !write_sample_audio_container(&source, true) {
         return;
     }
@@ -968,7 +972,7 @@ async fn audio_only_mkv_with_cover_is_not_a_video() {
     assert_eq!(count, 0, "audio-only MKV must not become a video row");
 
     // Opt in to audio-only containers: the same file is now indexed as audio.
-    Arc::make_mut(&mut state.config).support =
+    Arc::make_mut(&mut state.config).indexer.support =
         MediaSupport::parse(None, None, None, None, Some("mkv"), None)
             .with_extra(Some("mkv"), None);
     index_root(&state, root_id).await;

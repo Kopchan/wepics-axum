@@ -1,17 +1,17 @@
 //! Which media formats the server accepts and what each parser can read.
 //!
-//! The lists are configured with comma-separated environment variables in
-//! [`AppConfig::from_env`](super::AppConfig::from_env):
+//! The lists live in the `[indexer]` section of `config.toml` and can also be
+//! set with the corresponding environment variables:
 //!
 //! ```text
-//! SUPPORTED_IMAGE_EXTENSIONS=jpg,png,webp,avif
-//! SUPPORTED_ANIMATION_EXTENSIONS=gif,apng,webp,avif
-//! SUPPORTED_VECTOR_EXTENSIONS=svg
-//! SUPPORTED_AUDIO_EXTENSIONS=mp3,flac,wav
-//! SUPPORTED_VIDEO_CONTAINERS=mp4,mkv,webm
-//! SUPPORTED_VIDEO_CODECS=h264,h265,av1,vp9
-//! SUPPORTED_AUDIO_CONTAINERS=mkv,webm
-//! SKIP_ANIMATED_EXTENSIONS=avif,webp
+//! INDEXER_IMAGE_EXTENSIONS=jpg,png,webp,avif
+//! INDEXER_ANIMATION_EXTENSIONS=gif,apng,webp,avif
+//! INDEXER_VECTOR_EXTENSIONS=svg
+//! INDEXER_AUDIO_EXTENSIONS=mp3,flac,wav
+//! INDEXER_VIDEO_CONTAINERS=mp4,mkv,webm
+//! INDEXER_VIDEO_CODECS=h264,h265,av1,vp9
+//! INDEXER_AUDIO_CONTAINERS=mkv,webm
+//! INDEXER_SKIP_ANIMATED_EXTENSIONS=avif,webp
 //! ```
 //!
 //! Entries are case-insensitive, a leading dot is accepted and duplicates are
@@ -22,10 +22,10 @@
 //! a syntactically valid extension is accepted, because the header/FFmpeg
 //! layers are the only ones that can decide whether the bytes are readable.
 //!
-//! `SUPPORTED_AUDIO_CONTAINERS` is opt-in: by default an MKV/WebM holding only
-//! audio (even with cover art) is skipped. `SKIP_ANIMATED_EXTENSIONS` keeps
-//! still files with an extension such as `avif` or `webp`, but drops their
-//! animated variants. Both decisions read container headers, not pixels.
+//! `INDEXER_AUDIO_CONTAINERS` is opt-in: by default an MKV/WebM holding only
+//! audio (even with cover art) is skipped. `INDEXER_SKIP_ANIMATED_EXTENSIONS`
+//! keeps still files with an extension such as `avif` or `webp`, but drops
+//! their animated variants. Both decisions read container headers, not pixels.
 
 use std::path::Path;
 
@@ -77,7 +77,7 @@ pub struct MediaSupport {
     /// Image extensions whose animated variants should be skipped. Still files
     /// with the same extension are indexed normally.
     pub skip_animated: Vec<String>,
-    /// Tokens that were present in `SUPPORTED_VIDEO_CODECS` but are not known.
+    /// Tokens that were present in `INDEXER_VIDEO_CODECS` but are not known.
     /// Not serialized: the effective `video_codecs` list is what matters.
     #[serde(skip)]
     pub ignored_codecs: Vec<String>,
@@ -185,7 +185,7 @@ impl MediaSupport {
         contains(&self.video_containers, extension)
     }
 
-    /// Checks a canonical codec name against `SUPPORTED_VIDEO_CODECS`.
+    /// Checks a canonical codec name against `INDEXER_VIDEO_CODECS`.
     pub fn supports_codec(&self, codec: &str) -> bool {
         contains(&self.video_codecs, canonical_codec(codec).unwrap_or(codec))
     }
@@ -221,7 +221,12 @@ impl MediaSupport {
     /// What can be indexed, previewed and transcoded with the detected tools.
     ///
     /// The lines are kept separate from printing so the rules are testable.
-    pub fn report_lines(&self, capabilities: Capabilities, transcode_enabled: bool) -> Vec<String> {
+    pub fn report_lines(
+        &self,
+        capabilities: Capabilities,
+        transcode_enabled: bool,
+        transcode_seconds: u32,
+    ) -> Vec<String> {
         let native = native_containers(&self.video_containers);
         let ffprobe_only: Vec<String> = self
             .video_containers
@@ -355,7 +360,7 @@ impl MediaSupport {
         if !transcode_enabled {
             push_note(
                 &mut lines,
-                "disabled by TRANSCODE_ENABLED=false (the route returns 501)",
+                "disabled by preview.transcode.enabled = false (the route returns 501)",
             );
         } else if !capabilities.ffmpeg {
             push_note(
@@ -380,7 +385,7 @@ impl MediaSupport {
                 &mut lines,
                 format!(
                     "first {} s, {} fps, no audio{}",
-                    crate::helpers::video::TRANSCODE_SECONDS,
+                    transcode_seconds,
                     crate::helpers::video::TRANSCODE_FPS,
                     if encoder.is_hardware() {
                         ", hardware bitrate target is 2x the software baseline"
@@ -400,15 +405,20 @@ impl MediaSupport {
     }
 
     /// Prints the three capability reports and configuration warnings.
-    pub fn report(&self, capabilities: Capabilities, transcode_enabled: bool) {
-        for line in self.report_lines(capabilities, transcode_enabled) {
+    pub fn report(
+        &self,
+        capabilities: Capabilities,
+        transcode_enabled: bool,
+        transcode_seconds: u32,
+    ) {
+        for line in self.report_lines(capabilities, transcode_enabled, transcode_seconds) {
             println!("{line}");
         }
 
         for codec in &self.ignored_codecs {
             eprintln!(
                 "WARN:    ignoring unsupported video codec `{codec}` in \
-                 SUPPORTED_VIDEO_CODECS"
+                 INDEXER_VIDEO_CODECS"
             );
         }
     }
@@ -448,7 +458,7 @@ fn push_note(lines: &mut Vec<String>, note: impl Into<String>) {
 }
 
 /// Maps the many spellings used by containers and FFmpeg to the canonical
-/// names in `SUPPORTED_VIDEO_CODECS`.
+/// names in `INDEXER_VIDEO_CODECS`.
 pub fn canonical_codec(value: &str) -> Option<&'static str> {
     let value = value.trim().to_ascii_lowercase();
     let value = value.trim_start_matches('.');
@@ -665,7 +675,7 @@ mod tests {
         let support =
             MediaSupport::parse(None, None, None, None, Some("mp4,mkv,avi"), Some("h264"));
         let lines = support
-            .report_lines(Capabilities::assume_available(), true)
+            .report_lines(Capabilities::assume_available(), true, 10)
             .join("\n");
 
         assert!(lines.starts_with("Index:"));
@@ -692,7 +702,7 @@ mod tests {
             ffprobe: false,
             encoder: Some(crate::helpers::video::VideoEncoder::Software),
         };
-        let lines = support.report_lines(capabilities, true).join("\n");
+        let lines = support.report_lines(capabilities, true, 10).join("\n");
 
         // AVI is configured but cannot be indexed without ffprobe.
         assert!(lines.contains("skipped"));
@@ -707,10 +717,10 @@ mod tests {
     fn report_marks_disabled_transcoding() {
         let support = MediaSupport::default();
         let lines = support
-            .report_lines(Capabilities::assume_available(), false)
+            .report_lines(Capabilities::assume_available(), false, 10)
             .join("\n");
 
-        assert!(lines.contains("TRANSCODE_ENABLED=false"));
+        assert!(lines.contains("preview.transcode.enabled = false"));
         assert!(lines.contains("501"));
     }
 
@@ -723,7 +733,7 @@ mod tests {
             ffprobe: true,
             encoder: None,
         };
-        let lines = support.report_lines(capabilities, true).join("\n");
+        let lines = support.report_lines(capabilities, true, 10).join("\n");
 
         assert!(lines.contains("no usable H.264 encoder"));
         assert!(lines.contains("redirects to the original"));

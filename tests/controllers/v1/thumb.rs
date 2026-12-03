@@ -13,7 +13,7 @@ async fn previews_are_resized_encoded_and_cached() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
 
-    let source = state.config.media_dir.join("photo.png");
+    let source = state.config.path.media.join("photo.png");
     write_png(&source, 800, 600);
     insert_media(
         &state.db,
@@ -43,7 +43,7 @@ async fn previews_are_resized_encoded_and_cached() {
     let cached = state.thumb_dir().join("w144").join("media1.webp");
     assert!(cached.is_file(), "generated previews are cached");
     assert!(
-        !state.config.media_dir.join(".thumbs").exists(),
+        !state.config.path.media.join(".thumbs").exists(),
         "the media tree stays free of generated files"
     );
 
@@ -72,7 +72,7 @@ async fn previews_require_a_valid_signature() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
 
-    write_png(&state.config.media_dir.join("photo.png"), 80, 60);
+    write_png(&state.config.path.media.join("photo.png"), 80, 60);
     insert_media(
         &state.db,
         root_id,
@@ -134,7 +134,7 @@ async fn vector_previews_are_rendered() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
 
-    let svg = state.config.media_dir.join("logo.svg");
+    let svg = state.config.path.media.join("logo.svg");
     std::fs::write(
         &svg,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">
@@ -175,7 +175,7 @@ async fn animated_previews_use_a_cached_frame() {
     }
 
     let root_id = root_album_id(&state).await;
-    let source = state.config.media_dir.join("loop.gif");
+    let source = state.config.path.media.join("loop.gif");
     if !write_sample_animation(&source, 64, 48, 1) {
         return;
     }
@@ -217,7 +217,7 @@ async fn previews_redirect_to_the_original_without_libvips() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
 
-    write_png(&state.config.media_dir.join("photo.png"), 80, 60);
+    write_png(&state.config.path.media.join("photo.png"), 80, 60);
     insert_media(
         &state.db,
         root_id,
@@ -263,7 +263,7 @@ async fn video_previews_serve_a_cached_frame_without_libvips() {
         10,
     )
     .await;
-    std::fs::write(state.config.media_dir.join("clip.mp4"), b"mp4").unwrap();
+    std::fs::write(state.config.path.media.join("clip.mp4"), b"mp4").unwrap();
 
     // Pretend FFmpeg exported the frame earlier; libvips itself is missing.
     write_png(&state.frame_path("vid"), 80, 60);
@@ -299,7 +299,7 @@ async fn video_previews_fail_without_libvips_and_a_frame() {
         10,
     )
     .await;
-    std::fs::write(state.config.media_dir.join("clip.mp4"), b"mp4").unwrap();
+    std::fs::write(state.config.path.media.join("clip.mp4"), b"mp4").unwrap();
 
     let mut state = state;
     state.capabilities.vips = false;
@@ -330,7 +330,7 @@ async fn audio_without_a_readable_cover_has_no_preview() {
         10,
     )
     .await;
-    std::fs::write(state.config.media_dir.join("song.mp3"), b"mp3").unwrap();
+    std::fs::write(state.config.path.media.join("song.mp3"), b"mp3").unwrap();
 
     let app = app(state.clone());
     let query = link(&state, "root", "aud");
@@ -349,7 +349,7 @@ async fn video_previews_are_rendered_from_a_cached_frame() {
     }
 
     let root_id = root_album_id(&state).await;
-    let source = state.config.media_dir.join("clip.mp4");
+    let source = state.config.path.media.join("clip.mp4");
     if !write_sample_video(&source, 320, 240, 3) {
         return;
     }
@@ -483,7 +483,7 @@ async fn audio_cover_is_served_as_webp_and_missing_cover_is_404() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
 
-    let with_cover = state.config.media_dir.join("cover.wav");
+    let with_cover = state.config.path.media.join("cover.wav");
     write_audio(&with_cover, true);
     insert_typed_media(
         &state.db,
@@ -507,7 +507,7 @@ async fn audio_cover_is_served_as_webp_and_missing_cover_is_404() {
     assert_eq!((preview.width(), preview.height()), (24, 24));
     assert!(state.thumb_dir().join("w144").join("audio1.webp").is_file());
 
-    let without_cover = state.config.media_dir.join("plain.wav");
+    let without_cover = state.config.path.media.join("plain.wav");
     write_audio(&without_cover, false);
     insert_typed_media(
         &state.db,

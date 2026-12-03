@@ -24,7 +24,7 @@ async fn transcodes_stream_a_scaled_h264_clip_without_audio() {
     }
 
     let root_id = root_album_id(&state).await;
-    let source = state.config.media_dir.join("clip.mp4");
+    let source = state.config.path.media.join("clip.mp4");
     if !write_sample_video(&source, 320, 240, 1) {
         return;
     }
@@ -89,7 +89,7 @@ async fn transcodes_are_cached_and_reused() {
     }
 
     let root_id = root_album_id(&state).await;
-    let source = state.config.media_dir.join("clip.mp4");
+    let source = state.config.path.media.join("clip.mp4");
     if !write_sample_video(&source, 640, 480, 2) {
         return;
     }
@@ -114,7 +114,12 @@ async fn transcodes_are_cached_and_reused() {
     let (status, _, first) = send(&app, &uri).await;
     assert_eq!(status, StatusCode::OK);
 
-    let cached = state.config.transcode_dir().join("h144").join("vid.mp4");
+    let cached = state
+        .config
+        .transcode_dir()
+        .join("h144")
+        .join("10s")
+        .join("vid.mp4");
     let stored = std::fs::read(&cached).expect("the first request fills the cache");
     assert_eq!(stored, first, "the stream and the cache hold the same clip");
 
@@ -136,7 +141,7 @@ async fn transcode_finishes_in_the_background_after_the_client_disconnects() {
     }
 
     let root_id = root_album_id(&state).await;
-    let source = state.config.media_dir.join("clip.mp4");
+    let source = state.config.path.media.join("clip.mp4");
     if !write_sample_video(&source, 640, 480, 2) {
         return;
     }
@@ -173,7 +178,12 @@ async fn transcode_finishes_in_the_background_after_the_client_disconnects() {
     drop(body);
 
     // The cache must still be completed without any subscriber.
-    let cached = state.config.transcode_dir().join("h144").join("vid.mp4");
+    let cached = state
+        .config
+        .transcode_dir()
+        .join("h144")
+        .join("10s")
+        .join("vid.mp4");
     wait_for_file(&cached).await;
 
     let (status, _, after) = send(&app, &uri).await;
@@ -198,7 +208,7 @@ async fn transcodes_limit_parallel_ffmpeg_jobs() {
     for index in 0..4 {
         let name = format!("clip{index}.mp4");
         let hash = format!("vid{index}");
-        let source = state.config.media_dir.join(&name);
+        let source = state.config.path.media.join(&name);
         if !write_sample_video(&source, 1280, 720, 3) {
             return;
         }
@@ -260,7 +270,7 @@ async fn transcodes_redirect_to_the_original_without_ffmpeg() {
         10,
     )
     .await;
-    std::fs::write(state.config.media_dir.join("clip.mp4"), b"mp4").unwrap();
+    std::fs::write(state.config.path.media.join("clip.mp4"), b"mp4").unwrap();
 
     let mut state = state;
     state.capabilities.ffmpeg = false;
@@ -295,16 +305,16 @@ async fn transcodes_return_501_when_disabled_by_config() {
         10,
     )
     .await;
-    std::fs::write(state.config.media_dir.join("clip.mp4"), b"mp4").unwrap();
+    std::fs::write(state.config.path.media.join("clip.mp4"), b"mp4").unwrap();
 
-    Arc::make_mut(&mut state.config).transcode_enabled = false;
+    Arc::make_mut(&mut state.config).preview.transcode.enabled = false;
     let app = app(state.clone());
     let query = link(&state, "root", "vid");
     let (status, _, body) = send(&app, &format!("/transc/v1/root/vid/h144?{query}")).await;
 
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     assert!(
-        String::from_utf8_lossy(&body).contains("TRANSCODE_ENABLED"),
+        String::from_utf8_lossy(&body).contains("preview.transcode.enabled"),
         "the response explains the switch: {}",
         String::from_utf8_lossy(&body)
     );
@@ -335,7 +345,7 @@ async fn transcodes_require_a_valid_link_and_a_video() {
         10,
     )
     .await;
-    std::fs::write(state.config.media_dir.join("song.mp3"), b"mp3").unwrap();
+    std::fs::write(state.config.path.media.join("song.mp3"), b"mp3").unwrap();
 
     let query = link(&state, "root", "aud");
     let (status, _, _) = send(&app, &format!("/transc/v1/root/aud/h144?{query}")).await;

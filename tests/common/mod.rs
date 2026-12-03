@@ -55,8 +55,8 @@ pub async fn setup_raw() -> (TempDir, AppState) {
     let pool = test_pool().await;
 
     let mut config = AppConfig::defaults();
-    config.media_dir = dir.path().join("media");
-    config.cache_dir = dir.path().join("cache");
+    config.path.media = dir.path().join("media");
+    config.path.cache = dir.path().join("cache");
 
     let state = AppState::new(pool, Arc::new(config));
     (dir, state)

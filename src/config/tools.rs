@@ -44,8 +44,8 @@ impl Capabilities {
     /// cached process-wide and the binaries only print their version.
     ///
     /// Tools named in `disabled` are forced off without probing, which is what
-    /// `DISABLED_TOOLS` uses to reproduce a machine without that tool.
-    /// `encoder` is the optional `TRANSCODE_ENCODER` override.
+    /// `TOOLS_DISABLED` uses to reproduce a machine without that tool.
+    /// `encoder` is the optional `preview.transcode.encoder` override.
     pub fn detect(
         ffmpeg: &Path,
         ffprobe: &Path,
@@ -141,7 +141,7 @@ impl Capabilities {
 
         if disabled.iter().any(|entry| entry == "vips") {
             eprintln!(
-                "Warning:  libvips is disabled by DISABLED_TOOLS; image/vector previews redirect \
+                "Warning:  libvips is disabled by TOOLS_DISABLED; image/vector previews redirect \
                  to the original and video/animation previews require an exported frame."
             );
         } else if !self.vips {
@@ -152,7 +152,7 @@ impl Capabilities {
         }
         if disabled.iter().any(|entry| entry == "ffmpeg") {
             eprintln!(
-                "Warning:  ffmpeg is disabled by DISABLED_TOOLS; video frames cannot be extracted \
+                "Warning:  ffmpeg is disabled by TOOLS_DISABLED; video frames cannot be extracted \
                  and transcodes redirect to the original."
             );
         } else if !self.ffmpeg {
@@ -163,7 +163,7 @@ impl Capabilities {
         }
         if disabled.iter().any(|entry| entry == "ffprobe") {
             eprintln!(
-                "Warning:  ffprobe is disabled by DISABLED_TOOLS; MP4/MKV/WebM metadata is read \
+                "Warning:  ffprobe is disabled by TOOLS_DISABLED; MP4/MKV/WebM metadata is read \
                  in-process, other video containers are skipped."
             );
         } else if !self.ffprobe {
@@ -175,7 +175,7 @@ impl Capabilities {
         if self.ffmpeg && self.encoder.is_none() {
             eprintln!(
                 "Warning:  no usable H.264 encoder was found; streaming previews redirect to \
-                 the original. Set TRANSCODE_ENCODER to an encoder name to override detection."
+                 the original. Set preview.transcode.encoder to an encoder name to override detection."
             );
         }
     }

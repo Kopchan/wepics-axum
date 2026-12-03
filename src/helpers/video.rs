@@ -101,7 +101,7 @@ impl VideoEncoder {
         !matches!(self, Self::Software | Self::OpenH264)
     }
 
-    /// Parses a `TRANSCODE_ENCODER` value.
+    /// Parses a `preview.transcode.encoder` value.
     pub fn from_name(value: &str) -> Option<Self> {
         let value = value.trim().to_ascii_lowercase();
         match value.as_str() {
@@ -118,7 +118,7 @@ impl VideoEncoder {
 
     /// Picks the first encoder that can actually encode a tiny frame.
     ///
-    /// `forced` is the optional `TRANSCODE_ENCODER` value. An unknown or
+    /// `forced` is the optional `preview.transcode.encoder` value. An unknown or
     /// unusable name is reported and ignored, so a typo falls back to
     /// auto-detection instead of silently disabling transcodes.
     pub fn detect(ffmpeg: &Path, forced: Option<&str>) -> Option<Self> {
@@ -134,12 +134,12 @@ impl VideoEncoder {
             match Self::from_name(value) {
                 Some(encoder) if encoder.probe(ffmpeg) => return Some(encoder),
                 Some(encoder) => eprintln!(
-                    "Warning:  TRANSCODE_ENCODER={value} ({}) is not usable on this machine; \
+                    "Warning:  preview.transcode.encoder={value} ({}) is not usable on this machine; \
                      falling back to auto-detection",
                     encoder.name()
                 ),
                 None => eprintln!(
-                    "Warning:  ignoring unknown TRANSCODE_ENCODER `{value}`; falling back to \
+                    "Warning:  ignoring unknown preview.transcode.encoder `{value}`; falling back to \
                      auto-detection"
                 ),
             }
@@ -406,7 +406,7 @@ pub fn probe_hybrid(ffprobe: &Path, ffprobe_available: bool, source: &Path) -> O
     let native = probe_native(source).filter(|meta| meta.has_dimensions());
 
     // Without a codec the result cannot be checked against
-    // `SUPPORTED_VIDEO_CODECS`, so ask FFprobe when it is installed.
+    // `INDEXER_VIDEO_CODECS`, so ask FFprobe when it is installed.
     let conclusive = native
         .as_ref()
         .is_some_and(|meta| meta.codec.is_some() || !ffprobe_available);
@@ -833,8 +833,6 @@ fn run_png(
     Ok(output.stdout)
 }
 
-/// Length of a streaming preview, in seconds.
-pub const TRANSCODE_SECONDS: u32 = 10;
 /// Output frame rate of a streaming preview.
 pub const TRANSCODE_FPS: u32 = 30;
 
@@ -847,6 +845,8 @@ pub struct TranscodeRequest<'a> {
     /// `0` falls back to a 16:9 aspect ratio.
     pub source_width: i64,
     pub source_height: i64,
+    /// Clip length in seconds (`preview.transcode.time`).
+    pub seconds: u32,
     pub encoder: VideoEncoder,
 }
 
@@ -888,7 +888,7 @@ fn even(value: u32) -> u32 {
 }
 
 /// Starts an FFmpeg process that writes a fragmented MP4 of the first
-/// [`TRANSCODE_SECONDS`] seconds to stdout.
+/// `request.seconds` seconds to stdout.
 ///
 /// The output is capped at the requested width or height without upscaling,
 /// has no audio and runs at a constant [`TRANSCODE_FPS`], mirroring what the
@@ -925,7 +925,7 @@ pub fn spawn_transcode(
             "-vf",
             &scale,
             "-t",
-            &TRANSCODE_SECONDS.to_string(),
+            &request.seconds.to_string(),
             "-r",
             &TRANSCODE_FPS.to_string(),
             "-an",

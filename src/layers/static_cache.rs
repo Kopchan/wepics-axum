@@ -1,7 +1,7 @@
 //! Persistent compression cache for the static frontend.
 //!
-//! Compressible files from `PUBLIC_DIR` are compressed to
-//! `CACHE_DIR/public/<mirrored path>.br|.gz`:
+//! Compressible files from `PATH_PUBLIC` are compressed to
+//! `PATH_CACHE/public/<mirrored path>.br|.gz`:
 //!
 //! * at startup, so the first visitor does not pay for compression;
 //! * lazily, when a file changed or a new one appeared.
@@ -37,7 +37,7 @@ const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 /// How long a cached entry is trusted without re-checking the source `mtime`.
 /// Static assets are build artifacts, so a few seconds of staleness is fine and
 /// avoids one `stat` syscall per request. Overridable via
-/// `STATIC_CACHE_RECHECK_MS` / [`AppConfig::static_cache_recheck`].
+/// `CACHE_STATIC_RECHECK_MS` / `cache.static_recheck`.
 const DEFAULT_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -115,9 +115,9 @@ impl StaticCompressionCache {
     /// Builds the cache from the application config.
     pub fn from_config(config: &AppConfig) -> Self {
         Self {
-            public_dir: config.public_dir.clone(),
+            public_dir: config.path.public.clone(),
             compressed_dir: config.compressed_public_dir(),
-            recheck_interval: config.static_cache_recheck,
+            recheck_interval: config.cache.static_recheck,
             entries: Arc::new(DashMap::new()),
         }
     }
@@ -208,7 +208,7 @@ impl StaticCompressionCache {
 /// Precompresses the whole frontend, skipping files whose cached copy is still
 /// newer than the source. Returns the number of files written.
 pub async fn precompress_public(config: Arc<AppConfig>) -> std::io::Result<usize> {
-    precompress(&config.public_dir, &config.compressed_public_dir()).await
+    precompress(&config.path.public, &config.compressed_public_dir()).await
 }
 
 pub async fn precompress(public_dir: &Path, compressed_dir: &Path) -> std::io::Result<usize> {
