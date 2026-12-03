@@ -286,16 +286,76 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  docker:
+    name: Docker image
+    needs: [version, test]
+    if: needs.version.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve image name
+        id: image
+        shell: bash
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/wepics-server" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=raw,value=${{ needs.version.outputs.version }}
+            type=raw,value=latest
+            type=sha,format=short
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # The build downloads FFmpeg and libvips from the GitHub API; the
+          # token avoids the anonymous 60 requests/hour limit.
+          secrets: github_token=${{ github.token }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   release:
     name: Publish release
-    needs: [version, build]
+    needs: [version, build, docker]
     if: needs.version.outputs.changed == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Add release compose file
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          mkdir -p artifacts
+          sed "s|ghcr.io/kopchan/wepics-server|ghcr.io/${owner}/wepics-server|g" \
+            docker/compose.release.yaml > artifacts/compose.yaml
 
       - uses: softprops/action-gh-release@v3
         with:
