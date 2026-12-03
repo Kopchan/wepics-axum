@@ -23,19 +23,16 @@ ghcr.io/kopchan/wepics-server:<version>
 ghcr.io/kopchan/wepics-server:sha-<commit>
 ```
 
-The GitHub release includes a ready `compose.yaml` (from
-`docker/compose.release.yaml`) that pulls the image instead of building it, so
+Each release also publishes `compose.wepics-server_<version>.yaml` (from
+`docker/compose.release.yaml`) with the image pinned to that exact version, so
 users do not need the sources or a local toolchain:
 
 ```bash
-docker compose up -d
+docker compose -f compose.wepics-server_0.1.1.yaml up -d
 ```
 
-Pin a version with `WEPICS_IMAGE`:
-
-```bash
-WEPICS_IMAGE=ghcr.io/kopchan/wepics-server:0.1.1 docker compose up -d
-```
+The release body contains a table linking every asset, including this compose
+file.
 
 The GHCR package is private by default. Make it public in the package settings
 so users can pull it anonymously, or have them run `docker login ghcr.io`.

@@ -1,11 +1,13 @@
 # Wepics Server — run the published image, no local build.
 #
-#   docker compose up -d
+# Each release publishes this file as compose.wepics-server_<version>.yaml with
+# the image pinned to that release:
 #
-# The image is pulled from GitHub Container Registry. To pin a version instead
-# of `latest`, set WEPICS_IMAGE:
+#   docker compose -f compose.wepics-server_0.1.1.yaml up -d
 #
-#   WEPICS_IMAGE=ghcr.io/kopchan/wepics-server:0.1.1 docker compose up -d
+# Run a different tag by overriding WEPICS_IMAGE:
+#
+#   WEPICS_IMAGE=ghcr.io/kopchan/wepics-server:latest docker compose up -d
 #
 # If the GHCR package is private, log in first: docker login ghcr.io
 name: wepics-server
