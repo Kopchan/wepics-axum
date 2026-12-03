@@ -111,65 +111,102 @@ impl Overrides {
         self.cache.overlay(higher.cache);
     }
 
-    fn resolve(self, base: &Path, config_path: PathBuf) -> AppConfig {
-        let data = self
-            .path
-            .data
-            .map(|path| resolve_path(base, path))
-            .unwrap_or_else(|| resolve_path(base, PathBuf::from(DEFAULT_DATA_DIR)));
+    fn resolve(self, base: &Path, config_path: PathBuf) -> Result<AppConfig, Box<dyn Error>> {
+        let data = match non_empty_path("path.data", self.path.data)? {
+            Some(path) => resolve_path(base, path),
+            None => resolve_path(base, PathBuf::from(DEFAULT_DATA_DIR)),
+        };
 
-        let media = self
-            .path
-            .media
-            .map(|path| resolve_path(base, path))
-            .unwrap_or_else(|| data.join("media"));
-        let cache = self
-            .path
-            .cache
-            .map(|path| resolve_path(base, path))
-            .unwrap_or_else(|| data.join("cache"));
-        let public = self
-            .path
-            .public
-            .map(|path| resolve_path(base, path))
-            .unwrap_or_else(|| resolve_path(base, PathBuf::from(DEFAULT_PUBLIC_DIR)));
-        let database = self
-            .path
-            .database
-            .map(|path| resolve_path(base, path))
-            .unwrap_or_else(|| data.join("database").join("wepics.db"));
+        let media = match non_empty_path("path.media", self.path.media)? {
+            Some(path) => resolve_path(base, path),
+            None => data.join("media"),
+        };
+        let cache = match non_empty_path("path.cache", self.path.cache)? {
+            Some(path) => resolve_path(base, path),
+            None => data.join("cache"),
+        };
+        let public = match non_empty_path("path.public", self.path.public)? {
+            Some(path) => resolve_path(base, path),
+            None => resolve_path(base, PathBuf::from(DEFAULT_PUBLIC_DIR)),
+        };
+        let database = match non_empty_path("path.database", self.path.database)? {
+            Some(path) => resolve_path(base, path),
+            None => data.join("database").join("wepics.db"),
+        };
 
         let support = MediaSupport::parse(
-            joined(self.indexer.image_extensions.as_deref()).as_deref(),
-            joined(self.indexer.animation_extensions.as_deref()).as_deref(),
-            joined(self.indexer.vector_extensions.as_deref()).as_deref(),
-            joined(self.indexer.audio_extensions.as_deref()).as_deref(),
-            joined(self.indexer.video_containers.as_deref()).as_deref(),
-            joined(self.indexer.video_codecs.as_deref()).as_deref(),
+            extension_setting(
+                "indexer.image_extensions",
+                self.indexer.image_extensions,
+                false,
+            )?
+            .as_deref(),
+            extension_setting(
+                "indexer.animation_extensions",
+                self.indexer.animation_extensions,
+                false,
+            )?
+            .as_deref(),
+            extension_setting(
+                "indexer.vector_extensions",
+                self.indexer.vector_extensions,
+                false,
+            )?
+            .as_deref(),
+            extension_setting(
+                "indexer.audio_extensions",
+                self.indexer.audio_extensions,
+                false,
+            )?
+            .as_deref(),
+            extension_setting(
+                "indexer.video_containers",
+                self.indexer.video_containers,
+                false,
+            )?
+            .as_deref(),
+            list_setting("indexer.video_codecs", self.indexer.video_codecs, false)?.as_deref(),
         )
         .with_extra(
-            joined(self.indexer.audio_containers.as_deref()).as_deref(),
-            joined(self.indexer.skip_animated_extensions.as_deref()).as_deref(),
+            extension_setting(
+                "indexer.audio_containers",
+                self.indexer.audio_containers,
+                true,
+            )?
+            .as_deref(),
+            extension_setting(
+                "indexer.skip_animated_extensions",
+                self.indexer.skip_animated_extensions,
+                true,
+            )?
+            .as_deref(),
         );
 
-        AppConfig {
+        Ok(AppConfig {
             serve: ServeConfig {
-                host: self
-                    .serve
-                    .host
-                    .map(|host| host.trim().to_string())
-                    .filter(|host| !host.is_empty())
-                    .unwrap_or_else(|| "0.0.0.0".to_string()),
-                http_port: self.serve.http_port.unwrap_or(DEFAULT_HTTP_PORT),
-                https_port: self.serve.https_port.unwrap_or(DEFAULT_HTTPS_PORT),
-                bind_attempts: self.serve.bind_attempts.unwrap_or(DEFAULT_BIND_ATTEMPTS),
+                host: host_setting(self.serve.host)?,
+                http_port: port_setting(
+                    "serve.http_port",
+                    self.serve.http_port,
+                    DEFAULT_HTTP_PORT,
+                )?,
+                https_port: port_setting(
+                    "serve.https_port",
+                    self.serve.https_port,
+                    DEFAULT_HTTPS_PORT,
+                )?,
+                bind_attempts: positive_u16(
+                    "serve.bind_attempts",
+                    self.serve.bind_attempts,
+                    DEFAULT_BIND_ATTEMPTS,
+                )?,
                 public_url: self
                     .serve
                     .public_url
                     .map(|url| url.trim_end_matches('/').to_string())
                     .filter(|url| !url.is_empty()),
-                tls_cert: self.serve.tls_cert.map(|path| resolve_path(base, path)),
-                tls_key: self.serve.tls_key.map(|path| resolve_path(base, path)),
+                tls_cert: optional_path(self.serve.tls_cert).map(|path| resolve_path(base, path)),
+                tls_key: optional_path(self.serve.tls_key).map(|path| resolve_path(base, path)),
             },
             path: PathConfig {
                 config: config_path,
@@ -186,7 +223,7 @@ impl Overrides {
             },
             indexer: IndexerConfig { support },
             preview: PreviewConfig {
-                sizes: normalize_sizes(self.preview.sizes),
+                sizes: size_setting(self.preview.sizes)?,
                 transcode: TranscodeConfig {
                     enabled: self.preview.transcode.enabled.unwrap_or(true),
                     encoder: self
@@ -195,26 +232,23 @@ impl Overrides {
                         .encoder
                         .map(|value| value.trim().to_string())
                         .filter(|value| !value.is_empty()),
-                    seconds: self
-                        .preview
-                        .transcode
-                        .time
-                        .filter(|seconds| *seconds > 0)
-                        .unwrap_or(DEFAULT_TRANSCODE_SECONDS),
+                    seconds: positive_u32(
+                        "preview.transcode.time",
+                        self.preview.transcode.time,
+                        DEFAULT_TRANSCODE_SECONDS,
+                    )?,
                 },
             },
             tools: ToolsConfig {
-                ffmpeg: self
-                    .tools
-                    .ffmpeg
-                    .map(|path| resolve_tool_path(base, path))
-                    .unwrap_or_else(|| resolve_tool("ffmpeg")),
-                ffprobe: self
-                    .tools
-                    .ffprobe
-                    .map(|path| resolve_tool_path(base, path))
-                    .unwrap_or_else(|| resolve_tool("ffprobe")),
-                vips_home: self.tools.vips_home.map(|path| resolve_path(base, path)),
+                ffmpeg: match optional_path(self.tools.ffmpeg) {
+                    Some(path) => resolve_tool_path(base, path),
+                    None => resolve_tool("ffmpeg"),
+                },
+                ffprobe: match optional_path(self.tools.ffprobe) {
+                    Some(path) => resolve_tool_path(base, path),
+                    None => resolve_tool("ffprobe"),
+                },
+                vips_home: optional_path(self.tools.vips_home).map(|path| resolve_path(base, path)),
                 disabled: tool_list(self.tools.disabled.as_deref()),
             },
             cache: CacheConfig {
@@ -224,7 +258,7 @@ impl Overrides {
                         .unwrap_or(DEFAULT_STATIC_RECHECK_MS),
                 ),
             },
-        }
+        })
     }
 }
 
@@ -310,21 +344,23 @@ pub(crate) fn load() -> Result<AppConfig, Box<dyn Error>> {
     let cli = parse_cli()?;
     let env = env_overrides()?;
 
-    let data = cli
-        .path
-        .data
-        .clone()
-        .or_else(|| env.path.data.clone())
-        .map(|path| resolve_path(&base, path))
-        .unwrap_or_else(|| resolve_path(&base, PathBuf::from(DEFAULT_DATA_DIR)));
+    let data_override = cli.path.data.clone().or_else(|| env.path.data.clone());
+    let data = match data_override {
+        Some(path) if path.as_os_str().is_empty() => {
+            return Err("path.data must not be empty".into());
+        }
+        Some(path) => resolve_path(&base, path),
+        None => resolve_path(&base, PathBuf::from(DEFAULT_DATA_DIR)),
+    };
 
-    let config_path = cli
-        .path
-        .config
-        .clone()
-        .or_else(|| env.path.config.clone())
-        .map(|path| resolve_path(&base, path))
-        .unwrap_or_else(|| data.join("config").join(DEFAULT_CONFIG_FILE));
+    let config_override = cli.path.config.clone().or_else(|| env.path.config.clone());
+    let config_path = match config_override {
+        Some(path) if path.as_os_str().is_empty() => {
+            return Err("path.config must not be empty".into());
+        }
+        Some(path) => resolve_path(&base, path),
+        None => data.join("config").join(DEFAULT_CONFIG_FILE),
+    };
 
     ensure_config_file(&config_path)?;
     let mut merged = read_config(&config_path)?;
@@ -332,7 +368,7 @@ pub(crate) fn load() -> Result<AppConfig, Box<dyn Error>> {
     merged.overlay(cli);
     merged.path.config = Some(config_path.clone());
 
-    Ok(merged.resolve(&base, config_path))
+    merged.resolve(&base, config_path)
 }
 
 fn ensure_config_file(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -840,33 +876,138 @@ fn parse_sizes(raw: &str) -> Result<Vec<u32>, String> {
         let size: u32 = item
             .parse()
             .map_err(|err| format!("`{item}` is not a number: {err}"))?;
-        if size > 0 {
-            sizes.push(size);
-        }
+        sizes.push(size);
     }
     Ok(sizes)
 }
 
-fn joined(values: Option<&[String]>) -> Option<String> {
-    values.map(|values| values.join(","))
+fn host_setting(value: Option<String>) -> Result<String, Box<dyn Error>> {
+    match value {
+        Some(host) => {
+            let host = host.trim();
+            if host.is_empty() {
+                return Err("serve.host must not be empty; omit it to use 0.0.0.0".into());
+            }
+            Ok(host.to_string())
+        }
+        None => Ok("0.0.0.0".to_string()),
+    }
 }
 
-/// Sorts sizes, drops zeroes and duplicates, and restores the default when the
-/// result is empty. The client always requests ascending steps.
-fn normalize_sizes(sizes: Option<Vec<u32>>) -> Vec<u32> {
-    let mut sizes: Vec<u32> = sizes
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|size| *size > 0)
-        .collect();
-    sizes.sort_unstable();
-    sizes.dedup();
+fn port_setting(key: &str, value: Option<u16>, default: u16) -> Result<u16, Box<dyn Error>> {
+    match value {
+        Some(0) => Err(format!("{key} must be between 1 and 65535").into()),
+        Some(port) => Ok(port),
+        None => Ok(default),
+    }
+}
+
+fn positive_u16(key: &str, value: Option<u16>, default: u16) -> Result<u16, Box<dyn Error>> {
+    match value {
+        Some(0) => Err(format!("{key} must be greater than 0").into()),
+        Some(value) => Ok(value),
+        None => Ok(default),
+    }
+}
+
+fn positive_u32(key: &str, value: Option<u32>, default: u32) -> Result<u32, Box<dyn Error>> {
+    match value {
+        Some(0) => Err(format!("{key} must be greater than 0").into()),
+        Some(value) => Ok(value),
+        None => Ok(default),
+    }
+}
+
+/// Required path: an explicitly empty value is a mistake, not a default.
+fn non_empty_path(key: &str, value: Option<PathBuf>) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    match value {
+        Some(path) if path.as_os_str().is_empty() => Err(format!("{key} must not be empty").into()),
+        other => Ok(other),
+    }
+}
+
+/// Optional path: an empty value means "not set" (for example an empty
+/// `tls_cert` or `tools.ffmpeg`).
+fn optional_path(value: Option<PathBuf>) -> Option<PathBuf> {
+    value.filter(|path| !path.as_os_str().is_empty())
+}
+
+/// Validates a comma-separated list setting.
+fn list_setting(
+    key: &str,
+    values: Option<Vec<String>>,
+    allow_empty: bool,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let Some(values) = values else {
+        return Ok(None);
+    };
+
+    let mut cleaned = Vec::with_capacity(values.len());
+    for value in values {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!("{key} must not contain empty entries").into());
+        }
+        cleaned.push(value.to_string());
+    }
+
+    if cleaned.is_empty() && !allow_empty {
+        return Err(format!("{key} must not be empty; remove it to use defaults").into());
+    }
+
+    Ok(Some(cleaned.join(",")))
+}
+
+/// Like [`list_setting`], but every entry must be a plain extension.
+fn extension_setting(
+    key: &str,
+    values: Option<Vec<String>>,
+    allow_empty: bool,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let Some(values) = values else {
+        return Ok(None);
+    };
+
+    let mut cleaned = Vec::with_capacity(values.len());
+    for value in values {
+        let value = value.trim();
+        let extension = value.trim_start_matches('.');
+        if extension.is_empty() {
+            return Err(format!("{key} must not contain empty entries").into());
+        }
+        if !extension.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+            return Err(format!(
+                "{key} contains an invalid extension `{value}` (use letters and digits)"
+            )
+            .into());
+        }
+        cleaned.push(value.to_string());
+    }
+
+    if cleaned.is_empty() && !allow_empty {
+        return Err(format!("{key} must not be empty; remove it to use defaults").into());
+    }
+
+    Ok(Some(cleaned.join(",")))
+}
+
+/// Positive, sorted and deduplicated preview sizes. An explicitly empty list or
+/// a zero entry is an error; omit `preview.sizes` to use the defaults.
+fn size_setting(sizes: Option<Vec<u32>>) -> Result<Vec<u32>, Box<dyn Error>> {
+    let Some(mut sizes) = sizes else {
+        return Ok(DEFAULT_PREVIEW_SIZES.to_vec());
+    };
 
     if sizes.is_empty() {
-        DEFAULT_PREVIEW_SIZES.to_vec()
-    } else {
-        sizes
+        return Err("preview.sizes must not be empty; remove it to use defaults".into());
     }
+    if sizes.contains(&0) {
+        return Err("preview.sizes entries must be greater than 0".into());
+    }
+
+    sizes.sort_unstable();
+    sizes.dedup();
+    Ok(sizes)
 }
 
 /// Parses `TOOLS_DISABLED`. Unknown entries are ignored with a warning so a
@@ -1046,7 +1187,9 @@ mod tests {
         let mut merged = file;
         merged.overlay(env);
         merged.overlay(cli);
-        let config = merged.resolve(Path::new(""), PathBuf::from("config.toml"));
+        let config = merged
+            .resolve(Path::new(""), PathBuf::from("config.toml"))
+            .unwrap();
 
         assert_eq!(config.serve.http_port, 9090);
         assert_eq!(config.serve.host, "127.0.0.1");
@@ -1055,16 +1198,45 @@ mod tests {
     }
 
     #[test]
-    fn sizes_are_sorted_and_deduplicated() {
+    fn sizes_are_validated_sorted_and_deduplicated() {
         assert_eq!(
-            normalize_sizes(Some(vec![720, 0, 144, 720])),
+            size_setting(Some(vec![720, 144, 720])).unwrap(),
             vec![144, 720]
         );
-        assert_eq!(
-            normalize_sizes(Some(Vec::new())),
-            DEFAULT_PREVIEW_SIZES.to_vec()
+        assert_eq!(size_setting(None).unwrap(), DEFAULT_PREVIEW_SIZES.to_vec());
+        assert!(size_setting(Some(Vec::new())).is_err());
+        assert!(size_setting(Some(vec![0, 144])).is_err());
+    }
+
+    #[test]
+    fn zero_size_is_kept_for_validation() {
+        assert_eq!(parse_sizes("144,0").unwrap(), vec![144, 0]);
+    }
+
+    #[test]
+    fn empty_and_zero_settings_are_rejected() {
+        assert!(host_setting(Some("   ".to_string())).is_err());
+        assert!(port_setting("serve.http_port", Some(0), 1).is_err());
+        assert!(positive_u16("serve.bind_attempts", Some(0), 1).is_err());
+        assert!(positive_u32("preview.transcode.time", Some(0), 10).is_err());
+        assert!(non_empty_path("path.data", Some(PathBuf::new())).is_err());
+        assert!(list_setting("indexer.image_extensions", Some(Vec::new()), false).is_err());
+        assert!(list_setting("indexer.video_codecs", Some(vec!["".to_string()]), false).is_err());
+        assert!(
+            extension_setting(
+                "indexer.image_extensions",
+                Some(vec!["jp g".to_string()]),
+                false
+            )
+            .is_err()
         );
-        assert_eq!(normalize_sizes(None), DEFAULT_PREVIEW_SIZES.to_vec());
+
+        // Empty optional lists and paths mean "not set", not an error.
+        assert_eq!(
+            list_setting("indexer.audio_containers", Some(Vec::new()), true).unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(optional_path(Some(PathBuf::new())), None);
     }
 
     #[test]
