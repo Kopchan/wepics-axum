@@ -65,7 +65,7 @@ pub async fn spa(State(state): State<AppState>, request: Request) -> Result<Resp
 }
 
 async fn serve_index(state: &AppState) -> Result<Response, AppError> {
-    let html = tokio::fs::read_to_string(state.config.public_dir.join("index.html")).await?;
+    let html = tokio::fs::read_to_string(state.config.path.public.join("index.html")).await?;
     Ok(html_response(html, StatusCode::OK))
 }
 
@@ -124,7 +124,7 @@ async fn render_bot_page(
     });
 
     let meta = social_meta(&title, &description, &url, image.as_ref(), &album.name);
-    let index = tokio::fs::read_to_string(state.config.public_dir.join("index.html")).await?;
+    let index = tokio::fs::read_to_string(state.config.path.public.join("index.html")).await?;
 
     Ok(html_response(
         inject_meta(&index, &title, &meta),
@@ -261,7 +261,7 @@ fn is_bot(headers: &HeaderMap) -> bool {
 }
 
 fn base_url(config: &AppConfig, headers: &HeaderMap) -> String {
-    if let Some(url) = &config.public_url {
+    if let Some(url) = &config.serve.public_url {
         return url.clone();
     }
 

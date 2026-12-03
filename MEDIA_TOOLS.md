@@ -57,7 +57,8 @@ that directory contains a libvips library, and otherwise leaves the system
 installation untouched. At runtime the server also prefers `tools/` and falls
 back to the system tools, resolving `ffmpeg`/`ffprobe` in this order:
 
-1. `FFMPEG_BIN` / `FFPROBE_BIN`, when set.
+1. `TOOLS_FFMPEG` / `TOOLS_FFPROBE` (`[tools]` in `config.toml`, or
+   `--tools-ffmpeg` / `--tools-ffprobe`), when set.
 2. Next to the executable (`tools/ffmpeg/ffmpeg[.exe]`, `ffmpeg[.exe]`,
    `ffmpeg/ffmpeg[.exe]`, `bin/ffmpeg[.exe]`).
 3. The same directories under the working directory, including
@@ -75,9 +76,10 @@ one-frame encode and picks the first that works:
 | macOS | `h264_videotoolbox`, `libx264`, `libopenh264` |
 | Linux | `h264_nvenc`, `h264_qsv`, `libx264`, `libopenh264` |
 
-`TRANSCODE_ENCODER` forces one (`h264_nvenc`, `h264_qsv`, `h264_amf`,
-`h264_mf`, `h264_videotoolbox`, `libx264`, `libopenh264`) or disables
-transcoding with `none`. An unknown or unusable value falls back to
+`preview.transcode.encoder` (`PREVIEW_TRANSCODE_ENCODER`, or
+`--preview-transcode-encoder`) forces one (`h264_nvenc`, `h264_qsv`,
+`h264_amf`, `h264_mf`, `h264_videotoolbox`, `libx264`, `libopenh264`) or
+disables transcoding with `none`. An unknown or unusable value falls back to
 auto-detection.
 
 The bundled FFmpeg is LGPL, so it has no `libx264`, but it does include

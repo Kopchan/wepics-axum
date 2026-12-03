@@ -29,7 +29,8 @@ pub fn ensure() -> Result<(), String> {
 /// libvips reads `VIPSHOME` at `vips_init` and uses it instead of the
 /// configure-time prefix, which is what makes a relocated libvips find its
 /// loaders and data. `vips_home` is the same value read into the configuration
-/// (`VIPSHOME`), so it is the single source of truth for the application.
+/// (`tools.vips_home`, or `TOOLS_VIPS_HOME` / `--tools-vips-home`); an already
+/// exported `VIPSHOME` is still honored as a fallback.
 ///
 /// Called before the tokio runtime starts so setting the environment is still
 /// single-threaded; [`ensure`] repeats it with `None` for tests and tools that

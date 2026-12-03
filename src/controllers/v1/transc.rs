@@ -36,15 +36,15 @@ pub async fn get_transcode(
 ) -> Result<Response, AppError> {
     // The feature switch is checked before touching the file: an operator who
     // turned transcoding off gets a clear 501 instead of a redirect or a 404.
-    if !state.config.transcode_enabled {
+    if !state.config.preview.transcode.enabled {
         return Err(AppError::NotImplemented(
-            "video transcoding is disabled by TRANSCODE_ENABLED".into(),
+            "video transcoding is disabled by preview.transcode.enabled".into(),
         ));
     }
 
     let exp = verify_link(&state, &album_hash, &media_hash, &query)?;
 
-    let (direction, size) = parse_spec(&spec)?;
+    let (direction, size) = parse_spec(&spec, &state.config.preview.sizes)?;
     if !matches!(direction, 'w' | 'h') {
         return Err(AppError::BadRequest(
             "transcode direction must be w or h".into(),
@@ -73,12 +73,14 @@ pub async fn get_transcode(
         return Ok(original_redirect(&album_hash, &media_hash, &query, exp));
     }
 
+    let seconds = state.config.preview.transcode.seconds;
     let variant_dir = state
         .config
         .transcode_dir()
-        .join(format!("{direction}{size}"));
+        .join(format!("{direction}{size}"))
+        .join(format!("{seconds}s"));
     let cached_path = variant_dir.join(format!("{}.mp4", media.hash));
-    let cache_key = format!("{direction}{size}/{}", media.hash);
+    let cache_key = format!("{direction}{size}/{seconds}s/{}", media.hash);
 
     // 1. Если уже закэшировано на диске — отдаём сразу
     if let Ok(file) = tokio::fs::File::open(&cached_path).await {
@@ -98,7 +100,7 @@ pub async fn get_transcode(
     }
 
     // 2. Иначе запускаем/подключаемся к общему процессу в TranscodeHub
-    let ffmpeg_bin = state.config.ffmpeg_bin.clone();
+    let ffmpeg_bin = state.config.tools.ffmpeg.clone();
     let source_width = media.width;
     let source_height = media.height;
     let stream = state
@@ -112,6 +114,7 @@ pub async fn get_transcode(
                     size,
                     source_width,
                     source_height,
+                    seconds,
                     encoder,
                 },
             )

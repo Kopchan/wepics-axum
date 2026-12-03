@@ -5,7 +5,7 @@
 //! instead of being expanded to full size in memory first.
 //!
 //! Videos and animations cannot be decoded by libvips, so one full-size frame
-//! is extracted with FFmpeg and cached under `CACHE_DIR/frames`. Every preview
+//! is extracted with FFmpeg and cached under `PATH_CACHE/frames`. Every preview
 //! size is then produced from that PNG, which keeps re-decoding the source
 //! video out of the hot path.
 
@@ -34,7 +34,7 @@ pub async fn get_thumb(
 ) -> Result<Response, AppError> {
     let exp = verify_link(&state, &album_hash, &media_hash, &query)?;
 
-    let (direction, size) = parse_spec(&spec)?;
+    let (direction, size) = parse_spec(&spec, &state.config.preview.sizes)?;
     let album = resolve_album(&state, &album_hash).await?;
     let media = resolve_media(&state, &album, &media_hash).await?;
 
@@ -164,7 +164,7 @@ async fn ensure_frame(state: &AppState, source: PathBuf, media: &Media) -> Resul
 
     let key = format!("frame/{}", media.hash);
     let target = frame.clone();
-    let ffmpeg = state.config.ffmpeg_bin.clone();
+    let ffmpeg = state.config.tools.ffmpeg.clone();
     let duration = media.duration_sec;
 
     state

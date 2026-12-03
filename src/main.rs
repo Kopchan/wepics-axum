@@ -8,9 +8,10 @@ use wepics_server::state::AppState;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build the config before the runtime exists so a bundled libvips can be
     // located through `VIPSHOME` while writing the environment is still
-    // single-threaded.
-    let cfg = Arc::new(AppConfig::from_env()?);
-    config::vips::configure_prefix(cfg.vips_home.as_deref());
+    // single-threaded. `AppConfig::load` merges config.toml, the environment
+    // and the command line, in that order.
+    let cfg = Arc::new(AppConfig::load()?);
+    config::vips::configure_prefix(cfg.tools.vips_home.as_deref());
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -22,9 +23,12 @@ async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState::connect(cfg.clone()).await?;
     state
         .capabilities
-        .report(&cfg.disabled_tools, &cfg.ffmpeg_bin, &cfg.ffprobe_bin);
-    cfg.support
-        .report(state.capabilities, cfg.transcode_enabled);
+        .report(&cfg.tools.disabled, &cfg.tools.ffmpeg, &cfg.tools.ffprobe);
+    cfg.indexer.support.report(
+        state.capabilities,
+        cfg.preview.transcode.enabled,
+        cfg.preview.transcode.seconds,
+    );
 
     // Готовим сжатые копии фронтенда до открытия портов: первый посетитель
     // должен получить `.br`/`.gz` уже с диска.
@@ -44,18 +48,19 @@ async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
     let app = routes::app(state.clone());
     let tls_config = config::tls::load(&cfg).await?;
 
-    // Ищем свободные порты (шаг +1, до `BIND_ATTEMPTS` попыток)
+    // Ищем свободные порты (шаг +1, до `serve.bind_attempts` попыток)
     let (std_http_listener, http_addr) =
-        config::port::bind_available_port(cfg.http_addr, cfg.bind_attempts)?;
+        config::port::bind_available_port(cfg.serve.http_addr()?, cfg.serve.bind_attempts)?;
     let (std_https_listener, https_addr) =
-        config::port::bind_available_port(cfg.https_addr, cfg.bind_attempts)?;
+        config::port::bind_available_port(cfg.serve.https_addr()?, cfg.serve.bind_attempts)?;
 
     let tokio_http_listener = tokio::net::TcpListener::from_std(std_http_listener)?;
 
-    println!("Data:     {}", cfg.data_dir.display());
-    println!("Media:    {}", cfg.media_dir.display());
-    println!("Cache:    {}", cfg.cache_dir.display());
-    println!("Public:   {}", cfg.public_dir.display());
+    println!("Config:   {}", cfg.path.config.display());
+    println!("Data:     {}", cfg.path.data.display());
+    println!("Media:    {}", cfg.path.media.display());
+    println!("Cache:    {}", cfg.path.cache.display());
+    println!("Public:   {}", cfg.path.public.display());
     println!("HTTP:     http://{http_addr}");
     println!("HTTPS:    https://{https_addr}");
 

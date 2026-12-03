@@ -215,11 +215,11 @@ async fn changed_static_file_is_recompressed_on_the_fly() {
     std::fs::write(&file, "console.log('one');\n".repeat(64)).unwrap();
 
     let mut config = AppConfig::defaults();
-    config.media_dir = dir.path().join("media");
-    config.cache_dir = dir.path().join("cache");
-    config.public_dir = public.clone();
+    config.path.media = dir.path().join("media");
+    config.path.cache = dir.path().join("cache");
+    config.path.public = public.clone();
     // This test rewrites the source and expects the next request to pick it up.
-    config.static_cache_recheck = Duration::ZERO;
+    config.cache.static_recheck = Duration::ZERO;
     let config = Arc::new(config);
 
     let pool = test_pool().await;

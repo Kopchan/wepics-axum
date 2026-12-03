@@ -53,7 +53,7 @@ async fn revalidate_static(req: Request, next: Next) -> Response {
 
 /// Full application: static frontend, SPA/SSR pages, API, files and CORS.
 pub fn app(state: AppState) -> Router {
-    let public_dir = state.config.public_dir.clone();
+    let public_dir = state.config.path.public.clone();
     let static_cache = StaticCompressionCache::from_config(&state.config);
     let spa = get(controllers::spa).with_state(state.clone());
 

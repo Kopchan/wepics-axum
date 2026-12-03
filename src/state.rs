@@ -55,9 +55,9 @@ impl AppState {
     pub async fn connect(config: Arc<AppConfig>) -> Result<Self, Box<dyn std::error::Error>> {
         // A URL can specify modes and pragmas, but it also needs escaping for
         // Windows paths, so the default path is passed as a plain filename.
-        let options = match config.database_url.as_deref() {
+        let options = match config.path.database_url.as_deref() {
             Some(url) => SqliteConnectOptions::from_str(url)?,
-            None => SqliteConnectOptions::new().filename(&config.database_file),
+            None => SqliteConnectOptions::new().filename(&config.path.database),
         }
         .create_if_missing(true)
         // SQLite does not enforce FKs unless asked to.
@@ -85,10 +85,10 @@ impl AppState {
         sqlx::migrate!("./migrations").run(&db).await?;
 
         let capabilities = Capabilities::detect(
-            &config.ffmpeg_bin,
-            &config.ffprobe_bin,
-            &config.disabled_tools,
-            config.transcode_encoder.as_deref(),
+            &config.tools.ffmpeg,
+            &config.tools.ffprobe,
+            &config.tools.disabled,
+            config.preview.transcode.encoder.as_deref(),
         );
         let mut state = Self::new(db, config);
         state.capabilities = capabilities;
@@ -99,7 +99,7 @@ impl AppState {
     /// Startup-only bootstrap: makes sure the media directory and the root
     /// album row exist. Requests never create them.
     pub async fn initialize(&self) -> Result<(), Box<dyn std::error::Error>> {
-        tokio::fs::create_dir_all(&self.config.media_dir).await?;
+        tokio::fs::create_dir_all(&self.config.path.media).await?;
         // Previews live in the cache root, never inside the media tree, so the
         // indexer cannot mistake them for albums or media.
         tokio::fs::create_dir_all(self.thumb_dir()).await?;
@@ -150,7 +150,7 @@ impl AppState {
     /// The root album has an empty [`Album::path`]; every other album maps to a
     /// subdirectory. Returns `None` if any path segment is unsafe.
     pub fn album_dir(&self, album: &Album) -> Option<PathBuf> {
-        let mut dir = self.config.media_dir.clone();
+        let mut dir = self.config.path.media.clone();
 
         for segment in album.path.split('/').filter(|segment| !segment.is_empty()) {
             if !is_safe_segment(segment) {

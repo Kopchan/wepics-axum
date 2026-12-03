@@ -312,7 +312,7 @@ async fn sync_one(
     let entries = read_sorted_entries(&dir)
         .await
         .map_err(|err| step("read album directory", err))?;
-    let (dirs, media) = classify_entries(entries, &album.path, &state.config.support).await;
+    let (dirs, media) = classify_entries(entries, &album.path, &state.config.indexer.support).await;
 
     // Directories are fully discovered by the listing pass, so count them as
     // done right away; only the (potentially long) metadata/insert phase is
@@ -731,7 +731,7 @@ async fn sync_tree(state: &AppState, album: &Album, progress: &mut Progress) -> 
 
     let canonical = tokio::fs::canonicalize(&dir).await?;
     let (files_total, dirs_total) =
-        count_tree(&dir, album, progress, &state.config.support).await?;
+        count_tree(&dir, album, progress, &state.config.indexer.support).await?;
     progress.files_total = files_total;
     progress.dirs_total = dirs_total;
     progress.publish(album, IndexPhase::Scanning, false, None);
@@ -1276,7 +1276,7 @@ struct ProbedFile {
 /// animations are read in-process for MP4/M4V/MOV/MKV/WebM, with FFprobe as a
 /// fallback for other containers and for codecs the built-in parsers cannot
 /// name. Videos and animations without readable dimensions, or with a codec
-/// excluded by `SUPPORTED_VIDEO_CODECS`, are refused before the content is
+/// excluded by `INDEXER_VIDEO_CODECS`, are refused before the content is
 /// hashed: there is no point in reading a large file just to store an
 /// unusable row.
 async fn probe_file(
@@ -1287,7 +1287,7 @@ async fn probe_file(
     let path = entry.path.clone();
     let media_type = entry.media_type;
     tokio::task::spawn_blocking(move || {
-        let metadata = probe_metadata(&path, media_type, &config.ffprobe_bin, ffprobe_available);
+        let metadata = probe_metadata(&path, media_type, &config.tools.ffprobe, ffprobe_available);
         if needs_video_metadata(media_type) {
             if metadata.width <= 0 || metadata.height <= 0 {
                 return Ok(None);
@@ -1302,7 +1302,7 @@ async fn probe_file(
         }
 
         if let Some(codec) = metadata.codec.as_deref()
-            && !config.support.supports_codec(codec)
+            && !config.indexer.support.supports_codec(codec)
         {
             return Ok(None);
         }

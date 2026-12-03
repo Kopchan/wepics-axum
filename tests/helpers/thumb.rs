@@ -1,21 +1,31 @@
 //! Preview geometry and request parsing.
 
-use wepics_server::helpers::thumb::{ALLOWED_SIZES, parse_spec, target_box};
+use wepics_server::helpers::thumb::{DEFAULT_SIZES, parse_spec, target_box};
 
 #[test]
 fn spec_parsing_snaps_sizes_up() {
-    assert_eq!(parse_spec("w144").unwrap(), ('w', 144));
-    assert_eq!(parse_spec("h200").unwrap(), ('h', 240));
-    assert_eq!(parse_spec("q5000").unwrap(), ('q', 1080));
-    assert!(parse_spec("w0").is_err());
-    assert!(parse_spec("x100").is_err());
-    assert!(parse_spec("wabc").is_err());
-    assert!(parse_spec("").is_err());
+    assert_eq!(parse_spec("w144", DEFAULT_SIZES).unwrap(), ('w', 144));
+    assert_eq!(parse_spec("h200", DEFAULT_SIZES).unwrap(), ('h', 240));
+    assert_eq!(parse_spec("q5000", DEFAULT_SIZES).unwrap(), ('q', 1080));
+    assert!(parse_spec("w0", DEFAULT_SIZES).is_err());
+    assert!(parse_spec("x100", DEFAULT_SIZES).is_err());
+    assert!(parse_spec("wabc", DEFAULT_SIZES).is_err());
+    assert!(parse_spec("", DEFAULT_SIZES).is_err());
 }
 
 #[test]
-fn allowed_sizes_are_the_client_steps() {
-    assert_eq!(ALLOWED_SIZES, [144, 240, 360, 480, 720, 1080]);
+fn custom_sizes_replace_the_defaults() {
+    let sizes = [100, 200, 400];
+    assert_eq!(parse_spec("w50", &sizes).unwrap(), ('w', 100));
+    assert_eq!(parse_spec("w150", &sizes).unwrap(), ('w', 200));
+    assert_eq!(parse_spec("w999", &sizes).unwrap(), ('w', 400));
+    // An empty list degrades to the built-in steps.
+    assert_eq!(parse_spec("w200", &[]).unwrap(), ('w', 240));
+}
+
+#[test]
+fn default_sizes_are_the_client_steps() {
+    assert_eq!(DEFAULT_SIZES, &[144, 240, 360, 480, 720, 1080]);
 }
 
 #[test]
