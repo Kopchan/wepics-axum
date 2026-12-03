@@ -1,0 +1,782 @@
+//! Colored startup report.
+//!
+//! The report is assembled from plain strings first and painted afterwards, so
+//! alignment does not depend on ANSI escapes and tests can ask for a plain
+//! version with [`Palette::plain`].
+//!
+//! Colors are enabled only on a terminal and can be disabled with `NO_COLOR`.
+
+use std::fmt::Display;
+use std::io::IsTerminal;
+use std::net::SocketAddr;
+use std::path::Path;
+
+use crate::config::AppConfig;
+use crate::config::tls::{TlsInfo, TlsStatus};
+use crate::config::tools::{Capabilities, binary_version};
+use crate::helpers::video::TRANSCODE_FPS;
+
+const HEADER: &str = "1;36";
+const LABEL: &str = "34";
+const DATA: &str = "97";
+const GRAY: &str = "90";
+const GREEN: &str = "32";
+const PURPLE: &str = "35";
+const RED: &str = "31";
+const YELLOW: &str = "33";
+const DARK_YELLOW: &str = "38;5;178";
+
+const LABEL_WIDTH: usize = 9;
+
+/// ANSI colors for the startup report.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    enabled: bool,
+}
+
+impl Palette {
+    fn detect() -> Self {
+        Self {
+            enabled: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        }
+    }
+
+    /// Plain text without escape sequences, for tests and redirected output.
+    pub fn plain() -> Self {
+        Self { enabled: false }
+    }
+
+    #[cfg(test)]
+    fn colored() -> Self {
+        Self { enabled: true }
+    }
+
+    fn paint(&self, code: &str, text: impl Display) -> String {
+        if self.enabled {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn header(&self, text: impl Display) -> String {
+        self.paint(HEADER, text)
+    }
+
+    fn label(&self, text: impl Display) -> String {
+        self.paint(LABEL, text)
+    }
+
+    fn data(&self, text: impl Display) -> String {
+        self.paint(DATA, text)
+    }
+
+    fn gray(&self, text: impl Display) -> String {
+        self.paint(GRAY, text)
+    }
+
+    fn dark_yellow(&self, text: impl Display) -> String {
+        self.paint(DARK_YELLOW, text)
+    }
+
+    fn bracket(&self, text: &str, color: &str) -> String {
+        if next_tool(text).is_none() {
+            return self.paint(color, format!("[{text}]"));
+        }
+
+        let inner = self.highlight_tools(text, color);
+        format!(
+            "{}{}{}",
+            self.paint(color, "["),
+            inner,
+            self.paint(color, "]")
+        )
+    }
+
+    /// Paints external tool names inside a bracket a darker yellow.
+    fn highlight_tools(&self, text: &str, base: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+
+        while let Some((index, tool)) = next_tool(rest) {
+            if index > 0 {
+                out.push_str(&self.paint(base, &rest[..index]));
+            }
+            out.push_str(&self.dark_yellow(tool));
+            rest = &rest[index + tool.len()..];
+        }
+        if !rest.is_empty() {
+            out.push_str(&self.paint(base, rest));
+        }
+
+        out
+    }
+
+    fn status(&self, status: Status) -> String {
+        let code = match status {
+            Status::Ok => GREEN,
+            Status::Disabled => PURPLE,
+            Status::Missing => RED,
+        };
+        self.paint(code, status.text())
+    }
+}
+
+fn next_tool(text: &str) -> Option<(usize, &'static str)> {
+    ["libvips", "ffmpeg", "ffprobe"]
+        .iter()
+        .filter_map(|tool| text.find(tool).map(|index| (index, *tool)))
+        .min_by_key(|(index, _)| *index)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Status {
+    Ok,
+    Disabled,
+    Missing,
+}
+
+impl Status {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Ok => "[OK]",
+            Self::Disabled => "[DISABLED]",
+            Self::Missing => "[MISSING]",
+        }
+    }
+}
+
+enum Note {
+    Gray(String),
+    Yellow(String),
+}
+
+struct Row {
+    label: &'static str,
+    data: String,
+    note: Option<Note>,
+}
+
+impl Row {
+    fn new(label: &'static str, data: impl Into<String>, note: impl Into<String>) -> Self {
+        Self {
+            label,
+            data: data.into(),
+            note: Some(Note::Gray(note.into())),
+        }
+    }
+
+    fn output(label: &'static str, data: impl Into<String>) -> Self {
+        Self {
+            label,
+            data: data.into(),
+            note: None,
+        }
+    }
+}
+
+/// Everything the startup block needs to print.
+pub struct Report<'a> {
+    pub config: &'a AppConfig,
+    pub capabilities: Capabilities,
+    pub tls: TlsInfo,
+    pub static_written: usize,
+    pub http_addr: SocketAddr,
+    pub https_addr: SocketAddr,
+}
+
+impl Report<'_> {
+    pub fn print(&self) {
+        let palette = Palette::detect();
+        self.config.indexer.support.warn_ignored_codecs();
+
+        for line in self.lines(palette) {
+            println!("{line}");
+        }
+    }
+
+    /// Plain or colored lines, without printing. Used by tests.
+    pub fn lines(&self, palette: Palette) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.extend(self.table(palette, "Index:", self.index_rows()));
+        lines.extend(self.table(palette, "Thumbnail:", self.thumbnail_rows()));
+        lines.extend(self.table(palette, "Transcode:", self.transcode_rows()));
+        lines.extend(self.tools(palette));
+        lines.extend(self.paths(palette));
+        lines
+    }
+
+    fn index_rows(&self) -> Vec<Row> {
+        let support = &self.config.indexer.support;
+        let caps = self.capabilities;
+        let mut rows = Vec::new();
+
+        push_extensions(&mut rows, "images", &support.images, "self by imagesize");
+        push_extensions(
+            &mut rows,
+            "vectors",
+            &support.vectors,
+            if caps.vips {
+                "libvips"
+            } else {
+                "indexed without dimensions (libvips missing)"
+            },
+        );
+        push_extensions(
+            &mut rows,
+            "animas",
+            &support.animations,
+            if caps.ffprobe {
+                "ffprobe"
+            } else {
+                "self by imagesize; timing unavailable"
+            },
+        );
+        push_extensions(&mut rows, "audios", &support.audio, "self by lofty");
+
+        let native = support.native_video_containers();
+        let extra = support.ffprobe_video_containers();
+        let mut parts = Vec::new();
+        if !native.is_empty() {
+            parts.push(native.join(","));
+        }
+        if caps.ffprobe && !extra.is_empty() {
+            parts.push(extra.join(","));
+        }
+        if !parts.is_empty() {
+            let note = if caps.ffprobe && !extra.is_empty() {
+                "self by mp4parse,matroska + ffprobe"
+            } else if caps.ffprobe {
+                "self by mp4parse,matroska"
+            } else {
+                "self by mp4parse,matroska; ffprobe missing"
+            };
+            rows.push(Row::new("videos", parts.join("+"), note));
+        }
+
+        rows
+    }
+
+    fn thumbnail_rows(&self) -> Vec<Row> {
+        let support = &self.config.indexer.support;
+        let caps = self.capabilities;
+        let mut rows = Vec::new();
+        let no_vips = "redirects to original (libvips missing)";
+
+        push_extensions(
+            &mut rows,
+            "images",
+            &support.images,
+            if caps.vips { "libvips" } else { no_vips },
+        );
+        push_extensions(
+            &mut rows,
+            "vectors",
+            &support.vectors,
+            if caps.vips { "libvips" } else { no_vips },
+        );
+        push_extensions(
+            &mut rows,
+            "animas",
+            &support.animations,
+            animation_note(caps.ffmpeg, caps.vips),
+        );
+        push_extensions(
+            &mut rows,
+            "audios",
+            &support.audio,
+            if caps.vips {
+                "self by lofty, libvips"
+            } else {
+                "self by lofty; libvips missing"
+            },
+        );
+        push_extensions(
+            &mut rows,
+            "videos",
+            &support.video_containers,
+            video_note(caps.ffmpeg, caps.vips),
+        );
+        if caps.ffmpeg {
+            push_extensions(
+                &mut rows,
+                "codecs",
+                &support.video_codecs,
+                "ffmpeg; unknown codecs are attempted",
+            );
+        }
+        rows.push(Row::output("output", "webp[Q90]"));
+
+        rows
+    }
+
+    fn transcode_rows(&self) -> Vec<Row> {
+        let support = &self.config.indexer.support;
+        let caps = self.capabilities;
+        let transcode = &self.config.preview.transcode;
+        let mut rows = Vec::new();
+
+        if !transcode.enabled {
+            rows.push(Row::new(
+                "output",
+                "disabled",
+                "preview.transcode.enabled = false",
+            ));
+            return rows;
+        }
+        if !caps.ffmpeg {
+            rows.push(Row::new(
+                "output",
+                "unavailable",
+                "ffmpeg missing; redirects to the original",
+            ));
+            return rows;
+        }
+        let Some(encoder) = caps.encoder else {
+            rows.push(Row::new(
+                "output",
+                "unavailable",
+                "no usable H.264 encoder; redirects to the original",
+            ));
+            return rows;
+        };
+
+        push_extensions(&mut rows, "animas", &support.animations, "ffmpeg");
+        push_extensions(&mut rows, "videos", &support.video_containers, "ffmpeg");
+        push_extensions(
+            &mut rows,
+            "codecs",
+            &support.video_codecs,
+            "ffmpeg; unknown codecs are attempted",
+        );
+
+        let bitrate = encoder.target_bitrate_kbps(1280, 720);
+        rows.push(Row::output(
+            "output",
+            format!(
+                "mp4/h264, first {} sec, {} fps, {} kbps (~ for 720p)",
+                transcode.seconds, TRANSCODE_FPS, bitrate
+            ),
+        ));
+
+        rows
+    }
+
+    fn tools(&self, palette: Palette) -> Vec<String> {
+        let caps = self.capabilities;
+        let disabled = &self.config.tools.disabled;
+        let mut rows = Vec::new();
+
+        let vips_data = if caps.vips {
+            let version = ::vips::version_string();
+            match crate::config::vips::resolved_prefix() {
+                Some(prefix) => format!("{version} {}", display_path(&prefix)),
+                None => version.to_string(),
+            }
+        } else {
+            "-".to_string()
+        };
+        rows.push(ToolRow {
+            label: "libvips",
+            status: Some(tool_status(disabled, "vips", caps.vips)),
+            data: vips_data,
+            note: "(still/vector previews, frame resizing)".to_string(),
+        });
+
+        rows.push(tool_row(
+            disabled,
+            "ffprobe",
+            "ffprobe",
+            caps.ffprobe,
+            &self.config.tools.ffprobe,
+            "(non-native metadata)",
+        ));
+        rows.push(tool_row(
+            disabled,
+            "ffmpeg",
+            "ffmpeg",
+            caps.ffmpeg,
+            &self.config.tools.ffmpeg,
+            "(frames and transcodes)",
+        ));
+
+        let (encoder_data, encoder_note) = match caps.encoder {
+            Some(encoder) => (encoder.name().to_string(), format!("({})", encoder.label())),
+            None => ("none".to_string(), "(no usable H.264 encoder)".to_string()),
+        };
+        rows.push(ToolRow {
+            label: "encoder",
+            status: None,
+            data: encoder_data,
+            note: encoder_note,
+        });
+
+        let status_width = rows
+            .iter()
+            .filter_map(|row| row.status)
+            .map(|status| status.text().len())
+            .max()
+            .unwrap_or(0);
+        let data_width = rows
+            .iter()
+            .filter(|row| row.status.is_some() && !row.data.is_empty())
+            .map(|row| row.data.chars().count())
+            .max()
+            .unwrap_or(0);
+
+        let mut lines = vec![palette.header("Tools:")];
+        for row in rows {
+            let label = palette.label(format!("{:<LABEL_WIDTH$}", row.label));
+            let mut line = format!(" {label}");
+            if let Some(status) = row.status {
+                line.push_str(&palette.status(status));
+                line.push_str(&" ".repeat(status_width - status.text().len() + 1));
+            }
+            if row.note.is_empty() {
+                line.push_str(&palette.data(row.data));
+            } else if row.status.is_some() {
+                line.push_str(&palette.data(format!("{:<data_width$}", row.data)));
+                line.push(' ');
+                line.push_str(&palette.gray(row.note));
+            } else {
+                line.push_str(&palette.data(row.data));
+                line.push(' ');
+                line.push_str(&palette.gray(row.note));
+            }
+            lines.push(line);
+        }
+
+        lines
+    }
+
+    fn paths(&self, palette: Palette) -> Vec<String> {
+        let cfg = self.config;
+        let mut lines = Vec::new();
+
+        lines.push(path_line(
+            palette,
+            "Public",
+            &display_path(&cfg.path.public),
+            None,
+        ));
+        lines.push(path_line(
+            palette,
+            "Data",
+            &display_path(&cfg.path.data),
+            None,
+        ));
+        lines.push(path_line(
+            palette,
+            "Config",
+            &display_path(&cfg.path.config),
+            None,
+        ));
+
+        let tls_note = match self.tls.status {
+            TlsStatus::Loaded => "loading certificate",
+            TlsStatus::Generated => "generated self-signed certificate",
+            TlsStatus::Fallback => "set but not readable; using default",
+        };
+        lines.push(path_line(
+            palette,
+            "TLS",
+            &display_path(&self.tls.cert_path),
+            Some(Note::Yellow(tls_note.to_string())),
+        ));
+
+        lines.push(path_line(
+            palette,
+            "Cache",
+            &display_path(&cfg.path.cache),
+            None,
+        ));
+        let static_note = if self.static_written > 0 {
+            format!("compressed {} files", self.static_written)
+        } else {
+            "is up to date".to_string()
+        };
+        lines.push(path_line(
+            palette,
+            "Static",
+            &display_path(&cfg.compressed_public_dir()),
+            Some(Note::Yellow(static_note)),
+        ));
+        lines.push(path_line(
+            palette,
+            "Media",
+            &display_path(&cfg.path.media),
+            None,
+        ));
+
+        match &cfg.serve.public_url {
+            Some(url) => lines.push(path_line(palette, "BaseURL", url, None)),
+            None => lines.push(format!(
+                "{}{}",
+                palette.header(format!("{:<10}", "BaseURL:")),
+                palette.gray("(request host)")
+            )),
+        }
+
+        lines.push(path_line(
+            palette,
+            "HTTP",
+            &format!("http://{}", self.http_addr),
+            None,
+        ));
+        lines.push(path_line(
+            palette,
+            "HTTPS",
+            &format!("https://{}", self.https_addr),
+            None,
+        ));
+
+        lines
+    }
+
+    fn table(&self, palette: Palette, title: &str, rows: Vec<Row>) -> Vec<String> {
+        let data_width = rows
+            .iter()
+            .filter(|row| row.note.is_some())
+            .map(|row| row.data.chars().count())
+            .max()
+            .unwrap_or(0);
+
+        let mut lines = vec![palette.header(title)];
+        for row in rows {
+            let label = palette.label(format!("{:<LABEL_WIDTH$}", row.label));
+            let mut line = format!(" {label}");
+            if let Some(note) = row.note {
+                line.push_str(&palette.data(format!("{:<data_width$}", row.data)));
+                line.push(' ');
+                line.push_str(&self.note(palette, &note));
+            } else {
+                line.push_str(&palette.data(row.data));
+            }
+            lines.push(line);
+        }
+
+        lines
+    }
+
+    fn note(&self, palette: Palette, note: &Note) -> String {
+        match note {
+            Note::Gray(text) => palette.bracket(text, GRAY),
+            Note::Yellow(text) => palette.bracket(text, YELLOW),
+        }
+    }
+}
+
+struct ToolRow {
+    label: &'static str,
+    status: Option<Status>,
+    data: String,
+    note: String,
+}
+
+fn tool_row(
+    disabled: &[String],
+    label: &'static str,
+    tool: &str,
+    available: bool,
+    path: &Path,
+    note: &'static str,
+) -> ToolRow {
+    let data = if available {
+        match binary_version(path) {
+            Some(version) => format!("{} {}", short_version(&version), display_path(path)),
+            None => display_path(path),
+        }
+    } else {
+        display_path(path)
+    };
+
+    ToolRow {
+        label,
+        status: Some(tool_status(disabled, tool, available)),
+        data,
+        note: note.to_string(),
+    }
+}
+
+fn tool_status(disabled: &[String], tool: &str, available: bool) -> Status {
+    if disabled.iter().any(|entry| entry == tool) {
+        Status::Disabled
+    } else if available {
+        Status::Ok
+    } else {
+        Status::Missing
+    }
+}
+
+fn push_extensions(rows: &mut Vec<Row>, label: &'static str, values: &[String], note: &str) {
+    if !values.is_empty() {
+        rows.push(Row::new(label, values.join(","), note));
+    }
+}
+
+fn animation_note(ffmpeg: bool, vips: bool) -> &'static str {
+    match (ffmpeg, vips) {
+        (true, true) => "ffmpeg frame, libvips",
+        (true, false) => "ffmpeg frame (libvips missing)",
+        (false, true) => "libvips first frame",
+        (false, false) => "unavailable (ffmpeg and libvips missing)",
+    }
+}
+
+fn video_note(ffmpeg: bool, vips: bool) -> &'static str {
+    match (ffmpeg, vips) {
+        (true, true) => "ffmpeg frame, libvips",
+        (true, false) => "ffmpeg frame (libvips missing)",
+        (false, true) => "ffmpeg missing",
+        (false, false) => "ffmpeg missing",
+    }
+}
+
+/// Keeps the version token compact: `n9.1-7-gb19b76de55` becomes `n9.1-7`.
+fn short_version(version: &str) -> &str {
+    version
+        .split_once("-g")
+        .map(|(head, _)| head)
+        .unwrap_or(version)
+}
+
+fn display_path(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return "-".to_string();
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(relative) = path.strip_prefix(&cwd)
+    {
+        return relative.display().to_string();
+    }
+    path.display().to_string()
+}
+
+fn path_line(palette: Palette, label: &str, value: &str, note: Option<Note>) -> String {
+    let mut line = format!(
+        "{}{}",
+        palette.header(format!("{:<10}", format!("{label}:"))),
+        palette.data(value)
+    );
+    if let Some(note) = note {
+        line.push(' ');
+        line.push_str(&match note {
+            Note::Gray(text) => palette.bracket(&text, GRAY),
+            Note::Yellow(text) => palette.bracket(&text, YELLOW),
+        });
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tools::Capabilities;
+
+    fn report_with(config: &AppConfig, caps: Capabilities) -> Report<'_> {
+        Report {
+            config,
+            capabilities: caps,
+            tls: TlsInfo {
+                cert_path: "data/cert/cert.pem".into(),
+                status: TlsStatus::Loaded,
+            },
+            static_written: 0,
+            http_addr: "0.0.0.0:33680".parse().unwrap(),
+            https_addr: "0.0.0.0:33643".parse().unwrap(),
+        }
+    }
+
+    fn default_report() -> Report<'static> {
+        static CONFIG: std::sync::OnceLock<AppConfig> = std::sync::OnceLock::new();
+        report_with(
+            CONFIG.get_or_init(AppConfig::defaults),
+            Capabilities::assume_available(),
+        )
+    }
+
+    #[test]
+    fn report_has_the_requested_sections_and_order() {
+        let text = default_report().lines(Palette::plain()).join("\n");
+
+        let order = [
+            "Index:",
+            "Thumbnail:",
+            "Transcode:",
+            "Tools:",
+            "Public:",
+            "Data:",
+            "Config:",
+            "TLS:",
+            "Cache:",
+            "Static:",
+            "Media:",
+            "BaseURL:",
+            "HTTP:",
+            "HTTPS:",
+        ];
+        let mut previous = 0;
+        for section in order {
+            let position = text
+                .find(section)
+                .unwrap_or_else(|| panic!("missing {section}"));
+            assert!(position >= previous, "{section} is out of order");
+            previous = position;
+        }
+
+        assert!(text.contains("self by imagesize"));
+        assert!(text.contains("self by lofty"));
+        assert!(text.contains("self by mp4parse,matroska + ffprobe"));
+        assert!(text.contains("webp[Q90]"));
+        assert!(text.contains("first 10 sec, 30 fps"));
+        assert!(text.contains("[OK]"));
+        assert!(text.contains("BaseURL:  (request host)"));
+        assert!(!text.contains("\u{1b}["));
+    }
+
+    #[test]
+    fn missing_tools_are_reported_and_explained() {
+        let config = AppConfig::defaults();
+        let caps = Capabilities {
+            vips: false,
+            ffmpeg: false,
+            ffprobe: false,
+            encoder: None,
+        };
+        let text = report_with(&config, caps)
+            .lines(Palette::plain())
+            .join("\n");
+
+        assert_eq!(text.matches("[MISSING]").count(), 3);
+        assert!(text.contains("(still/vector previews, frame resizing)"));
+        assert!(text.contains("webp[Q90]"));
+        assert!(text.contains("ffmpeg missing; redirects to the original"));
+    }
+
+    #[test]
+    fn disabled_tools_are_marked() {
+        let mut config = AppConfig::defaults();
+        config.tools.disabled = vec!["ffmpeg".to_string()];
+        let caps = Capabilities {
+            ffmpeg: false,
+            ..Capabilities::assume_available()
+        };
+        let text = report_with(&config, caps)
+            .lines(Palette::plain())
+            .join("\n");
+
+        assert!(text.contains("[DISABLED]"));
+        assert!(text.contains("ffmpeg"));
+    }
+
+    #[test]
+    fn colors_are_applied_when_enabled() {
+        let text = default_report().lines(Palette::colored()).join("\n");
+
+        assert!(text.contains("\u{1b}[1;36mIndex:"));
+        assert!(text.contains("\u{1b}[34mimages"));
+        assert!(text.contains("\u{1b}[32m[OK]"));
+        assert!(text.contains("\u{1b}[38;5;178mlibvips"));
+        assert!(text.contains("\u{1b}[33m[is up to date]"));
+    }
+}

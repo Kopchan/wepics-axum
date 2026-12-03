@@ -1,7 +1,26 @@
 use axum_server::tls_rustls::RustlsConfig;
-use std::path::Path;
+use std::path::PathBuf;
 
 use super::AppConfig;
+
+/// Where the certificate served at startup came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsStatus {
+    /// An existing certificate pair was loaded.
+    Loaded,
+    /// A self-signed pair was generated because none existed.
+    Generated,
+    /// Custom paths were configured but unreadable, so the default pair was
+    /// used instead.
+    Fallback,
+}
+
+/// Details reported next to the `TLS:` startup line.
+#[derive(Debug, Clone)]
+pub struct TlsInfo {
+    pub cert_path: PathBuf,
+    pub status: TlsStatus,
+}
 
 /// Loads the configured certificate pair, generating a self-signed one at the
 /// default location when it is missing.
@@ -9,28 +28,23 @@ use super::AppConfig;
 /// Paths come from [`AppConfig::tls_paths`]: custom `TLS_CERT`/`TLS_KEY` are
 /// used only when both files exist; otherwise the pair under
 /// `data/cert/{cert,key}.pem` is used and generated on first start.
-pub async fn load(cfg: &AppConfig) -> Result<RustlsConfig, Box<dyn std::error::Error>> {
-    if cfg.tls_custom_paths_missing() {
-        eprintln!(
-            "TLS:      TLS_CERT/TLS_KEY are set but not readable, falling back to {}",
-            cfg.default_tls_cert().display()
-        );
-    }
-
+pub async fn load(cfg: &AppConfig) -> Result<(RustlsConfig, TlsInfo), Box<dyn std::error::Error>> {
+    let fallback = cfg.tls_custom_paths_missing();
     let (cert_path, key_path) = cfg.tls_paths();
 
     if cert_path.is_file() && key_path.is_file() {
-        println!("TLS:      loading certificate from {}", cert_path.display());
-        return Ok(RustlsConfig::from_pem_file(&cert_path, &key_path).await?);
+        let status = if fallback {
+            TlsStatus::Fallback
+        } else {
+            TlsStatus::Loaded
+        };
+        let config = RustlsConfig::from_pem_file(&cert_path, &key_path).await?;
+        return Ok((config, TlsInfo { cert_path, status }));
     }
 
     if let Some(dir) = cert_path.parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
-    println!(
-        "TLS:      generating self-signed certificate in {}",
-        parent(&cert_path).display()
-    );
 
     let subject_alt_names = vec![
         "localhost".to_string(),
@@ -45,9 +59,16 @@ pub async fn load(cfg: &AppConfig) -> Result<RustlsConfig, Box<dyn std::error::E
     tokio::fs::write(&cert_path, &cert_pem).await?;
     tokio::fs::write(&key_path, &key_pem).await?;
 
-    Ok(RustlsConfig::from_pem(cert_pem.into_bytes(), key_pem.into_bytes()).await?)
-}
-
-fn parent(path: &Path) -> &Path {
-    path.parent().unwrap_or(path)
+    let config = RustlsConfig::from_pem(cert_pem.into_bytes(), key_pem.into_bytes()).await?;
+    Ok((
+        config,
+        TlsInfo {
+            cert_path,
+            status: if fallback {
+                TlsStatus::Fallback
+            } else {
+                TlsStatus::Generated
+            },
+        },
+    ))
 }

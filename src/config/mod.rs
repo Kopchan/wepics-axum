@@ -62,6 +62,7 @@
 
 mod loader;
 pub mod port;
+pub mod report;
 pub mod support;
 pub mod tls;
 pub mod tools;
