@@ -355,14 +355,43 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          version="${{ needs.version.outputs.version }}"
           owner="${GITHUB_REPOSITORY_OWNER,,}"
-          mkdir -p artifacts
-          sed "s|ghcr.io/kopchan/wepics-server|ghcr.io/${owner}/wepics-server|g" \
-            docker/compose.release.yaml > artifacts/compose.yaml
+          out="artifacts/compose.wepics-server_${version}.yaml"
+          # Pin the image to this release instead of `latest`.
+          sed -E "s#^    image: .*#    image: ghcr.io/${owner}/wepics-server:${version}#" \
+            docker/compose.release.yaml > "$out"
+
+      - name: Generate download table
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.version.outputs.version }}"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${version}"
+          {
+            echo "## Downloads"
+            echo
+            echo "| File | Platform | Size |"
+            echo "| --- | --- | --- |"
+            for f in artifacts/*; do
+              name="$(basename "$f")"
+              case "$name" in
+                compose.*) platform="Docker" ;;
+                *linux*) platform="Linux" ;;
+                *windows*) platform="Windows" ;;
+                *macos*) platform="macOS" ;;
+                *) platform="Other" ;;
+              esac
+              printf '| [%s](%s/%s) | %s | %s |\n' \
+                "$name" "$base" "$name" "$platform" "$(du -h "$f" | cut -f1)"
+            done
+          } > "${RUNNER_TEMP}/release_notes.md"
+          cat "${RUNNER_TEMP}/release_notes.md"
 
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.version.outputs.version }}
           name: v${{ needs.version.outputs.version }}
+          body_path: ${{ runner.temp }}/release_notes.md
           files: artifacts/*
           generate_release_notes: true
