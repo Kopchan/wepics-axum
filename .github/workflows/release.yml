@@ -366,26 +366,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${{ needs.version.outputs.version }}"
-          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${version}"
-          {
-            echo "## Downloads"
-            echo
-            echo "| File | Platform | Size |"
-            echo "| --- | --- | --- |"
-            for f in artifacts/*; do
-              name="$(basename "$f")"
-              case "$name" in
-                compose.*) platform="Docker" ;;
-                *linux*) platform="Linux" ;;
-                *windows*) platform="Windows" ;;
-                *macos*) platform="macOS" ;;
-                *) platform="Other" ;;
-              esac
-              printf '| [%s](%s/%s) | %s | %s |\n' \
-                "$name" "$base" "$name" "$platform" "$(du -h "$f" | cut -f1)"
-            done
-          } > "${RUNNER_TEMP}/release_notes.md"
+          bash scripts/release-table.sh \
+            "${{ needs.version.outputs.version }}" \
+            artifacts \
+            "${RUNNER_TEMP}/release_notes.md"
           cat "${RUNNER_TEMP}/release_notes.md"
 
       - uses: softprops/action-gh-release@v3
