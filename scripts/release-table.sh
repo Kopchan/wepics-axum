@@ -140,4 +140,16 @@ fi
       echo "- [${name}](${base}/${name})"
     done
   fi
+
+  owner="${repo%%/*}"
+  echo
+  echo "## Verify"
+  echo
+  echo "Every download and the container image carry a GitHub build provenance"
+  echo "attestation. Verify them with the [GitHub CLI](https://cli.github.com):"
+  echo
+  echo '```bash'
+  echo "gh attestation verify <file> --repo ${repo}"
+  echo "gh attestation verify oci://ghcr.io/${owner,,}/wepics-server:${version} --repo ${repo}"
+  echo '```'
 } > "$out"

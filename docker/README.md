@@ -23,6 +23,9 @@ ghcr.io/kopchan/wepics-server:<version>
 ghcr.io/kopchan/wepics-server:sha-<commit>
 ```
 
+The image is built natively on both `linux/amd64` and `linux/arm64` runners and
+published as a single multi-arch manifest list.
+
 Each release also publishes `compose.wepics-server_<version>.yaml` (from
 `docker/compose.release.yaml`) with the image pinned to that exact version, so
 users do not need the sources or a local toolchain:
@@ -33,6 +36,17 @@ docker compose -f compose.wepics-server_0.1.1.yaml up -d
 
 The release body contains a table linking every asset, including this compose
 file.
+
+Every release asset and the container image carry a GitHub build provenance
+attestation. Verify a download or the image with the
+[GitHub CLI](https://cli.github.com):
+
+```bash
+gh attestation verify wepics-server_<version>_linux_x64.AppImage \
+  --repo Kopchan/wepics-axum
+gh attestation verify oci://ghcr.io/kopchan/wepics-server:<version> \
+  --repo Kopchan/wepics-axum
+```
 
 The GHCR package is private by default. Make it public in the package settings
 so users can pull it anonymously, or have them run `docker login ghcr.io`.
