@@ -66,119 +66,6 @@ impl Capabilities {
             },
         }
     }
-
-    /// Prints the individual capabilities in one line, including the tools
-    /// that are present when libvips itself is missing.
-    pub fn report(&self, disabled: &[String], ffmpeg: &Path, ffprobe: &Path) {
-        let status = |tool: &str, available: bool| {
-            if disabled.iter().any(|entry| entry == tool) {
-                "disabled"
-            } else if available {
-                "ok"
-            } else {
-                "missing"
-            }
-        };
-
-        println!(
-            "Tools:    libvips {}, ffprobe {}, ffmpeg {}",
-            status("vips", self.vips),
-            status("ffprobe", self.ffprobe),
-            status("ffmpeg", self.ffmpeg),
-        );
-
-        // Spell out what each available tool adds, so a missing tool's warning
-        // reads as the exact capability that was lost.
-        if self.vips {
-            match crate::config::vips::resolved_prefix() {
-                Some(prefix) => println!(
-                    "  libvips  {}  {} (still/vector previews, frame resizing)",
-                    vips::version_string(),
-                    prefix.display()
-                ),
-                None => println!(
-                    "  libvips  {} (still/vector previews, frame resizing)",
-                    vips::version_string()
-                ),
-            }
-        }
-        if self.ffmpeg {
-            match binary_version(ffmpeg) {
-                Some(version) => println!(
-                    "  ffmpeg   {}  {} (frames and transcodes)",
-                    version,
-                    ffmpeg.display()
-                ),
-                None => println!("  ffmpeg   {} (frames and transcodes)", ffmpeg.display()),
-            }
-        }
-        if self.ffprobe {
-            match binary_version(ffprobe) {
-                Some(version) => println!(
-                    "  ffprobe  {}  {} (non-native metadata)",
-                    version,
-                    ffprobe.display()
-                ),
-                None => println!("  ffprobe  {} (non-native metadata)", ffprobe.display()),
-            }
-        }
-        match self.encoder {
-            Some(encoder) => println!(
-                "  encoder  {} ({}{})",
-                encoder.name(),
-                encoder.label(),
-                if encoder.is_hardware() {
-                    ", hardware, ~2x software bitrate"
-                } else {
-                    ""
-                }
-            ),
-            None if self.ffmpeg => {
-                println!("  encoder  none (no usable H.264 encoder; transcodes redirect)")
-            }
-            None => {}
-        }
-
-        if disabled.iter().any(|entry| entry == "vips") {
-            eprintln!(
-                "Warning:  libvips is disabled by TOOLS_DISABLED; image/vector previews redirect \
-                 to the original and video/animation previews require an exported frame."
-            );
-        } else if !self.vips {
-            eprintln!(
-                "Warning:  libvips is missing; image/vector previews redirect to the original \
-                 and video/animation previews require an exported frame."
-            );
-        }
-        if disabled.iter().any(|entry| entry == "ffmpeg") {
-            eprintln!(
-                "Warning:  ffmpeg is disabled by TOOLS_DISABLED; video frames cannot be extracted \
-                 and transcodes redirect to the original."
-            );
-        } else if !self.ffmpeg {
-            eprintln!(
-                "Warning:  ffmpeg is missing; video frames cannot be extracted and transcodes \
-                 redirect to the original."
-            );
-        }
-        if disabled.iter().any(|entry| entry == "ffprobe") {
-            eprintln!(
-                "Warning:  ffprobe is disabled by TOOLS_DISABLED; MP4/MKV/WebM metadata is read \
-                 in-process, other video containers are skipped."
-            );
-        } else if !self.ffprobe {
-            eprintln!(
-                "Warning:  ffprobe is missing; MP4/MKV/WebM metadata is read in-process, \
-                 other video containers are skipped."
-            );
-        }
-        if self.ffmpeg && self.encoder.is_none() {
-            eprintln!(
-                "Warning:  no usable H.264 encoder was found; streaming previews redirect to \
-                 the original. Set preview.transcode.encoder to an encoder name to override detection."
-            );
-        }
-    }
 }
 
 impl Default for Capabilities {
@@ -203,7 +90,7 @@ fn binary_available(binary: &Path) -> bool {
 /// First line of `<binary> -version`, reported alongside its path at startup.
 /// `None` means the binary runs but does not print a version, so the report
 /// falls back to showing only the path.
-fn binary_version(binary: &Path) -> Option<String> {
+pub(crate) fn binary_version(binary: &Path) -> Option<String> {
     let output = Command::new(binary)
         .arg("-version")
         .stdin(Stdio::null())

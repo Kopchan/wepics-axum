@@ -31,7 +31,6 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::tools::Capabilities;
 use crate::models::MediaType;
 
 /// Still-image extensions accepted by default.
@@ -218,203 +217,23 @@ impl MediaSupport {
         }
     }
 
-    /// What can be indexed, previewed and transcoded with the detected tools.
-    ///
-    /// The lines are kept separate from printing so the rules are testable.
-    pub fn report_lines(
-        &self,
-        capabilities: Capabilities,
-        transcode_enabled: bool,
-        transcode_seconds: u32,
-    ) -> Vec<String> {
+    /// Containers parsed in-process (`mp4parse` / `matroska`).
+    pub fn native_video_containers(&self) -> Vec<String> {
+        native_containers(&self.video_containers)
+    }
+
+    /// Configured containers that need `ffprobe`.
+    pub fn ffprobe_video_containers(&self) -> Vec<String> {
         let native = native_containers(&self.video_containers);
-        let ffprobe_only: Vec<String> = self
-            .video_containers
+        self.video_containers
             .iter()
             .filter(|extension| !native.contains(extension))
             .cloned()
-            .collect();
-
-        let mut lines = Vec::new();
-
-        // 1. What the indexer may store. A tool is mentioned next to the
-        //    formats it can actually read.
-        lines.push("Index:".to_string());
-        push_row(&mut lines, "images", &self.images, "imagesize");
-        if capabilities.vips {
-            push_row(&mut lines, "vectors", &self.vectors, "libvips");
-        } else {
-            push_row(
-                &mut lines,
-                "vectors",
-                &self.vectors,
-                "indexed without dimensions (libvips missing)",
-            );
-        }
-        push_row(
-            &mut lines,
-            "animations",
-            &self.animations,
-            if capabilities.ffprobe {
-                "imagesize; timing and frame count from ffprobe"
-            } else {
-                "imagesize; timing unavailable without ffprobe"
-            },
-        );
-        push_row(&mut lines, "audio", &self.audio, "lofty");
-        push_row(&mut lines, "video", &native, "mp4parse/matroska");
-
-        // FFprobe is what makes the configured non-native containers (AVI,
-        // MPEG, WMV, ...) readable, and what names codecs the built-ins skip.
-        if capabilities.ffprobe {
-            push_row(
-                &mut lines,
-                "+ffprobe",
-                &ffprobe_only,
-                "extra containers; also names codecs the built-ins cannot",
-            );
-        } else {
-            push_row(&mut lines, "skipped", &ffprobe_only, "needs ffprobe");
-        }
-
-        push_row(
-            &mut lines,
-            "codecs",
-            &self.video_codecs,
-            "recognized codecs; unknown names are kept",
-        );
-        push_row(
-            &mut lines,
-            "skip",
-            &self.skip_animated,
-            "animated variants are not indexed",
-        );
-        push_row(
-            &mut lines,
-            "audio-only",
-            &self.audio_containers,
-            "accepted as audio when the container has no video track",
-        );
-
-        // 2. Static previews. Images and vectors need libvips; video stills
-        //    need ffmpeg to decode a frame, which is why codecs are listed too.
-        lines.push("Stills:".to_string());
-        if capabilities.vips {
-            push_row(&mut lines, "images", &self.images, "libvips");
-            push_row(&mut lines, "vectors", &self.vectors, "libvips");
-        } else {
-            push_note(
-                &mut lines,
-                "libvips missing: images/vectors redirect to the original",
-            );
-        }
-        match (capabilities.vips, capabilities.ffmpeg) {
-            (true, true) => push_row(
-                &mut lines,
-                "animations",
-                &self.animations,
-                "ffmpeg frame; resized by libvips",
-            ),
-            (false, true) => push_row(
-                &mut lines,
-                "animations",
-                &self.animations,
-                "ffmpeg frame served as PNG (libvips missing)",
-            ),
-            (true, false) => push_row(
-                &mut lines,
-                "animations",
-                &self.animations,
-                "first frame via libvips (ffmpeg missing)",
-            ),
-            (false, false) => {}
-        }
-        if capabilities.ffmpeg {
-            push_row(
-                &mut lines,
-                "video",
-                &self.video_containers,
-                if capabilities.vips {
-                    "ffmpeg frame; resized by libvips"
-                } else {
-                    "ffmpeg frame served as PNG (libvips missing)"
-                },
-            );
-            push_row(
-                &mut lines,
-                "codecs",
-                &self.video_codecs,
-                "decoded by ffmpeg; unknown codecs are attempted",
-            );
-            push_note(
-                &mut lines,
-                "video stills decode a frame, so codec support matters",
-            );
-        } else {
-            push_note(&mut lines, "ffmpeg missing: video stills are unavailable");
-        }
-
-        // 3. Streaming video previews. The route has its own switch and also
-        //    needs ffmpeg; both cases are reported explicitly.
-        lines.push("Transcode:".to_string());
-        if !transcode_enabled {
-            push_note(
-                &mut lines,
-                "disabled by preview.transcode.enabled = false (the route returns 501)",
-            );
-        } else if !capabilities.ffmpeg {
-            push_note(
-                &mut lines,
-                "ffmpeg missing (the route redirects to the original)",
-            );
-        } else if let Some(encoder) = capabilities.encoder {
-            let codec = format!(
-                "ffmpeg -> H.264 MP4 via {} ({})",
-                encoder.name(),
-                encoder.label()
-            );
-            push_row(&mut lines, "animations", &self.animations, &codec);
-            push_row(&mut lines, "video", &self.video_containers, &codec);
-            push_row(
-                &mut lines,
-                "codecs",
-                &self.video_codecs,
-                "decoded by ffmpeg; unknown codecs are attempted",
-            );
-            push_note(
-                &mut lines,
-                format!(
-                    "first {} s, {} fps, no audio{}",
-                    transcode_seconds,
-                    crate::helpers::video::TRANSCODE_FPS,
-                    if encoder.is_hardware() {
-                        ", hardware bitrate target is 2x the software baseline"
-                    } else {
-                        ""
-                    }
-                ),
-            );
-        } else {
-            push_note(
-                &mut lines,
-                "no usable H.264 encoder (the route redirects to the original)",
-            );
-        }
-
-        lines
+            .collect()
     }
 
-    /// Prints the three capability reports and configuration warnings.
-    pub fn report(
-        &self,
-        capabilities: Capabilities,
-        transcode_enabled: bool,
-        transcode_seconds: u32,
-    ) {
-        for line in self.report_lines(capabilities, transcode_enabled, transcode_seconds) {
-            println!("{line}");
-        }
-
+    /// Reports codec names that were configured but not recognized.
+    pub fn warn_ignored_codecs(&self) {
         for codec in &self.ignored_codecs {
             eprintln!(
                 "WARN:    ignoring unsupported video codec `{codec}` in \
@@ -423,7 +242,6 @@ impl MediaSupport {
         }
     }
 }
-
 fn native_containers(containers: &[String]) -> Vec<String> {
     containers
         .iter()
@@ -435,26 +253,6 @@ fn native_containers(containers: &[String]) -> Vec<String> {
         })
         .cloned()
         .collect()
-}
-
-/// Adds a `label: items [source]` row. Empty lists are omitted so the report
-/// only shows capabilities that actually exist.
-fn push_row(lines: &mut Vec<String>, label: &str, items: &[String], note: &str) {
-    if items.is_empty() {
-        return;
-    }
-
-    let note = if note.is_empty() {
-        String::new()
-    } else {
-        format!("  [{note}]")
-    };
-    lines.push(format!("  {label:<12} {}{note}", items.join(",")));
-}
-
-/// Adds a free-form explanatory line.
-fn push_note(lines: &mut Vec<String>, note: impl Into<String>) {
-    lines.push(format!("  {:<12} {}", "note", note.into()));
 }
 
 /// Maps the many spellings used by containers and FFmpeg to the canonical
@@ -671,71 +469,17 @@ mod tests {
     }
 
     #[test]
-    fn report_names_the_tool_behind_each_capability() {
-        let support =
-            MediaSupport::parse(None, None, None, None, Some("mp4,mkv,avi"), Some("h264"));
-        let lines = support
-            .report_lines(Capabilities::assume_available(), true, 10)
-            .join("\n");
+    fn native_and_ffprobe_containers_are_split() {
+        let support = MediaSupport::parse(
+            None,
+            None,
+            None,
+            None,
+            Some("mp4,mkv,avi,mov"),
+            Some("h264"),
+        );
 
-        assert!(lines.starts_with("Index:"));
-        assert!(lines.contains("Stills:"));
-        assert!(lines.contains("Transcode:"));
-        // Built-in parsers cover MP4/MKV; ffprobe adds the rest.
-        assert!(lines.contains("mp4,mkv"));
-        assert!(lines.contains("+ffprobe"));
-        assert!(lines.contains("avi"));
-        assert!(lines.contains("imagesize"));
-        assert!(lines.contains("lofty"));
-        assert!(lines.contains("libvips"));
-        assert!(lines.contains("ffmpeg"));
-        // Streaming previews name the selected encoder.
-        assert!(lines.contains("libx264"));
-    }
-
-    #[test]
-    fn report_degrades_without_ffprobe_and_libvips() {
-        let support = MediaSupport::parse(None, None, None, None, Some("mp4,avi"), Some("h264"));
-        let capabilities = Capabilities {
-            vips: false,
-            ffmpeg: true,
-            ffprobe: false,
-            encoder: Some(crate::helpers::video::VideoEncoder::Software),
-        };
-        let lines = support.report_lines(capabilities, true, 10).join("\n");
-
-        // AVI is configured but cannot be indexed without ffprobe.
-        assert!(lines.contains("skipped"));
-        assert!(lines.contains("needs ffprobe"));
-        // Stills still work for animations/video through ffmpeg, but images
-        // redirect to the original without libvips.
-        assert!(lines.contains("redirect to the original"));
-        assert!(lines.contains("served as PNG"));
-    }
-
-    #[test]
-    fn report_marks_disabled_transcoding() {
-        let support = MediaSupport::default();
-        let lines = support
-            .report_lines(Capabilities::assume_available(), false, 10)
-            .join("\n");
-
-        assert!(lines.contains("preview.transcode.enabled = false"));
-        assert!(lines.contains("501"));
-    }
-
-    #[test]
-    fn report_redirects_without_an_h264_encoder() {
-        let support = MediaSupport::default();
-        let capabilities = Capabilities {
-            vips: true,
-            ffmpeg: true,
-            ffprobe: true,
-            encoder: None,
-        };
-        let lines = support.report_lines(capabilities, true, 10).join("\n");
-
-        assert!(lines.contains("no usable H.264 encoder"));
-        assert!(lines.contains("redirects to the original"));
+        assert_eq!(support.native_video_containers(), vec!["mp4", "mkv", "mov"]);
+        assert_eq!(support.ffprobe_video_containers(), vec!["avi"]);
     }
 }
