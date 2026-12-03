@@ -347,6 +347,9 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+          # The Docker job's GHA cache is published as a separate
+          # `*.dockerbuild` artifact; only the platform archives end in `64`.
+          pattern: "*-*64"
 
       - name: Add release compose file
         shell: bash
