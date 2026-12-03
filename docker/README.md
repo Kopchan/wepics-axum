@@ -13,6 +13,33 @@ Open `http://127.0.0.1:33680` or `https://127.0.0.1:33643`. The HTTPS
 certificate is self-signed and generated on first start under `/data/cert`, so
 the browser shows a warning until you provide a real certificate.
 
+## Published image
+
+On a version bump the release workflow builds the image and pushes it to GHCR:
+
+```text
+ghcr.io/kopchan/wepics-server:latest
+ghcr.io/kopchan/wepics-server:<version>
+ghcr.io/kopchan/wepics-server:sha-<commit>
+```
+
+The GitHub release includes a ready `compose.yaml` (from
+`docker/compose.release.yaml`) that pulls the image instead of building it, so
+users do not need the sources or a local toolchain:
+
+```bash
+docker compose up -d
+```
+
+Pin a version with `WEPICS_IMAGE`:
+
+```bash
+WEPICS_IMAGE=ghcr.io/kopchan/wepics-server:0.1.0 docker compose up -d
+```
+
+The GHCR package is private by default. Make it public in the package settings
+so users can pull it anonymously, or have them run `docker login ghcr.io`.
+
 ## Layout
 
 | Path | Contents |
