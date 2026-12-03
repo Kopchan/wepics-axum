@@ -37,8 +37,8 @@ struct Overrides {
 #[serde(default)]
 struct ServeOverrides {
     host: Option<String>,
-    http_port: Option<u16>,
-    https_port: Option<u16>,
+    http_port: Option<u32>,
+    https_port: Option<u32>,
     bind_attempts: Option<u16>,
     public_url: Option<String>,
     tls_cert: Option<PathBuf>,
@@ -705,7 +705,7 @@ Configuration is layered (lowest to highest priority):
 The default file is data/config/config.toml and is created on first start.
 
 Options:
-  --serve-host <HOST>              Bind address (SERVE_HOST), default 0.0.0.0
+  --serve-host <IP>                Bind IP address (SERVE_HOST), default 0.0.0.0
   --serve-http-port <PORT>         HTTP port (SERVE_HTTP_PORT), default 33680
   --serve-https-port <PORT>        HTTPS port (SERVE_HTTPS_PORT), default 33643
   --serve-bind-attempts <N>        Port probes when busy (SERVE_BIND_ATTEMPTS)
@@ -888,16 +888,24 @@ fn host_setting(value: Option<String>) -> Result<String, Box<dyn Error>> {
             if host.is_empty() {
                 return Err("serve.host must not be empty; omit it to use 0.0.0.0".into());
             }
+            host.parse::<std::net::IpAddr>().map_err(|_| {
+                format!(
+                    "serve.host must be a valid IP address (for example 0.0.0.0 or ::), \
+                     got `{host}`"
+                )
+            })?;
             Ok(host.to_string())
         }
         None => Ok("0.0.0.0".to_string()),
     }
 }
 
-fn port_setting(key: &str, value: Option<u16>, default: u16) -> Result<u16, Box<dyn Error>> {
+fn port_setting(key: &str, value: Option<u32>, default: u16) -> Result<u16, Box<dyn Error>> {
     match value {
-        Some(0) => Err(format!("{key} must be between 1 and 65535").into()),
-        Some(port) => Ok(port),
+        Some(port) if port == 0 || port > u32::from(u16::MAX) => {
+            Err(format!("{key} must be between 1 and 65535").into())
+        }
+        Some(port) => Ok(port as u16),
         None => Ok(default),
     }
 }
@@ -1216,7 +1224,19 @@ mod tests {
     #[test]
     fn empty_and_zero_settings_are_rejected() {
         assert!(host_setting(Some("   ".to_string())).is_err());
+        assert!(host_setting(Some("localhost".to_string())).is_err());
+        assert_eq!(
+            host_setting(Some("127.0.0.1".to_string())).unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(host_setting(Some("::1".to_string())).unwrap(), "::1");
+
         assert!(port_setting("serve.http_port", Some(0), 1).is_err());
+        assert!(port_setting("serve.http_port", Some(70_000), 1).is_err());
+        assert_eq!(
+            port_setting("serve.http_port", Some(65_535), 1).unwrap(),
+            65_535
+        );
         assert!(positive_u16("serve.bind_attempts", Some(0), 1).is_err());
         assert!(positive_u32("preview.transcode.time", Some(0), 10).is_err());
         assert!(non_empty_path("path.data", Some(PathBuf::new())).is_err());
@@ -1264,7 +1284,7 @@ mod tests {
         let text = default_config(Path::new("data/config/config.toml"));
         let parsed: Overrides = toml::from_str(&text).unwrap();
 
-        assert_eq!(parsed.serve.http_port, Some(DEFAULT_HTTP_PORT));
+        assert_eq!(parsed.serve.http_port, Some(u32::from(DEFAULT_HTTP_PORT)));
         assert_eq!(
             parsed.preview.transcode.time,
             Some(DEFAULT_TRANSCODE_SECONDS)
