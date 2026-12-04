@@ -91,6 +91,8 @@ string_enum!(Level, default = Info, {
 string_enum!(Format, default = Text, {
     Text => "text",
     Json => "json",
+    Csv => "csv",
+    Tabbed => "tabbed",
 });
 
 string_enum!(Rotation, default = Daily, {
@@ -475,6 +477,30 @@ impl LogOverrides {
             );
         }
 
+        for (name, sink) in &sinks {
+            if sink.kind != SinkKind::File && matches!(sink.format, Format::Csv | Format::Tabbed) {
+                return Err(format!(
+                    "log.sinks.{name}.format = \"{}\" is only valid for type = \"file\"",
+                    sink.format
+                )
+                .into());
+            }
+            if sink.format == Format::Tabbed {
+                let access = modules
+                    .get("access")
+                    .is_some_and(|module| module.sinks.iter().any(|sink| sink == name));
+                let only_access = modules.iter().all(|(module, config)| {
+                    module == "access" || !config.sinks.iter().any(|sink| sink == name)
+                });
+                if !access || !only_access {
+                    return Err(format!(
+                        "log.sinks.{name}.format = \"tabbed\" is only valid for access-only sinks"
+                    )
+                    .into());
+                }
+            }
+        }
+
         Ok(LogConfig {
             level,
             format,
@@ -779,8 +805,10 @@ fn split_list(value: &str) -> Vec<String> {
 /// The `[log]` block written into a new `config.toml`.
 pub(crate) const DEFAULT_TOML: &str = r#"[log]
 level = "info"
+# text | json | csv (file only) | tabbed (access-only file sink)
 format = "text"
-# daily/hourly files get a date suffix, for example wepics.log.2026-12-04
+# daily/hourly files put the timestamp between the name and the extension,
+# for example wepics.2026-12-04.log
 rotate = "daily"
 ansi = "auto"
 on_error = "warn"
@@ -798,6 +826,7 @@ filename = "wepics.log"
 [log.sinks.access_file]
 type = "file"
 filename = "access.log"
+# format = "tabbed"   # access-only, nginx-like format
 
 [log.modules.access]
 sinks = ["access_file"]
@@ -1092,7 +1121,59 @@ file = "var/log/custom.log"
         assert_eq!("INFO".parse::<Level>().unwrap(), Level::Info);
         assert_eq!("Daily".parse::<Rotation>().unwrap(), Rotation::Daily);
         assert_eq!("OFF".parse::<Level>().unwrap(), Level::Off);
+        assert_eq!("CSV".parse::<Format>().unwrap(), Format::Csv);
+        assert_eq!("Tabbed".parse::<Format>().unwrap(), Format::Tabbed);
         assert!("verbose".parse::<Level>().is_err());
+    }
+
+    #[test]
+    fn csv_and_tabbed_are_file_only() {
+        assert!(
+            try_resolve(parse(
+                "[log.sinks.console]\ntype = \"stdout\"\nformat = \"csv\""
+            ))
+            .is_err()
+        );
+        assert!(
+            try_resolve(parse(
+                "[log.sinks.console]\ntype = \"stderr\"\nformat = \"tabbed\""
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn tabbed_requires_an_access_only_sink() {
+        let log = resolve(parse(
+            r#"
+[log]
+default = ["stderr"]
+
+[log.sinks.tab]
+type = "file"
+filename = "access.tab"
+format = "tabbed"
+
+[log.modules.access]
+sinks = ["tab"]
+"#,
+        ));
+        assert_eq!(log.sinks["tab"].format, Format::Tabbed);
+
+        assert!(
+            try_resolve(parse(
+                r#"
+[log]
+default = ["tab"]
+
+[log.sinks.tab]
+type = "file"
+filename = "all.tab"
+format = "tabbed"
+"#
+            ))
+            .is_err()
+        );
     }
 
     #[test]

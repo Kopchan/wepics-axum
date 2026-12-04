@@ -30,9 +30,14 @@ fn json_sink_writes_structured_events() {
     drop(guards);
 
     let text = fs::read_to_string(&path).unwrap();
-    let value: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    let line = text
+        .lines()
+        .rfind(|line| line.starts_with('{'))
+        .expect("one JSON event");
+    let value: serde_json::Value = serde_json::from_str(line).unwrap();
 
     assert_eq!(value["fields"]["message"], "json-event");
     assert_eq!(value["fields"]["answer"], 42);
-    assert_eq!(value["target"], "wepics_server::indexer");
+    assert_eq!(value["target"], "indexer");
+    assert!(text.contains("server started"));
 }

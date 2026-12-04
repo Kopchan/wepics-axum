@@ -10,20 +10,24 @@
 //! ```
 //!
 //! `Off` on either side disables the event. File sinks are written through
-//! `tracing-appender`, so the configured `daily`/`hourly` rotation works without
-//! blocking the async runtime.
+//! `tracing-appender`'s non-blocking worker; rotation uses local dates so the
+//! file name matches the local timestamps inside it. Every file gets a startup
+//! marker, and CSV files get their header before the first row.
 
 pub mod access;
 
+mod format;
+
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::io::IsTerminal;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chrono::Local;
 use tracing::Metadata;
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
-use tracing_appender::rolling::{RollingFileAppender, Rotation as AppRotation};
 use tracing_subscriber::Registry;
 use tracing_subscriber::filter::{LevelFilter, filter_fn};
 use tracing_subscriber::fmt;
@@ -31,6 +35,7 @@ use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::config::log::{Ansi, Format, Level, LogConfig, OnError, Rotation, SinkConfig, SinkKind};
+use format::{ACCESS_CSV_HEADER, EventFormatter, GENERAL_CSV_HEADER, format_timestamp};
 
 type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync>;
 
@@ -59,6 +64,7 @@ pub fn init(cfg: &LogConfig) -> Result<LogGuards, Box<dyn Error>> {
         used.extend(module.sinks.iter().cloned());
     }
 
+    let started = format_timestamp();
     let mut attempted = false;
     let mut failures = Vec::new();
 
@@ -71,20 +77,58 @@ pub fn init(cfg: &LogConfig) -> Result<LogGuards, Box<dyn Error>> {
             continue;
         }
         attempted = true;
+        let access_only = sink_is_access_only(cfg, &name);
 
         match sink.kind {
             SinkKind::Stderr => {
+                write_stream_marker(
+                    &mut std::io::stderr(),
+                    &name,
+                    sink,
+                    &started,
+                    cfg.on_error,
+                    &mut failures,
+                )?;
                 let ansi = ansi_enabled(sink, std::io::stderr().is_terminal());
-                layers.push(build_layer(std::io::stderr, &name, sink, ansi, &shared));
+                layers.push(build_layer(
+                    std::io::stderr,
+                    &name,
+                    sink,
+                    ansi,
+                    access_only,
+                    &shared,
+                ));
             }
             SinkKind::Stdout => {
+                write_stream_marker(
+                    &mut std::io::stdout(),
+                    &name,
+                    sink,
+                    &started,
+                    cfg.on_error,
+                    &mut failures,
+                )?;
                 let ansi = ansi_enabled(sink, std::io::stdout().is_terminal());
-                layers.push(build_layer(std::io::stdout, &name, sink, ansi, &shared));
+                layers.push(build_layer(
+                    std::io::stdout,
+                    &name,
+                    sink,
+                    ansi,
+                    access_only,
+                    &shared,
+                ));
             }
-            SinkKind::File => match file_writer(sink) {
+            SinkKind::File => match file_writer(sink, access_only, &started) {
                 Ok((writer, guard)) => {
                     workers.push(guard);
-                    layers.push(build_layer(writer, &name, sink, false, &shared));
+                    layers.push(build_layer(
+                        writer,
+                        &name,
+                        sink,
+                        false,
+                        access_only,
+                        &shared,
+                    ));
                 }
                 Err(err) => {
                     let message = format!("log sink `{name}` is unavailable: {err}");
@@ -105,9 +149,11 @@ pub fn init(cfg: &LogConfig) -> Result<LogGuards, Box<dyn Error>> {
         eprintln!("warning: no log sink is available; falling back to stderr at warn level");
         let layer = fmt::layer()
             .with_writer(std::io::stderr)
-            .with_ansi(stderr_ansi())
-            .with_target(true)
-            .with_timer(fmt::time::ChronoUtc::rfc_3339())
+            .event_format(EventFormatter {
+                format: Format::Text,
+                ansi: stderr_ansi(),
+                access_only: false,
+            })
             .with_filter(LevelFilter::WARN);
         layers.push(Box::new(layer));
     }
@@ -125,6 +171,7 @@ fn build_layer<W>(
     name: &str,
     sink: &SinkConfig,
     ansi: bool,
+    access_only: bool,
     config: &Arc<LogConfig>,
 ) -> BoxedLayer
 where
@@ -144,28 +191,23 @@ where
         allows(event_level(metadata.level()), route.level, sink_level)
     };
 
-    match sink.format {
-        Format::Text => Box::new(
-            fmt::layer()
-                .with_writer(writer)
-                .with_ansi(ansi)
-                .with_target(true)
-                .with_timer(fmt::time::ChronoUtc::rfc_3339())
-                .with_filter(filter_fn(filter)),
-        ),
-        Format::Json => Box::new(
-            fmt::layer()
-                .json()
-                .with_writer(writer)
-                .with_ansi(ansi)
-                .with_target(true)
-                .with_timer(fmt::time::ChronoUtc::rfc_3339())
-                .with_filter(filter_fn(filter)),
-        ),
-    }
+    Box::new(
+        fmt::layer()
+            .with_writer(writer)
+            .event_format(EventFormatter {
+                format: sink.format,
+                ansi,
+                access_only,
+            })
+            .with_filter(filter_fn(filter)),
+    )
 }
 
-fn file_writer(sink: &SinkConfig) -> Result<(NonBlocking, WorkerGuard), Box<dyn Error>> {
+fn file_writer(
+    sink: &SinkConfig,
+    access_only: bool,
+    started: &str,
+) -> Result<(NonBlocking, WorkerGuard), Box<dyn Error>> {
     let path = sink
         .path
         .as_deref()
@@ -182,18 +224,194 @@ fn file_writer(sink: &SinkConfig) -> Result<(NonBlocking, WorkerGuard), Box<dyn 
     std::fs::create_dir_all(directory)
         .map_err(|err| format!("cannot create `{}`: {err}", directory.display()))?;
 
-    let rotation = match sink.rotate {
-        Rotation::Never => AppRotation::NEVER,
-        Rotation::Hourly => AppRotation::HOURLY,
-        Rotation::Daily => AppRotation::DAILY,
+    let (prefix, suffix) = split_filename(filename);
+    let header = if sink.format == Format::Csv {
+        Some(if access_only {
+            ACCESS_CSV_HEADER
+        } else {
+            GENERAL_CSV_HEADER
+        })
+    } else {
+        None
     };
-    let appender = RollingFileAppender::builder()
-        .rotation(rotation)
-        .filename_prefix(filename)
-        .build(directory)
-        .map_err(|err| format!("cannot open `{}`: {err}", path.display()))?;
 
-    Ok(tracing_appender::non_blocking(appender))
+    let mut writer = LocalFileWriter::new(
+        directory.to_path_buf(),
+        prefix.to_string(),
+        suffix.map(str::to_string),
+        sink.rotate,
+        header,
+    );
+    write_startup_marker(&mut writer, sink.format, started).map_err(|err| {
+        format!(
+            "cannot write the startup marker to `{}`: {err}",
+            path.display()
+        )
+    })?;
+
+    Ok(tracing_appender::non_blocking(writer))
+}
+
+/// Appends to a file that rotates on local-time day/hour boundaries.
+///
+/// `tracing-appender` rotates in UTC; the log timestamps here use the local
+/// offset, so the file name must follow local time as well. The writer is used
+/// by `tracing-appender`'s non-blocking worker, so it only sees one thread.
+struct LocalFileWriter {
+    directory: PathBuf,
+    prefix: String,
+    suffix: Option<String>,
+    rotation: Rotation,
+    header: Option<&'static str>,
+    period: String,
+    file: Option<BufWriter<File>>,
+}
+
+impl LocalFileWriter {
+    fn new(
+        directory: PathBuf,
+        prefix: String,
+        suffix: Option<String>,
+        rotation: Rotation,
+        header: Option<&'static str>,
+    ) -> Self {
+        Self {
+            directory,
+            prefix,
+            suffix,
+            rotation,
+            header,
+            period: String::new(),
+            file: None,
+        }
+    }
+
+    fn open_for(&mut self, period: &str) -> std::io::Result<()> {
+        let current =
+            self.file.is_some() && (self.rotation == Rotation::Never || period == self.period);
+        if current {
+            return Ok(());
+        }
+
+        self.flush()?;
+
+        let name = local_file_name(&self.prefix, period, self.suffix.as_deref(), self.rotation);
+        let path = self.directory.join(name);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = BufWriter::new(file);
+
+        if let Some(header) = self.header
+            && file.get_ref().metadata()?.len() == 0
+        {
+            file.write_all(header.as_bytes())?;
+        }
+
+        self.file = Some(file);
+        self.period = period.to_string();
+        Ok(())
+    }
+}
+
+impl Write for LocalFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let period = local_period(self.rotation);
+        self.open_for(&period)?;
+        self.file
+            .as_mut()
+            .expect("file is open after open_for")
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn write_startup_marker<W: Write>(
+    writer: &mut W,
+    format: Format,
+    started: &str,
+) -> std::io::Result<()> {
+    match format {
+        Format::Text => writeln!(writer, "{started}  INFO server: server started"),
+        Format::Json => {
+            let object = serde_json::json!({
+                "timestamp": started,
+                "level": "INFO",
+                "module": "server",
+                "target": "server",
+                "fields": {"message": "server started"}
+            });
+            writeln!(writer, "{object}")
+        }
+        Format::Csv | Format::Tabbed => {
+            writeln!(writer, "# wepics-server started {started}")
+        }
+    }
+}
+
+fn write_stream_marker<W: Write>(
+    writer: &mut W,
+    name: &str,
+    sink: &SinkConfig,
+    started: &str,
+    on_error: OnError,
+    failures: &mut Vec<String>,
+) -> Result<(), Box<dyn Error>> {
+    if let Err(err) = write_startup_marker(writer, sink.format, started) {
+        let message = format!("log sink `{name}` startup marker failed: {err}");
+        if on_error == OnError::Fail {
+            return Err(message.into());
+        }
+        failures.push(message);
+    }
+    Ok(())
+}
+
+fn split_filename(filename: &str) -> (&str, Option<&str>) {
+    match filename.rsplit_once('.') {
+        Some((prefix, suffix)) if !prefix.is_empty() && !suffix.is_empty() => {
+            (prefix, Some(suffix))
+        }
+        _ => (filename, None),
+    }
+}
+
+fn local_period(rotation: Rotation) -> String {
+    match rotation {
+        Rotation::Never => String::new(),
+        Rotation::Hourly => Local::now().format("%Y-%m-%d-%H").to_string(),
+        Rotation::Daily => Local::now().format("%Y-%m-%d").to_string(),
+    }
+}
+
+fn local_file_name(prefix: &str, period: &str, suffix: Option<&str>, rotation: Rotation) -> String {
+    let base = if rotation == Rotation::Never {
+        prefix.to_string()
+    } else {
+        format!("{prefix}.{period}")
+    };
+
+    match suffix {
+        Some(suffix) => format!("{base}.{suffix}"),
+        None => base,
+    }
+}
+
+fn sink_is_access_only(cfg: &LogConfig, name: &str) -> bool {
+    let mut access = false;
+    for (module, config) in &cfg.modules {
+        if config.sinks.iter().any(|sink| sink == name) {
+            if module != "access" {
+                return false;
+            }
+            access = true;
+        }
+    }
+    access
 }
 
 fn allows(event: Level, module: Level, sink: Level) -> bool {
@@ -239,6 +457,9 @@ pub fn module_for_target(target: &str) -> &'static str {
         ("wepics_server::access", "access"),
         ("wepics_server::controllers::v1::thumb", "thumbnail"),
         ("wepics_server::controllers::v1::transc", "transcode"),
+        ("wepics_server::http", "http"),
+        ("wepics_server::db", "db"),
+        ("wepics_server::core", "core"),
         ("wepics_server::controllers", "http"),
         ("wepics_server::routes", "http"),
         ("wepics_server::layers::static_cache", "storage"),
@@ -360,5 +581,85 @@ mod tests {
         assert_eq!(redact_query("sign=a&sign=b"), "sign=***&sign=***");
         assert_eq!(redact_query("token=keep"), "token=keep");
         assert_eq!(redact_query(""), "");
+    }
+
+    #[test]
+    fn log_file_name_time_sits_between_name_and_extension() {
+        assert_eq!(split_filename("wepics.log"), ("wepics", Some("log")));
+        assert_eq!(split_filename("app.json.log"), ("app.json", Some("log")));
+        assert_eq!(split_filename("wepics"), ("wepics", None));
+        assert_eq!(
+            local_file_name("wepics", "2026-12-04", Some("log"), Rotation::Daily),
+            "wepics.2026-12-04.log"
+        );
+        assert_eq!(
+            local_file_name("wepics", "", Some("log"), Rotation::Never),
+            "wepics.log"
+        );
+    }
+
+    #[test]
+    fn csv_header_is_written_once_for_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.csv");
+        let mut writer = LocalFileWriter::new(
+            dir.path().to_path_buf(),
+            "app".to_string(),
+            Some("csv".to_string()),
+            Rotation::Never,
+            Some("header\n"),
+        );
+
+        writer.write_all(b"row\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "header\nrow\n");
+    }
+
+    #[test]
+    fn startup_markers_match_the_sink_format() {
+        let started = "2026-12-04 13:49:25.352 +0700";
+
+        let mut text = Vec::new();
+        write_startup_marker(&mut text, Format::Text, started).unwrap();
+        assert!(
+            String::from_utf8(text)
+                .unwrap()
+                .contains("INFO server: server started")
+        );
+
+        let mut json = Vec::new();
+        write_startup_marker(&mut json, Format::Json, started).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["fields"]["message"], "server started");
+        assert_eq!(value["timestamp"], started);
+
+        for format in [Format::Csv, Format::Tabbed] {
+            let mut bytes = Vec::new();
+            write_startup_marker(&mut bytes, format, started).unwrap();
+            assert!(
+                String::from_utf8(bytes)
+                    .unwrap()
+                    .starts_with("# wepics-server started")
+            );
+        }
+    }
+
+    #[test]
+    fn csv_header_is_not_repeated_for_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.csv");
+        std::fs::write(&path, b"old\n").unwrap();
+
+        let mut writer = LocalFileWriter::new(
+            dir.path().to_path_buf(),
+            "app".to_string(),
+            Some("csv".to_string()),
+            Rotation::Never,
+            Some("header\n"),
+        );
+
+        writer.write_all(b"row\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\nrow\n");
     }
 }
