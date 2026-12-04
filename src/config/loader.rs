@@ -1263,6 +1263,12 @@ mod tests {
         let text = default_config(Path::new("config.toml"));
         assert!(text.contains("[log]"));
         assert!(text.contains("[log.sinks.stderr]"));
+        assert!(
+            text.contains(
+                "Modules: core, http, access, db, indexer, thumbnail, transcode, storage"
+            )
+        );
+        assert!(text.contains("format = \"tabbed\""));
 
         let overrides: Overrides = toml::from_str(&text).unwrap();
         let config = overrides
@@ -1277,6 +1283,10 @@ mod tests {
         assert_eq!(
             config.log.modules["access"].sinks,
             vec!["access_file".to_string()]
+        );
+        assert_eq!(
+            config.log.sinks["access_file"].format,
+            crate::config::log::Format::Tabbed
         );
     }
 

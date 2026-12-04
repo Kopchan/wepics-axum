@@ -245,6 +245,7 @@ impl LogOverrides {
             "access_file".to_string(),
             SinkOverrides {
                 kind: Some(SinkKind::File),
+                format: Some(Format::Tabbed),
                 filename: Some("access.log".to_string()),
                 ..SinkOverrides::default()
             },
@@ -486,6 +487,13 @@ impl LogOverrides {
                 .into());
             }
             if sink.format == Format::Tabbed {
+                let used = modules
+                    .values()
+                    .any(|module| module.sinks.iter().any(|sink| sink == name));
+                if !used {
+                    continue;
+                }
+
                 let access = modules
                     .get("access")
                     .is_some_and(|module| module.sinks.iter().any(|sink| sink == name));
@@ -813,6 +821,11 @@ rotate = "daily"
 ansi = "auto"
 on_error = "warn"
 default = ["stderr", "app_file"]
+# Modules: core, http, access, db, indexer, thumbnail, transcode, storage.
+# `preview` is an alias for thumbnail + transcode. `access` defaults to
+# access_file; other modules use `default`. Example:
+# [log.modules.indexer]
+# level = "debug"
 
 [log.sinks.stderr]
 type = "stderr"
@@ -826,7 +839,7 @@ filename = "wepics.log"
 [log.sinks.access_file]
 type = "file"
 filename = "access.log"
-# format = "tabbed"   # access-only, nginx-like format
+format = "tabbed"
 
 [log.modules.access]
 sinks = ["access_file"]
@@ -894,6 +907,7 @@ mod tests {
         assert_eq!(app.rotate, Rotation::Daily);
         assert_eq!(app.ansi, Ansi::Never);
 
+        assert_eq!(log.sinks["access_file"].format, Format::Tabbed);
         assert_eq!(log.modules["access"].sinks, names(&["access_file"]));
         assert_eq!(log.modules["core"].sinks, names(&["stderr", "app_file"]));
     }
