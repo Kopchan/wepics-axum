@@ -70,7 +70,7 @@ impl IntoResponse for AppError {
             AppError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             AppError::NotImplemented(message) => (StatusCode::NOT_IMPLEMENTED, message),
             AppError::Internal(message) => {
-                eprintln!("ERR: internal error: {message}");
+                tracing::error!("internal error: {message}");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".to_string(),
@@ -78,14 +78,14 @@ impl IntoResponse for AppError {
             }
             // Internal details stay in logs, not in the response.
             AppError::Database(err) => {
-                eprintln!("ERR: database error: {err}");
+                tracing::error!("database error: {err}");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".to_string(),
                 )
             }
             AppError::Io(err) => {
-                eprintln!("ERR: io error: {err}");
+                tracing::error!("io error: {err}");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".to_string(),

@@ -293,7 +293,7 @@ impl Report<'_> {
             &mut rows,
             "images",
             &support.images,
-            "self by imagesize",
+            "self:imagesize",
             |extension| tools.imagesize(extension),
         );
         push_list_missing(
@@ -319,7 +319,7 @@ impl Report<'_> {
             &mut rows,
             "audios",
             &support.audio,
-            "self by lofty",
+            "self:lofty",
             |extension| tools.lofty(extension),
         );
 
@@ -367,7 +367,7 @@ impl Report<'_> {
                 } else {
                     Vec::new()
                 },
-                note: Some(Note::Gray("self by mp4parse,matroska".to_string())),
+                note: Some(Note::Gray("self:mp4parse,matroska".to_string())),
                 extra: (caps.ffprobe && !extra.is_empty())
                     .then(|| Note::Gray("ffprobe".to_string())),
             });
@@ -428,9 +428,9 @@ impl Report<'_> {
             "audios",
             &support.audio,
             if caps.vips {
-                "self by lofty, libvips"
+                "self:lofty, libvips"
             } else {
-                "self by lofty"
+                "self:lofty"
             },
             |extension| caps.vips && tools.lofty(extension),
             if caps.vips { &[] } else { &["libvips"] },
@@ -982,9 +982,9 @@ mod tests {
             previous = position;
         }
 
-        assert!(text.contains("self by imagesize"));
-        assert!(text.contains("self by lofty"));
-        assert!(text.contains("self by mp4parse,matroska"));
+        assert!(text.contains("self:imagesize"));
+        assert!(text.contains("self:lofty"));
+        assert!(text.contains("self:mp4parse,matroska"));
         assert!(text.contains("+[ffprobe]"));
         assert!(text.contains("webp[Q90]"));
         assert!(text.contains("first 10 sec, 30 fps"));
@@ -1086,7 +1086,7 @@ mod tests {
             .join("\n");
 
         assert!(text.contains(
-            "mp4,m4v,mkv,mov,webm-avi,mpg,mpeg [self by mp4parse,matroska] -[ffprobe missing]"
+            "mp4,m4v,mkv,mov,webm-avi,mpg,mpeg [self:mp4parse,matroska] -[ffprobe missing]"
         ));
         assert!(!text.contains("+[ffprobe]"));
     }

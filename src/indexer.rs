@@ -156,7 +156,7 @@ pub fn start(state: &AppState, album: &Album, options: IndexOptions) -> SyncStar
         match result {
             Ok(()) => progress.finish(&album, IndexPhase::Done, None),
             Err(err) => {
-                eprintln!("ERR: sync of album `{}` failed: {err}", album.hash);
+                tracing::error!("sync of album `{}` failed: {err}", album.hash);
                 progress.finish(&album, IndexPhase::Error, Some(err.to_string()));
             }
         }
@@ -403,7 +403,7 @@ async fn sync_one(
         let metadata = match tokio::fs::metadata(&entry.path).await {
             Ok(metadata) => metadata,
             Err(err) => {
-                eprintln!("ERR: skipping `{}`: {err}", entry.path.display());
+                tracing::warn!("skipping `{}`: {err}", entry.path.display());
                 progress.file_done();
                 continue;
             }
@@ -447,7 +447,7 @@ async fn sync_one(
                     {
                         Ok(Some(probed)) => probed,
                         Ok(None) => {
-                            eprintln!(
+                            tracing::warn!(
                                 "skipping `{}`: no readable video/animation stream",
                                 entry.path.display()
                             );
@@ -455,7 +455,7 @@ async fn sync_one(
                             continue;
                         }
                         Err(err) => {
-                            eprintln!("ERR: skipping `{}`: {err}", entry.path.display());
+                            tracing::warn!("skipping `{}`: {err}", entry.path.display());
                             progress.file_done();
                             continue;
                         }
@@ -776,7 +776,7 @@ async fn sync_subtree(
         let canonical = match tokio::fs::canonicalize(&child_dir).await {
             Ok(path) => path,
             Err(err) => {
-                eprintln!("ERR: skipping child `{}`: {err}", child_dir.display());
+                tracing::warn!("skipping child `{}`: {err}", child_dir.display());
                 continue;
             }
         };
@@ -846,7 +846,7 @@ async fn count_tree(
             let metadata = match tokio::fs::metadata(&path).await {
                 Ok(metadata) => metadata,
                 Err(err) => {
-                    eprintln!("ERR: skipping `{}`: {err}", path.display());
+                    tracing::warn!("skipping `{}`: {err}", path.display());
                     continue;
                 }
             };
@@ -855,7 +855,7 @@ async fn count_tree(
                 let canonical = match tokio::fs::canonicalize(&path).await {
                     Ok(path) => path,
                     Err(err) => {
-                        eprintln!("ERR: skipping `{}`: {err}", path.display());
+                        tracing::warn!("skipping `{}`: {err}", path.display());
                         continue;
                     }
                 };
@@ -1118,8 +1118,8 @@ async fn classify_entries(
     for entry in entries {
         let path = entry.path();
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            eprintln!(
-                "ERR: skipping non-UTF-8 file name in `{}`",
+            tracing::warn!(
+                "skipping non-UTF-8 file name in `{}`",
                 entry.path().display()
             );
             continue;
@@ -1131,7 +1131,7 @@ async fn classify_entries(
         let file_type = match entry.file_type().await {
             Ok(file_type) => file_type,
             Err(err) => {
-                eprintln!("ERR: skipping `{}`: {err}", path.display());
+                tracing::warn!("skipping `{}`: {err}", path.display());
                 continue;
             }
         };
@@ -1142,7 +1142,7 @@ async fn classify_entries(
             match tokio::fs::metadata(&path).await {
                 Ok(metadata) => Some(metadata),
                 Err(err) => {
-                    eprintln!("ERR: skipping `{}`: {err}", path.display());
+                    tracing::warn!("skipping `{}`: {err}", path.display());
                     continue;
                 }
             }
@@ -1191,7 +1191,7 @@ async fn classify_path(path: &Path, support: &MediaSupport) -> Option<MediaType>
         return support.classify_extension(extension);
     }
 
-    let display = path.display().to_string();
+    let label = path.display().to_string();
     let path = path.to_path_buf();
     let extension = extension.to_ascii_lowercase();
     let support = support.clone();
@@ -1199,7 +1199,7 @@ async fn classify_path(path: &Path, support: &MediaSupport) -> Option<MediaType>
     tokio::task::spawn_blocking(move || classify_content(&path, &extension, &support))
         .await
         .unwrap_or_else(|err| {
-            eprintln!("ERR: cannot classify `{display}`: {err}");
+            tracing::warn!("cannot classify `{}`: {err}", label);
             None
         })
 }

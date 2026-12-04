@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use wepics_server::config::{self, AppConfig};
 use wepics_server::layers;
+use wepics_server::logging;
 use wepics_server::routes;
 use wepics_server::state::AppState;
 
@@ -11,6 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // single-threaded. `AppConfig::load` merges config.toml, the environment
     // and the command line, in that order.
     let cfg = Arc::new(AppConfig::load()?);
+    let _log_guards = logging::init(&cfg.log)?;
     config::vips::configure_prefix(cfg.tools.vips_home.as_deref());
 
     tokio::runtime::Builder::new_multi_thread()

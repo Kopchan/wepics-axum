@@ -179,11 +179,11 @@ impl StaticCompressionCache {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
-                    eprintln!("ERR: static cache: {}: {err}", destination.display());
+                    tracing::warn!("static cache: {}: {err}", destination.display());
                     return None;
                 }
                 Err(err) => {
-                    eprintln!("ERR: static cache: {}: {err}", destination.display());
+                    tracing::warn!("static cache: {}: {err}", destination.display());
                     return None;
                 }
             }
@@ -224,8 +224,8 @@ fn walk_and_compress(public_dir: &Path, compressed_dir: &Path) -> std::io::Resul
     std::fs::create_dir_all(compressed_dir)?;
 
     if !public_dir.is_dir() {
-        eprintln!(
-            "INFO: static cache: {} is missing, nothing to precompress",
+        tracing::info!(
+            "static cache: {} is missing, nothing to precompress",
             public_dir.display()
         );
         return Ok(0);
@@ -238,7 +238,7 @@ fn walk_and_compress(public_dir: &Path, compressed_dir: &Path) -> std::io::Resul
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
-                eprintln!("ERR: static cache: {}: {err}", dir.display());
+                tracing::warn!("static cache: {}: {err}", dir.display());
                 continue;
             }
         };
@@ -247,7 +247,7 @@ fn walk_and_compress(public_dir: &Path, compressed_dir: &Path) -> std::io::Resul
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
-                    eprintln!("ERR: static cache: {}: {err}", dir.display());
+                    tracing::warn!("static cache: {}: {err}", dir.display());
                     continue;
                 }
             };
@@ -255,7 +255,7 @@ fn walk_and_compress(public_dir: &Path, compressed_dir: &Path) -> std::io::Resul
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(err) => {
-                    eprintln!("ERR: static cache: {}: {err}", path.display());
+                    tracing::warn!("static cache: {}: {err}", path.display());
                     continue;
                 }
             };
@@ -292,7 +292,7 @@ fn walk_and_compress(public_dir: &Path, compressed_dir: &Path) -> std::io::Resul
                 }
                 match compress_to_file(&path, &destination, encoding) {
                     Ok(()) => written += 1,
-                    Err(err) => eprintln!("ERR: static cache: {}: {err}", path.display()),
+                    Err(err) => tracing::warn!("static cache: {}: {err}", path.display()),
                 }
             }
         }

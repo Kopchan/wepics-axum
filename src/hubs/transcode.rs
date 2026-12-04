@@ -315,7 +315,7 @@ async fn run_transcode_job<F>(
             let _ = stderr.read_to_string(&mut text).await;
             let text = text.trim();
             if !text.is_empty() {
-                eprintln!("transcode: {text}");
+                tracing::warn!("transcode: {text}");
             }
         });
     }
@@ -367,7 +367,7 @@ async fn run_transcode_job<F>(
     if let Err(err) = fs::rename(&tmp_path, &final_path).await {
         // Every byte is already in the buffer, so a cache failure must not turn
         // a playable clip into an error for current viewers.
-        eprintln!("transcode: cannot cache {}: {err}", final_path.display());
+        tracing::error!("transcode: cannot cache {}: {err}", final_path.display());
         let _ = fs::remove_file(&tmp_path).await;
     }
 

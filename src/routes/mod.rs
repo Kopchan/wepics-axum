@@ -86,5 +86,6 @@ pub fn app(state: AppState) -> Router {
         // Text responses (JS/CSS/JSON/HTML) are compressed; images, media
         // ranges and SSE are skipped by the default predicate.
         .layer(CompressionLayer::new())
+        .layer(middleware::from_fn(crate::logging::access::access_log))
         .with_state(state)
 }
