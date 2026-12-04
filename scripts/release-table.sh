@@ -91,7 +91,11 @@ done
 
 cell() {
   local file="$tmp/$1"
-  [[ -s "$file" ]] || return 0
+  if [[ ! -s "$file" ]]; then
+    # macOS is Apple Silicon only; show an explicit gap in the x64 row.
+    [[ "$1" == "x64_macos" ]] && printf '&mdash;'
+    return 0
+  fi
   sort -n -t'|' -k1 "$file" | cut -d'|' -f2- | awk 'NR > 1 { printf "<br>" } { printf "%s", $0 }'
 }
 

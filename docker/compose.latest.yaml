@@ -1,0 +1,41 @@
+# Wepics Server - run the latest published image, no local build.
+#
+# This is the compose file linked from README.md. It always pulls
+# ghcr.io/kopchan/wepics-server:latest.
+#
+#   docker compose -f docker/compose.latest.yaml up -d
+#
+# For a reproducible release, use compose.wepics-server_<version>.yaml from the
+# GitHub release page; that file pins the image to the exact version.
+#
+# If the GHCR package is private, log in first: docker login ghcr.io
+name: wepics-server
+
+services:
+  wepics:
+    image: ghcr.io/kopchan/wepics-server:latest
+    container_name: wepics-server
+    restart: unless-stopped
+    init: true
+
+    ports:
+      - "33680:80"
+      - "33643:443"
+
+    # Let the unprivileged `wepics` user bind :80/:443 inside the container.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+
+    volumes:
+      # SQLite database, cache and generated TLS certificate. Back this up.
+      - wepics-data:/data
+      # Media library. Put files here, or point it at an existing folder.
+      - ./media:/media
+
+    # Override configuration with the same environment variables as the image:
+    # environment:
+    #   SERVE_PUBLIC_URL: https://gallery.example.com
+    #   PREVIEW_TRANSCODE_ENCODER: libx264
+
+volumes:
+  wepics-data:

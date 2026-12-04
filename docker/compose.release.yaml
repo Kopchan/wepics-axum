@@ -1,9 +1,12 @@
-# Wepics Server — run the published image, no local build.
+# Wepics Server - run the pinned release image, no local build.
 #
 # Each release publishes this file as compose.wepics-server_<version>.yaml with
 # the image pinned to that release:
 #
 #   docker compose -f compose.wepics-server_0.1.1.yaml up -d
+#
+# For the latest image, use docker/compose.latest.yaml from the repository; it
+# is the compose file linked from README.md and always pulls `latest`.
 #
 # Run a different tag by overriding WEPICS_IMAGE:
 #
