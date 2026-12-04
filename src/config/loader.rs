@@ -13,6 +13,7 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 
+use super::log::{self, LogOverrides};
 use super::support::MediaSupport;
 use super::{
     AppConfig, CacheConfig, DEFAULT_BIND_ATTEMPTS, DEFAULT_CONFIG_FILE, DEFAULT_DATA_DIR,
@@ -31,6 +32,7 @@ struct Overrides {
     preview: PreviewOverrides,
     tools: ToolsOverrides,
     cache: CacheOverrides,
+    log: LogOverrides,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -109,6 +111,7 @@ impl Overrides {
         self.preview.overlay(higher.preview);
         self.tools.overlay(higher.tools);
         self.cache.overlay(higher.cache);
+        self.log.overlay(higher.log);
     }
 
     fn resolve(self, base: &Path, config_path: PathBuf) -> Result<AppConfig, Box<dyn Error>> {
@@ -181,6 +184,8 @@ impl Overrides {
             )?
             .as_deref(),
         );
+
+        let log = self.log.resolve(base, &data)?;
 
         Ok(AppConfig {
             serve: ServeConfig {
@@ -258,6 +263,7 @@ impl Overrides {
                         .unwrap_or(DEFAULT_STATIC_RECHECK_MS),
                 ),
             },
+            log,
         })
     }
 }
@@ -462,7 +468,8 @@ time = {transcode_time}
 
 [cache]
 static_recheck_ms = {static_recheck}
-"#,
+
+{log}"#,
         config = path.display(),
         data = toml_string(DEFAULT_DATA_DIR),
         public = toml_string(DEFAULT_PUBLIC_DIR),
@@ -478,6 +485,7 @@ static_recheck_ms = {static_recheck}
         sizes = size_array(DEFAULT_PREVIEW_SIZES),
         transcode_time = DEFAULT_TRANSCODE_SECONDS,
         static_recheck = DEFAULT_STATIC_RECHECK_MS,
+        log = log::DEFAULT_TOML,
     )
 }
 
@@ -543,6 +551,7 @@ fn env_overrides() -> Result<Overrides, Box<dyn Error>> {
         cache: CacheOverrides {
             static_recheck_ms: env_number("CACHE_STATIC_RECHECK_MS")?,
         },
+        log: log::env_overrides()?,
     })
 }
 
@@ -689,6 +698,30 @@ fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
                 overrides.cache.static_recheck_ms =
                     Some(cli_number(&mut index, &args, flag, inline)?)
             }
+            "--log-level" => {
+                overrides.log.level = Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--log-format" => {
+                overrides.log.format = Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--log-rotate" => {
+                overrides.log.rotate = Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--log-ansi" => overrides.log.ansi = Some(cli_number(&mut index, &args, flag, inline)?),
+            "--log-on-error" => {
+                overrides.log.on_error = Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--log-default" => {
+                overrides.log.default = Some(cli_list(&mut index, &args, flag, inline)?)
+            }
+            "--log-sink" => {
+                let value = cli_string(&mut index, &args, flag, inline)?;
+                log::apply_cli_sink(&mut overrides.log, &value)?;
+            }
+            "--log-module" => {
+                let value = cli_string(&mut index, &args, flag, inline)?;
+                log::apply_cli_module(&mut overrides.log, &value)?;
+            }
             _ => return Err(format!("unknown option `{flag}`; use --help").into()),
         }
     }
@@ -745,6 +778,18 @@ Options:
   --tools-disabled <LIST>          Force tools off (TOOLS_DISABLED)
 
   --cache-static-recheck-ms <MS>   CACHE_STATIC_RECHECK_MS
+
+  --log-level <LEVEL>              off|error|warn|info|debug|trace (LOG_LEVEL)
+  --log-format <FORMAT>            text|json (LOG_FORMAT)
+  --log-rotate <WHEN>              never|hourly|daily (LOG_ROTATE)
+  --log-ansi <WHEN>                auto|always|never (LOG_ANSI)
+  --log-on-error <MODE>            warn|fail (LOG_ON_ERROR)
+  --log-default <LIST>             Default sinks (LOG_DEFAULT)
+  --log-sink <NAME>.<FIELD>=<V>    Sink override (LOG_SINK__NAME__FIELD)
+  --log-module <NAME>.<FIELD>=<V>  Module override (LOG_MODULE__NAME__FIELD)
+
+  Sink fields: type, level, format, rotate, ansi, file, filename.
+  Module fields: level, sinks.
 
   -h, --help                       Show this help
   -V, --version                    Show the version
@@ -1146,7 +1191,7 @@ fn base_dir() -> PathBuf {
     PathBuf::new()
 }
 
-fn resolve_path(base: &Path, path: PathBuf) -> PathBuf {
+pub(super) fn resolve_path(base: &Path, path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
     } else {
@@ -1211,6 +1256,28 @@ mod tests {
         assert_eq!(config.serve.host, "127.0.0.1");
         assert_eq!(config.preview.sizes, vec![100]);
         assert_eq!(config.preview.transcode.seconds, 20);
+    }
+
+    #[test]
+    fn generated_config_parses_with_logging_defaults() {
+        let text = default_config(Path::new("config.toml"));
+        assert!(text.contains("[log]"));
+        assert!(text.contains("[log.sinks.stderr]"));
+
+        let overrides: Overrides = toml::from_str(&text).unwrap();
+        let config = overrides
+            .resolve(Path::new(""), PathBuf::from("config.toml"))
+            .unwrap();
+
+        assert_eq!(config.log.level, crate::config::log::Level::Info);
+        assert_eq!(
+            config.log.default,
+            vec!["stderr".to_string(), "app_file".to_string()]
+        );
+        assert_eq!(
+            config.log.modules["access"].sinks,
+            vec!["access_file".to_string()]
+        );
     }
 
     #[test]

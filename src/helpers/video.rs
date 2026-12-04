@@ -133,13 +133,13 @@ impl VideoEncoder {
 
             match Self::from_name(value) {
                 Some(encoder) if encoder.probe(ffmpeg) => return Some(encoder),
-                Some(encoder) => eprintln!(
-                    "Warning:  preview.transcode.encoder={value} ({}) is not usable on this machine; \
+                Some(encoder) => tracing::warn!(
+                    "preview.transcode.encoder={value} ({}) is not usable on this machine; \
                      falling back to auto-detection",
                     encoder.name()
                 ),
-                None => eprintln!(
-                    "Warning:  ignoring unknown preview.transcode.encoder `{value}`; falling back to \
+                None => tracing::warn!(
+                    "ignoring unknown preview.transcode.encoder `{value}`; falling back to \
                      auto-detection"
                 ),
             }

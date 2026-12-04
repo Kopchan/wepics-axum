@@ -6,6 +6,7 @@ pub mod helpers;
 pub mod hubs;
 pub mod indexer;
 pub mod layers;
+pub mod logging;
 pub mod models;
 pub mod resolvers;
 pub mod routes;

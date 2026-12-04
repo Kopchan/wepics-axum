@@ -40,6 +40,21 @@
 //!
 //! [cache]
 //! static_recheck_ms = 5000
+//!
+//! [log]
+//! level = "info"
+//! default = ["stderr", "app_file"]
+//!
+//! [log.sinks.stderr]
+//! type = "stderr"
+//! level = "warn"
+//!
+//! [log.sinks.app_file]
+//! type = "file"
+//! filename = "wepics.log"
+//!
+//! [log.modules.access]
+//! sinks = ["access_file"]
 //! ```
 //!
 //! Relative paths are resolved against the same base as the defaults: the
@@ -58,9 +73,11 @@
 //! data/cert/cert.pem      SERVE_TLS_CERT, generated when missing
 //! data/cert/key.pem       SERVE_TLS_KEY,  generated when missing
 //! data/config/config.toml PATH_CONFIG
+//! data/logs/              app_file, access_file (LOG_*)
 //! ```
 
 mod loader;
+pub mod log;
 pub mod port;
 pub mod probe;
 pub mod report;
@@ -219,6 +236,7 @@ pub struct AppConfig {
     pub preview: PreviewConfig,
     pub tools: ToolsConfig,
     pub cache: CacheConfig,
+    pub log: log::LogConfig,
 }
 
 impl AppConfig {
@@ -266,6 +284,7 @@ impl AppConfig {
             cache: CacheConfig {
                 static_recheck: Duration::from_millis(DEFAULT_STATIC_RECHECK_MS),
             },
+            log: log::LogConfig::defaults(),
         }
     }
 
@@ -334,6 +353,11 @@ impl AppConfig {
     /// Root directory used to store cached video transcodes.
     pub fn transcode_dir(&self) -> PathBuf {
         self.path.cache.join("transc").join("v1")
+    }
+
+    /// Directory used by sinks that specify `filename` instead of `file`.
+    pub fn log_dir(&self) -> PathBuf {
+        self.path.data.join("logs")
     }
 }
 

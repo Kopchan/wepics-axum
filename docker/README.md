@@ -106,6 +106,39 @@ Because `SERVE_HTTP_PORT` and `SERVE_HTTPS_PORT` are set by the image, changing
 the ports in `config.toml` has no effect. Change the environment variables and
 the `ports:` mapping in `compose.yaml` together instead.
 
+### Logging
+
+The image uses the same `[log]` defaults as the server: warnings and errors go
+to stderr, application events to `/data/logs/wepics.log`, and HTTP access
+entries to `/data/logs/access.log`.
+
+For container-native logs, route everything to stderr (including access):
+
+```yaml
+environment:
+  LOG_DEFAULT: stderr
+  LOG_MODULE__ACCESS__SINKS: stderr
+  # The built-in stderr sink only shows warnings and errors; raise it for info.
+  LOG_SINK__STDERR__LEVEL: info
+```
+
+To keep the files and emit JSON for a collector:
+
+```yaml
+environment:
+  LOG_FORMAT: json
+```
+
+Per-sink and per-module overrides use the TOML names uppercased, with `__`
+separating the name and field:
+
+```yaml
+environment:
+  LOG_SINK__STDERR__LEVEL: info
+  LOG_SINK__APP_FILE__ROTATE: never
+  LOG_MODULE__INDEXER__LEVEL: debug
+```
+
 ## Ports
 
 The container always listens on 80 and 443; `compose.yaml` publishes them as
