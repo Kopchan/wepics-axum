@@ -1,0 +1,332 @@
+<p align="center">
+  <img src="public/assets/icon/app.svg" width="112" alt="Wepics Server">
+</p>
+
+<h1 align="center">Wepics Server</h1>
+
+<p align="center">
+  A self-hosted media gallery for images, GIFs, videos and audio.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/github/v/release/Kopchan/wepics-axum?style=flat&amp;logo=github" alt="Latest release"></a>
+  <a href="https://github.com/Kopchan/wepics-axum/actions/workflows/release.yml"><img src="https://github.com/Kopchan/wepics-axum/actions/workflows/release.yml/badge.svg" alt="Release workflow"></a>
+</p>
+
+Wepics Server turns a directory tree into a fast, self-hosted media library.
+It indexes images, animations, SVG, video and audio, keeps the catalogue in
+SQLite, generates WebP thumbnails and video previews, and serves a bundled
+SPA/PWA over HTTP or HTTPS.
+
+The server is a single Rust binary plus a `public/` frontend. There is no
+external database, message broker or media service to run. Portable builds
+ship an LGPL FFmpeg and a prebuilt libvips beside the executable, so the same
+layout works from a folder, an AppImage, a DMG, an MSI/NSIS installer or the
+Docker image.
+
+## Features
+
+- **Albums from folders** — nested albums, natural name sorting, album covers,
+  media counts and duplicate detection by content hash.
+- **Broad media support** — JPEG, PNG, WebP, TIFF and AVIF stills, plus
+  HEIC/HEIF when the libvips build has the decoder; GIF, APNG, animated WebP
+  and AVIF; SVG; MP4, M4V, MKV, MOV, WebM, AVI, MPG and MPEG video; MP3, FLAC,
+  OGG, M4A, AAC and Opus audio.
+- **Previews** — libvips thumbnails in several sizes, audio cover art, extracted
+  video frames, and short H.264 video previews with hardware-encoder
+  auto-detection when FFmpeg supports it.
+- **A real gallery UI** — responsive SPA/PWA with album lines, a big viewer,
+  sorting, themes and other display customisation.
+- **Safe delivery** — signed media links, expiring preview URLs, CORS, Brotli /
+  Gzip compression, static caching and server-side Open Graph tags for shared
+  album links.
+- **Self-contained storage** — SQLite database, generated TLS certificate and
+  key, cache and logs all live under one data directory. Media stays where it
+  is; the server only reads it.
+- **Portable and container-friendly** — native builds for Linux x64/arm64,
+  Windows x64/arm64 and Apple Silicon macOS, plus a multi-arch `linux/amd64` /
+  `linux/arm64` container image.
+- **Configurable logging** — text, JSON, CSV and an nginx-like `tabbed` access
+  format; named sinks, per-module levels, local-time rotation and optional
+  stdout/stderr delivery.
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/example/images_and_albums.png" alt="Albums and images">
+</p>
+
+<details>
+<summary>More screenshots</summary>
+
+<p align="center">
+  <img src="docs/example/album_lines.png" alt="Album lines">
+</p>
+
+<p align="center">
+  <img src="docs/example/big_view.png" alt="Big view">
+</p>
+
+<p align="center">
+  <img src="docs/example/customization.png" alt="Customization">
+</p>
+
+<p align="center">
+  <img src="docs/example/sorting.png" alt="Sorting">
+</p>
+
+<p align="center">
+  <img src="docs/example/launch_report.png" alt="Launch report">
+</p>
+
+</details>
+
+## Download
+
+The buttons open the [latest GitHub release](https://github.com/Kopchan/wepics-axum/releases/latest).
+Asset filenames include the version; the release also contains the
+version-pinned `compose.wepics-server_<version>.yaml` and build provenance
+attestations.
+
+<table>
+  <thead>
+    <tr>
+      <th></th>
+      <th><img src="https://cdn.jsdelivr.net/gh/devicons/devicon@2.16.0/icons/docker/docker-original.svg" height="22" alt="Docker"><br>Docker</th>
+      <th><img src="https://cdn.jsdelivr.net/gh/devicons/devicon@2.16.0/icons/linux/linux-original.svg" height="22" alt="Linux"><br>Linux</th>
+      <th><img src="https://cdn.jsdelivr.net/gh/devicons/devicon@2.16.0/icons/windows8/windows8-original.svg" height="22" alt="Windows"><br>Windows</th>
+      <th><img src="https://cdn.simpleicons.org/apple/ffffff" height="22" alt="macOS"><br>macOS</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>x64</th>
+      <td rowspan="2"><a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-compose.yaml-2496ED?style=flat&amp;logo=docker&amp;logoColor=white" alt="compose.yaml"></a></td>
+      <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-AppImage-4E9A06?style=flat&amp;logo=appimage&amp;logoColor=white" alt="AppImage"></a> <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-deb-A80030?style=flat&amp;logo=debian&amp;logoColor=white" alt="deb"></a> <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td>
+      <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a> <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-msi-005A9E?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="msi"></a> <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td>
+      <td>—</td>
+    </tr>
+    <tr>
+      <th>arm64</th>
+      <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-AppImage-4E9A06?style=flat&amp;logo=appimage&amp;logoColor=white" alt="AppImage"></a> <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-deb-A80030?style=flat&amp;logo=debian&amp;logoColor=white" alt="deb"></a> <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td>
+      <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a> <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td>
+      <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-dmg-000000?style=flat&amp;logo=apple&amp;logoColor=white" alt="dmg"></a> <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td>
+    </tr>
+  </tbody>
+</table>
+
+macOS builds are Apple Silicon only; there is no Intel macOS asset. Docker
+users can start with the released compose file; see
+[docker/README.md](docker/README.md) for ports, volumes, configuration and
+verification commands.
+
+## Configuration
+
+On first start the server creates `data/config/config.toml` with documented
+defaults. Values are layered, from lowest to highest priority:
+
+1. `config.toml`
+2. environment variables (`SERVE_HTTP_PORT`, `PATH_DATA`, ...)
+3. command-line flags (`--serve-http-port`, `--path-data`, ...)
+
+A key has the same name in every layer:
+
+```text
+serve.http_port  ->  SERVE_HTTP_PORT  ->  --serve-http-port
+```
+
+A minimal configuration:
+
+```toml
+[serve]
+host = "0.0.0.0"
+http_port = 33680
+https_port = 33643
+
+[path]
+data = "data"
+media = "data/media"
+```
+
+Defaults worth knowing:
+
+- HTTP `33680`, HTTPS `33643`; a self-signed certificate and key are generated
+  under `data/cert` when missing.
+- Media root `data/media`; SQLite database `data/database/wepics.db`.
+- Logs `data/logs/wepics.<date>.log` and `data/logs/access.<date>.log`; the
+  access log uses the nginx-like `tabbed` format by default.
+- `--help` lists every command-line flag.
+
+After starting the server, open `http://localhost:33680` (or
+`https://localhost:33643`; accept the generated self-signed certificate once).
+
+The full reference — every key, list tokens, TLS, media tools, logging sinks
+and modules, environment/CLI mapping and examples — is in
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md). Media tool details and
+licensing are in [docs/MEDIA_TOOLS.md](docs/MEDIA_TOOLS.md).
+
+## Development
+
+### Environment setup
+
+The repository is driven by [`just`](https://github.com/casey/just). Install
+`just` first (for example `cargo install just` or your package manager); the
+recipes then install the rest of the toolchain.
+
+```bash
+just setup-dev   # Rust (if missing), libvips, FFmpeg/ffprobe, cargo-audit, cargo-outdated, cargo-packager
+just doctor-dev  # verify Rust, cargo-packager and the media tools
+```
+
+For a runtime-only machine:
+
+```bash
+just setup       # libvips + FFmpeg/ffprobe
+just tools       # download LGPL FFmpeg + prebuilt libvips into tools/, verify and stage
+```
+
+`just setup-dev` uses `winget`/`scoop` on Windows, `brew` on macOS and `apt` on
+Linux. Review the recipes if you prefer to install packages manually. Recipes
+that compile or run the server (`dev`, `prod`, `build`, `test`, `deps-build`)
+go through `scripts/cargo-tools.*`, which points the build at `tools/vips`
+when that directory contains a libvips library and otherwise uses the system
+installation.
+
+### Main recipes
+
+| Recipe | What it does |
+| --- | --- |
+| `just` | List recipes. |
+| `just dev` | Build and run in development mode. |
+| `just prod` | Build and run in release mode. |
+| `just build [--data-dir=<path>]` | Build the release binary. |
+| `just check` | Type-check the main code. |
+| `just check-all` | Type-check all targets (tests, examples, ...). |
+| `just test` | Run the full test suite. |
+| `just lint` | Run Clippy with warnings denied. |
+| `just tools` | Fetch, verify and stage the portable media toolchain. |
+| `just package` | Package the already-built release. |
+| `just dist [--data-dir=<path>]` | Build the release and package it. |
+| `just doctor` | Check the production media environment. |
+| `just doctor-dev` | Check Rust, packaging and media tools. |
+
+### Full recipe reference
+
+Below are the public recipes from `justfile`. Recipes whose names start with
+`_` are private OS-specific implementation details; use the public recipe
+instead.
+
+**Development and run**
+
+| Recipe | Description |
+| --- | --- |
+| `dev` | Run the application in development mode. |
+| `prod` | Run the application in release mode. |
+
+**Build and distribution**
+
+| Recipe | Description |
+| --- | --- |
+| `build [--data-dir=<path>]` | Build the release binary. The optional `WEPICS_DATA_DIR` sets the compiled-in default data directory. |
+| `package` | Package the release with `cargo-packager`; `runtime/tools` becomes `tools` beside the executable. |
+| `dist [--data-dir=<path>]` | `build` followed by `package`. |
+
+**Media tools**
+
+| Recipe | Description |
+| --- | --- |
+| `tools-fetch` | Download LGPL FFmpeg and prebuilt libvips into `tools/`. |
+| `tools-check` | Verify the tools and reject GPL/nonfree FFmpeg builds. |
+| `tools-stage` | Copy the tools and LGPL texts into `runtime/tools/` for packaging. |
+| `tools` | Run `tools-fetch`, `tools-check` and `tools-stage`. |
+
+**Code quality and testing**
+
+| Recipe | Description |
+| --- | --- |
+| `check` | `cargo check` for the main code. |
+| `check-all` | `cargo check --all-targets`. |
+| `test` | Run the full test suite through the tool-aware Cargo wrapper. |
+| `lint` | Clippy with `-D warnings` on all targets and features. |
+
+**Dependencies**
+
+| Recipe | Description |
+| --- | --- |
+| `fetch` | Download dependencies without compiling. |
+| `deps-build` | Pre-compile dependencies with `cargo test --no-run`. |
+| `deps-check` | Check for newer compatible versions in `Cargo.lock`. |
+| `outdated` | Check for major updates in `Cargo.toml`. |
+| `audit` | Check `Cargo.lock` for known RustSec vulnerabilities. |
+| `update` | Update compatible dependency versions in `Cargo.lock`. |
+| `tree` | Print the dependency graph. |
+
+**Environment diagnostics and setup**
+
+| Recipe | Description |
+| --- | --- |
+| `doctor` | Check `vips`, `ffmpeg` and `ffprobe`. |
+| `doctor-dev` | Check Rust, `cargo-packager` and the media tools. |
+| `setup` | Install the production media handlers. |
+| `setup-dev` | Install Rust, media handlers, audit tools and the packager. |
+| `setup-media-handlers` | Run both media-handler installers. |
+| `setup-image-handler` | Install libvips for thumbnails. |
+| `setup-video-handler` | Install FFmpeg/ffprobe for metadata, frames and previews. |
+| `setup-rust` | Install the Rust toolchain if Cargo is missing. |
+| `setup-audit-tools` | Install `cargo-audit` and `cargo-outdated`. |
+| `setup-packager` | Install `cargo-packager`. |
+
+### Project structure
+
+```text
+src/
+  main.rs            process startup: config, logging, SQLite, HTTP/HTTPS, graceful shutdown
+  lib.rs             public module tree used by the binary and integration tests
+  state.rs           AppState: database pool, config, signing secret and job hubs
+  error.rs           AppError -> JSON HTTP response
+  cors.rs            CORS policy
+
+  config/            layered config, validation, startup report, tools, TLS and log config
+  controllers/       page/SPA rendering, health, and v1 API/file/preview/transcode handlers
+  routes/            axum routers for `/api/v1`, `/file/v1`, `/thumb/v1`, `/transc/v1`
+  models/            albums, media rows, types and natural sorting
+  resolvers/         album and media lookups used by handlers
+  indexer.rs         recursive filesystem scan, hashing, metadata, classification and sync
+
+  hubs/              index progress plus shared thumbnail and transcode jobs
+  helpers/           thumbnails, video probing, animation detection, hashes, pagination, signed links
+  layers/            static compression cache
+  logging/           tracing init, sinks, text/json/csv/tabbed formats and the access log
+
+migrations/          SQLite schema migrations, applied on startup
+public/              built SPA/PWA, icons and service worker
+docker/              Dockerfile, compose files and Docker documentation
+scripts/             toolchain download, Cargo wrapper, release table
+tests/               integration tests
+docs/                configuration, media tools and example screenshots
+```
+
+The request flow is `routes/` → `controllers/` → `resolvers/` / `models/`.
+Original files, thumbnails and transcodes are served only after validating the
+signed link. Background work is coordinated by `hubs/`: only one index sync per
+album, and concurrent requests for the same thumbnail or transcode share one
+job.
+
+Startup loads and merges the three configuration layers, initializes logging,
+opens SQLite and applies migrations, probes the media tools, binds the HTTP and
+HTTPS listeners, prints the startup report, and then serves requests. Ctrl+C,
+Ctrl+Break, SIGINT and SIGTERM trigger a graceful shutdown with a 10-second
+drain.
+
+### Releases and tests
+
+`just test` runs the unit tests and the integration tests in `tests/` (each
+integration section uses temporary directories and its own database). `just
+lint` is the same strict Clippy run used in CI.
+
+The release workflow in `.github/workflows/release.yml` publishes when the
+version in `Cargo.toml` has no `v<version>` tag; on other pushes it only runs
+the tests. It builds natively on Linux x64/arm64, Windows x64/arm64 and Apple
+Silicon macOS, creates the installers and portable archives, builds the
+multi-arch Docker image, publishes attestations, and generates the release
+download matrix with `scripts/release-table.sh`.
