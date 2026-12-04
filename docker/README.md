@@ -109,8 +109,12 @@ the `ports:` mapping in `compose.yaml` together instead.
 ### Logging
 
 The image uses the same `[log]` defaults as the server: warnings and errors go
-to stderr, application events to `/data/logs/wepics.log`, and HTTP access
-entries to `/data/logs/access.log`.
+to stderr, application events to `/data/logs/wepics.<date>.log`, and HTTP access
+entries to `/data/logs/access.<date>.log`. Files rotate daily by default; set
+`rotate = "never"` for a single file. Every file log gets a startup marker
+(CSV and tabbed use a `#` comment line). `format = "csv"` writes a header row
+first, and an access-only sink can use `format = "tabbed"` for the nginx-like
+format.
 
 For container-native logs, route everything to stderr (including access):
 

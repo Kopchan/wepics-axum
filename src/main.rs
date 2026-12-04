@@ -1,5 +1,8 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use tokio::sync::watch;
 use wepics_server::config::{self, AppConfig};
 use wepics_server::layers;
 use wepics_server::logging;
@@ -51,21 +54,121 @@ async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
     }
     .print();
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        let signal = shutdown_signal().await;
+        tracing::info!(
+            target: "wepics_server::server",
+            signal,
+            "shutdown requested"
+        );
+        let _ = shutdown_tx.send(true);
+    });
+
+    let http_shutdown = shutdown_rx.clone();
     let http_app = app.clone();
     let http_server = async move {
-        axum::serve(tokio_http_listener, http_app)
-            .await
-            .map_err(Box::<dyn std::error::Error>::from)
+        axum::serve(
+            tokio_http_listener,
+            http_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(wait_for_shutdown(http_shutdown))
+        .await
+        .map_err(Box::<dyn std::error::Error>::from)
     };
+
+    let https_handle = axum_server::Handle::new();
+    let https_watch = shutdown_rx.clone();
+    let https_handle_task = https_handle.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown(https_watch).await;
+        https_handle_task.graceful_shutdown(Some(Duration::from_secs(10)));
+    });
 
     let https_server = async move {
         axum_server::from_tcp_rustls(std_https_listener, tls_config)?
-            .serve(app.into_make_service())
+            .handle(https_handle)
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await
             .map_err(Box::<dyn std::error::Error>::from)
     };
 
-    tokio::try_join!(http_server, https_server)?;
+    let timed_shutdown = async {
+        wait_for_shutdown(shutdown_rx).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    };
+
+    let result: Result<(), Box<dyn std::error::Error>> = tokio::select! {
+        result = async { tokio::try_join!(http_server, https_server).map(|_| ()) } => result,
+        _ = timed_shutdown => {
+            signal_task.abort();
+            tracing::error!(
+                target: "wepics_server::server",
+                "server shutdown timed out after 10s"
+            );
+            return Err("server shutdown timed out".into());
+        }
+    };
+
+    signal_task.abort();
+    match &result {
+        Ok(()) => tracing::info!(target: "wepics_server::server", "server stopped successfully"),
+        Err(err) => tracing::error!(
+            target: "wepics_server::server",
+            error = %err,
+            "server stopped with an error"
+        ),
+    }
+    result?;
 
     Ok(())
+}
+
+async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let mut terminate = signal(SignalKind::terminate()).expect("cannot listen for SIGTERM");
+        let mut interrupt = signal(SignalKind::interrupt()).expect("cannot listen for SIGINT");
+
+        tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut ctrl_break =
+            tokio::signal::windows::ctrl_break().expect("cannot listen for Ctrl+Break");
+        let mut ctrl_close = tokio::signal::windows::ctrl_close().expect("cannot listen for close");
+        let mut ctrl_shutdown =
+            tokio::signal::windows::ctrl_shutdown().expect("cannot listen for shutdown");
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "ctrl-c",
+            _ = ctrl_break.recv() => "ctrl-break",
+            _ = ctrl_close.recv() => "ctrl-close",
+            _ = ctrl_shutdown.recv() => "ctrl-shutdown",
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "ctrl-c"
+    }
 }

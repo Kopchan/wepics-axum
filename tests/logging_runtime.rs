@@ -45,10 +45,11 @@ fn events_follow_module_routes_and_levels() {
     drop(guards);
 
     let app = fs::read_to_string(&app_path).unwrap();
-    assert!(app.contains("visible-indexer"), "app log: {app}");
-    assert!(app.contains("visible-http"), "app log: {app}");
+    assert!(app.contains("indexer: visible-indexer"), "app log: {app}");
+    assert!(app.contains("http: visible-http"), "app log: {app}");
     assert!(!app.contains("hidden-debug"), "app log: {app}");
     assert!(!app.contains("visible-access"), "app log: {app}");
+    assert!(!app.contains("wepics_server::"), "app log: {app}");
 
     let access = fs::read_to_string(&access_path).unwrap();
     assert!(access.contains("visible-access"), "access log: {access}");
