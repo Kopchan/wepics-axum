@@ -57,6 +57,10 @@
 //! sinks = ["access_file"]
 //! ```
 //!
+//! The built-in log modules are `core`, `http`, `access`, `db`, `indexer`,
+//! `thumbnail`, `transcode` and `storage`; `preview` is an alias for
+//! `thumbnail` + `transcode`.
+//!
 //! Relative paths are resolved against the same base as the defaults: the
 //! executable's directory in an installed layout, or the working directory
 //! during development.

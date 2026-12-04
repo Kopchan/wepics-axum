@@ -242,12 +242,14 @@ fn file_writer(
         sink.rotate,
         header,
     );
-    write_startup_marker(&mut writer, sink.format, started).map_err(|err| {
-        format!(
-            "cannot write the startup marker to `{}`: {err}",
-            path.display()
-        )
-    })?;
+    write_startup_marker(&mut writer, sink.format, started)
+        .and_then(|()| writer.flush())
+        .map_err(|err| {
+            format!(
+                "cannot write the startup marker to `{}`: {err}",
+                path.display()
+            )
+        })?;
 
     Ok(tracing_appender::non_blocking(writer))
 }
@@ -361,7 +363,9 @@ fn write_stream_marker<W: Write>(
     on_error: OnError,
     failures: &mut Vec<String>,
 ) -> Result<(), Box<dyn Error>> {
-    if let Err(err) = write_startup_marker(writer, sink.format, started) {
+    if let Err(err) =
+        write_startup_marker(writer, sink.format, started).and_then(|()| writer.flush())
+    {
         let message = format!("log sink `{name}` startup marker failed: {err}");
         if on_error == OnError::Fail {
             return Err(message.into());
