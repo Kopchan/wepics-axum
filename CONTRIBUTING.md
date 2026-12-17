@@ -145,9 +145,10 @@ The tag `v<version>` triggers `.github/workflows/release.yml`, which builds the
 installers and portable archives, publishes the Docker image, creates the
 release assets and refreshes the README download links. The release body starts
 with a **What's new** section built from the `feat` and `fix` commits since the
-previous tag, keeping the scope as a short label (`Web: …`); build, CI, Docker
-and dependency commits are skipped. The download matrix and a collapsed
-verification note follow.
+previous tag. Entries keep the scope as a short label (`Web: …`), are grouped by
+that label, ordered by the number of changed lines and end with the short commit
+hash; build, CI, Docker and dependency commits are skipped. The download matrix
+and a collapsed verification note follow.
 
 ## Local data
 
