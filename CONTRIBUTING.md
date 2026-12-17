@@ -29,9 +29,11 @@ just test         # unit and integration tests
 just lint         # Clippy with warnings denied
 ```
 
-CI runs the tests on every push. The release workflow only publishes when the
-version in `Cargo.toml` has no matching `v<version>` tag, so a normal pull
-request never creates a release.
+CI runs the tests on every push that touches source code, tests, migrations,
+workflows, the frontend bundle or the build inputs. Documentation-only pushes
+skip the Rust suite. The release workflow only publishes when the version in
+`Cargo.toml` has no matching `v<version>` tag, so a normal pull request never
+creates a release.
 
 ## Commit messages
 
