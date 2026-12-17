@@ -10,9 +10,12 @@ mod thumb;
 mod transc;
 pub mod types;
 
-pub use album::{get_album, list_children};
-pub use file::get_file;
-pub use index::{all_index_events, index_events, start_index};
-pub use media::{get_media, list_media};
-pub use thumb::get_thumb;
-pub use transc::get_transcode;
+pub use album::{__path_get_album, __path_list_children, get_album, list_children};
+pub use file::{__path_get_file, get_file};
+pub use index::{
+    __path_all_index_events, __path_index_events, __path_start_index, IndexResponse,
+    all_index_events, index_events, start_index,
+};
+pub use media::{__path_get_media, __path_list_media, get_media, list_media};
+pub use thumb::{__path_get_thumb, get_thumb};
+pub use transc::{__path_get_transcode, get_transcode};

@@ -170,6 +170,14 @@ and modules, environment/CLI mapping and examples — is in
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md). Media tool details and
 licensing are in [docs/MEDIA_TOOLS.md](docs/MEDIA_TOOLS.md).
 
+## API
+
+Interactive Swagger UI is served by the binary at
+`http://localhost:33680/api/docs/` (the bare `/api/docs` redirects there). The
+machine-readable OpenAPI 3.1 document is at `/api/openapi.json`; it is generated
+from the handlers and schemas at build time, so it cannot drift from the code.
+Use it for client generation or any other OpenAPI tool.
+
 ## Media filters
 
 `GET /api/v1/album/{hash}/media` accepts a Danbooru-style meta filter:

@@ -76,6 +76,8 @@ pub fn app(state: AppState) -> Router {
         .nest("/file/v1", v1::files::router())
         .nest("/thumb/v1", v1::thumb::router())
         .nest("/transc/v1", v1::transc::router())
+        // OpenAPI JSON and the interactive Swagger UI.
+        .merge(crate::openapi::swagger_ui())
         .fallback_service(static_files)
         .layer(middleware::from_fn_with_state(
             static_cache,

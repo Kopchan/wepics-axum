@@ -6,6 +6,7 @@ use std::path::Path as FsPath;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
+use utoipa::ToSchema;
 
 use crate::error::AppError;
 use crate::models::{Album, Media, MediaType};
@@ -170,8 +171,9 @@ pub struct AlbumSort {
 ///
 /// Zero counters are omitted from responses: a client that needs a number can
 /// default it to zero, while a payload with a dozen explicit zeros is noise.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(rename_all = "camelCase")]
 pub struct AlbumStats {
     #[serde(skip_serializing_if = "is_zero_i64")]
     pub medias_count: i64,
@@ -200,7 +202,7 @@ impl AlbumStats {
 }
 
 /// `direct` and/or `nested` are omitted when there is nothing to report.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, ToSchema)]
 pub struct AlbumStatsPair {
     #[serde(skip_serializing_if = "AlbumStats::is_empty")]
     pub direct: AlbumStats,
@@ -225,8 +227,9 @@ fn is_zero_f64(value: &f64) -> bool {
 }
 
 /// An album as returned by `/api/v1/album/{hash}`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(rename_all = "camelCase")]
 pub struct AlbumItem {
     pub hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,8 +240,10 @@ pub struct AlbumItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rating_level: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(no_recursion)]
     pub ancestors: Option<Vec<AlbumItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(no_recursion)]
     pub children: Option<Vec<AlbumItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_aliases: Option<Vec<String>>,
@@ -263,8 +268,9 @@ pub struct AlbumItem {
 
 /// The album a media item belongs to. This is a lightweight subset of
 /// [`AlbumItem`], which is what the client's `MediaItem.album` expects.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(rename_all = "camelCase")]
 pub struct MediaAlbum {
     pub hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -277,8 +283,9 @@ pub struct MediaAlbum {
 }
 
 /// A media row together with its short-lived link signature.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(rename_all = "camelCase")]
 pub struct MediaItem {
     /// Stable media identity, used in `/thumb` and `/file` paths.
     pub hash: String,
@@ -290,6 +297,7 @@ pub struct MediaItem {
     /// Extension without the leading dot.
     pub ext: String,
     #[serde(rename = "type")]
+    #[schema(value_type = String)]
     pub media_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ratio: Option<f64>,
@@ -319,8 +327,8 @@ pub struct MediaItem {
     pub frame_count: Option<i64>,
 }
 
-/// `{ total, items }` — the shape every v1 list endpoint returns.
-#[derive(Debug, Serialize)]
+/// `{ total, items }` - the shape every v1 list endpoint returns.
+#[derive(Debug, Serialize, ToSchema)]
 pub struct PaginateRes<T> {
     pub total: i64,
     pub items: Vec<T>,

@@ -29,6 +29,26 @@ use super::secure::{media_cache_control, original_redirect, verify_link};
 use super::types::LinkQuery;
 
 /// `GET /transc/v1/{album_hash}/{media_hash}/{spec}?sign=&exp=`.
+#[utoipa::path(
+    get,
+    path = "/transc/v1/{album_hash}/{media_hash}/{spec}",
+    tag = "Previews",
+    params(
+        ("album_hash" = String, Path, description = "Album hash"),
+        ("media_hash" = String, Path, description = "Media hash"),
+        ("spec" = String, Path, description = "Transcode spec: direction w or h plus a size, e.g. w720"),
+        ("sign" = Option<String>, Query, description = "Signed link token"),
+        ("exp" = Option<i64>, Query, description = "Link expiry as a Unix timestamp"),
+    ),
+    responses(
+        (status = 200, description = "Fragmented MP4 preview stream", body = String, content_type = "video/mp4"),
+        (status = 302, description = "Transcoding unavailable: redirect to the original file"),
+        (status = 400, description = "Invalid transcode spec", body = String, content_type = "text/plain"),
+        (status = 403, description = "Invalid or expired signature", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album, media or file not found", body = String, content_type = "text/plain"),
+        (status = 501, description = "Transcoding is disabled", body = String, content_type = "text/plain"),
+    )
+)]
 pub async fn get_transcode(
     State(state): State<AppState>,
     Path((album_hash, media_hash, spec)): Path<(String, String, String)>,

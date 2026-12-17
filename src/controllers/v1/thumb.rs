@@ -27,6 +27,25 @@ use super::secure::{media_cache_control, original_redirect, verify_link};
 use super::types::LinkQuery;
 
 /// `GET /thumb/v1/{album_hash}/{media_hash}/{spec}?sign=&exp=`.
+#[utoipa::path(
+    get,
+    path = "/thumb/v1/{album_hash}/{media_hash}/{spec}",
+    tag = "Previews",
+    params(
+        ("album_hash" = String, Path, description = "Album hash"),
+        ("media_hash" = String, Path, description = "Media hash"),
+        ("spec" = String, Path, description = "Preview spec: direction w or h plus a size, e.g. w512"),
+        ("sign" = Option<String>, Query, description = "Signed link token"),
+        ("exp" = Option<i64>, Query, description = "Link expiry as a Unix timestamp"),
+    ),
+    responses(
+        (status = 200, description = "WebP preview", body = String, content_type = "image/webp"),
+        (status = 302, description = "Preview disabled: redirect to the original file"),
+        (status = 400, description = "Invalid preview spec", body = String, content_type = "text/plain"),
+        (status = 403, description = "Invalid or expired signature", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album, media or file not found", body = String, content_type = "text/plain"),
+    )
+)]
 pub async fn get_thumb(
     State(state): State<AppState>,
     UrlPath((album_hash, media_hash, spec)): UrlPath<(String, String, String)>,

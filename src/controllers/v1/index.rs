@@ -10,6 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
+use utoipa::ToSchema;
 
 use crate::error::AppError;
 use crate::helpers::flags::flag;
@@ -27,13 +28,29 @@ pub struct IndexQuery {
     pub nested: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct IndexResponse {
     /// `started`, `running` or `fresh`.
     pub sync: String,
 }
 
 /// Starts a background index job and reports whether this request spawned it.
+#[utoipa::path(
+    method(get, post),
+    path = "/api/v1/album/{hash}/index",
+    tag = "Indexing",
+    description = "Starts a background index job. GET and POST are equivalent.",
+    params(
+        ("hash" = String, Path, description = "Album hash"),
+        ("force" = Option<String>, Query, description = "Force a full rescan"),
+        ("nested" = Option<String>, Query, description = "Index descendant albums too"),
+    ),
+    responses(
+        (status = 200, description = "Index job status", body = IndexResponse),
+        (status = 400, description = "Invalid query", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album not found", body = String, content_type = "text/plain"),
+    )
+)]
 pub async fn start_index(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -55,6 +72,18 @@ pub async fn start_index(
 type EventStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 type SseStream = axum::response::sse::KeepAliveStream<EventStream>;
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/album/{hash}/index/events",
+    tag = "Indexing",
+    params(
+        ("hash" = String, Path, description = "Album hash"),
+    ),
+    responses(
+        (status = 200, description = "Server-sent index progress events", body = String, content_type = "text/event-stream"),
+        (status = 404, description = "Album not found", body = String, content_type = "text/plain"),
+    )
+)]
 pub async fn index_events(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -85,6 +114,14 @@ pub async fn index_events(
 ///
 /// One subscription per client covers navigation between albums and jobs that
 /// were started elsewhere (another tab, a lazy sync, a nested parent job).
+#[utoipa::path(
+    get,
+    path = "/api/v1/index/events",
+    tag = "Indexing",
+    responses(
+        (status = 200, description = "Server-sent index progress events for all albums", body = String, content_type = "text/event-stream"),
+    )
+)]
 pub async fn all_index_events(State(state): State<AppState>) -> Sse<SseStream> {
     let hub = state.index_hub();
     let receiver = hub.subscribe();

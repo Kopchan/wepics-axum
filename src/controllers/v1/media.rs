@@ -19,6 +19,26 @@ use super::types::{
 };
 
 /// `GET /api/v1/album/{hash}/media`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/album/{hash}/media",
+    tag = "Media",
+    params(
+        ("hash" = String, Path, description = "Album hash"),
+        ("page" = Option<u32>, Query, description = "Page number, starting at 1"),
+        ("limit" = Option<String>, Query, description = "Page size, * for unlimited"),
+        ("sort" = Option<String>, Query, description = "Sort array, e.g. date,size,-name"),
+        ("type" = Option<String>, Query, description = "Media types, e.g. img,vid,aud,ani,vec"),
+        ("nest" = Option<String>, Query, description = "Include media from descendant albums"),
+        ("filter" = Option<String>, Query, description = "Danbooru-style meta filter"),
+        ("exclude" = Option<String>, Query, description = "Album hashes excluded from a nested selection"),
+    ),
+    responses(
+        (status = 200, description = "Page of media", body = PaginateRes<MediaItem>),
+        (status = 400, description = "Invalid query", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album not found", body = String, content_type = "text/plain"),
+    )
+)]
 pub async fn list_media(
     State(state): State<AppState>,
     Path(album_hash): Path<String>,
@@ -75,6 +95,19 @@ pub async fn list_media(
 }
 
 /// `GET /api/v1/album/{hash}/media/{media}`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/album/{hash}/media/{media}",
+    tag = "Media",
+    params(
+        ("hash" = String, Path, description = "Album hash"),
+        ("media" = String, Path, description = "Media hash"),
+    ),
+    responses(
+        (status = 200, description = "Media item", body = MediaItem),
+        (status = 404, description = "Album or media not found", body = String, content_type = "text/plain"),
+    )
+)]
 pub async fn get_media(
     State(state): State<AppState>,
     Path((album_hash, media_hash)): Path<(String, String)>,

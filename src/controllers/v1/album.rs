@@ -189,6 +189,30 @@ impl AlbumTree {
 }
 
 /// `GET /api/v1/album/{hash}`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/album/{hash}",
+    tag = "Albums",
+    params(
+        ("hash" = String, Path, description = "Album hash"),
+        ("msort" = Option<String>, Query, description = "Media sort, e.g. date,size,-name"),
+        ("asort" = Option<String>, Query, description = "Child album sort, e.g. order,-date,name"),
+        ("mlimit" = Option<String>, Query, description = "Media previews per layer, e.g. 0/30/4 or *"),
+        ("alimit" = Option<String>, Query, description = "Child albums per layer, e.g. 10/10 or *"),
+        ("mnest" = Option<String>, Query, description = "Nested-media flags per layer, e.g. -/+"),
+        ("mtype" = Option<String>, Query, description = "Media types, e.g. img,vid,aud,ani,vec"),
+        ("mfilter" = Option<String>, Query, description = "Media meta filter"),
+        ("mexclude" = Option<String>, Query, description = "Album hashes excluded from nested previews"),
+        ("ancests" = Option<String>, Query, description = "Include the ancestor chain"),
+        ("page" = Option<u32>, Query, description = "Page of children for /childs"),
+        ("limit" = Option<String>, Query, description = "Page size for /childs, * for unlimited"),
+    ),
+    responses(
+        (status = 200, description = "Album with optional children, previews and stats", body = AlbumItem),
+        (status = 400, description = "Invalid query", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album not found", body = String, content_type = "text/plain"),
+    )
+)]
 pub async fn get_album(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -263,8 +287,31 @@ pub async fn get_album(
     Ok(Json(item))
 }
 
-/// `GET /api/v1/album/{hash}/childs` — a page of direct children, each with
+/// `GET /api/v1/album/{hash}/childs` - a page of direct children, each with
 /// media previews and optionally grandchildren of its own.
+#[utoipa::path(
+    get,
+    path = "/api/v1/album/{hash}/childs",
+    tag = "Albums",
+    params(
+        ("hash" = String, Path, description = "Album hash"),
+        ("asort" = Option<String>, Query, description = "Child album sort, e.g. order,-date,name"),
+        ("msort" = Option<String>, Query, description = "Media sort, e.g. date,size,-name"),
+        ("alimit" = Option<String>, Query, description = "Child albums per layer, e.g. 10/10 or *"),
+        ("mlimit" = Option<String>, Query, description = "Media previews per layer, e.g. 0/30/4 or *"),
+        ("mnest" = Option<String>, Query, description = "Nested-media flags per layer, e.g. -/+"),
+        ("mtype" = Option<String>, Query, description = "Media types, e.g. img,vid,aud,ani,vec"),
+        ("mfilter" = Option<String>, Query, description = "Media meta filter"),
+        ("mexclude" = Option<String>, Query, description = "Album hashes excluded from nested previews"),
+        ("page" = Option<u32>, Query, description = "Page of direct children"),
+        ("limit" = Option<String>, Query, description = "Page size, * for unlimited"),
+    ),
+    responses(
+        (status = 200, description = "Page of direct children", body = PaginateRes<AlbumItem>),
+        (status = 400, description = "Invalid query", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album not found", body = String, content_type = "text/plain"),
+    )
+)]
 pub async fn list_children(
     State(state): State<AppState>,
     Path(hash): Path<String>,

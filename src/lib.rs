@@ -8,6 +8,7 @@ pub mod indexer;
 pub mod layers;
 pub mod logging;
 pub mod models;
+pub mod openapi;
 pub mod resolvers;
 pub mod routes;
 pub mod state;

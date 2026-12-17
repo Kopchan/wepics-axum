@@ -19,6 +19,22 @@ use super::secure::{media_cache_control, verify_link};
 use super::types::LinkQuery;
 
 /// `GET /file/v1/{album_hash}/{media_hash}?sign=&exp=`.
+#[utoipa::path(
+    get,
+    path = "/file/v1/{album_hash}/{media_hash}",
+    tag = "Files",
+    params(
+        ("album_hash" = String, Path, description = "Album hash"),
+        ("media_hash" = String, Path, description = "Media hash"),
+        ("sign" = Option<String>, Query, description = "Signed link token"),
+        ("exp" = Option<i64>, Query, description = "Link expiry as a Unix timestamp"),
+    ),
+    responses(
+        (status = 200, description = "Original file with range support", body = String, content_type = "application/octet-stream"),
+        (status = 403, description = "Invalid or expired signature", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album, media or file not found", body = String, content_type = "text/plain"),
+    )
+)]
 pub async fn get_file(
     State(state): State<AppState>,
     Path((album_hash, media_hash)): Path<(String, String)>,
