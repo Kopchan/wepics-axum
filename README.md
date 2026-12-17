@@ -170,6 +170,44 @@ and modules, environment/CLI mapping and examples — is in
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md). Media tool details and
 licensing are in [docs/MEDIA_TOOLS.md](docs/MEDIA_TOOLS.md).
 
+## Media filters
+
+`GET /api/v1/album/{hash}/media` accepts a Danbooru-style meta filter:
+
+```text
+?filter=pixels:>5M,size:<=1M,-date:2024-01-01..2024-12-31,ratio:>=16:9
+```
+
+Conditions are comma-separated and ANDed; a leading `-` negates one. Album
+endpoints (`/album/{hash}` and `/childs`) accept the same syntax as `mfilter`
+and apply it to media previews.
+
+| Field | Meaning |
+| --- | --- |
+| `width`, `height` | Pixels. |
+| `pixels`, `mpixels` | Total pixels / megapixels. |
+| `size`, `filesize` | Bytes. |
+| `ratio` | Width divided by height, rounded to two decimals. |
+| `date` | File timestamp, UTC. |
+| `duration` | Seconds. |
+| `framerate`, `frames` | Frames per second and frame count. |
+| `bitrate` | Bits per second. |
+| `rating` | Rating level. |
+| `type` | `img`, `vid`, `aud`, `ani`, `vec`; separate values with `/`. |
+| `ext`, `filetype` | Extension without the dot; separate values with `/`. |
+| `hash` | Media hash. |
+
+Values accept `100`, `100..200`, `100...200`, `100..`, `..200`, `<`, `<=`,
+`>`, `>=`. Counts use `K`/`M`/`B` (1000-based), sizes use `K`/`M`/`G`
+(1024-based), durations accept `s`, `m`, `h` and `mm:ss`, and ratios accept
+`16:9`, `16/9` or `1.78`. Add `~N%` for an approximate match:
+`duration:30~5%`.
+
+Negating a nullable field also matches rows where it is missing, so
+`-date:2024-01-01..2024-12-31` keeps undated files. To drop whole album
+subtrees from a nested selection, add `?nest&exclude=<hash>,<hash>`; `/album`
+and `/childs` use `mexclude` together with `mnest`.
+
 ## Development
 
 Commit conventions, required checks and the pull request flow are described in

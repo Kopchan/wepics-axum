@@ -11,6 +11,8 @@ use crate::error::AppError;
 use crate::models::{Album, Media, MediaType};
 use crate::state::AppState;
 
+use super::filter::{MediaFilter, push_media_exclude, push_media_filters};
+
 /// Columns selected for a media item together with the album it belongs to.
 ///
 /// The album is joined in because nested requests return media from several
@@ -54,10 +56,12 @@ pub struct AlbumQuery {
     #[serde(rename = "mrating")]
     #[allow(dead_code)]
     pub mrating: Option<String>,
-    /// Accepted for compatibility; meta filtering is not implemented yet.
+    /// Meta filter shared with `GET /album/{hash}/media?filter=`.
     #[serde(rename = "mfilter")]
-    #[allow(dead_code)]
     pub mfilter: Option<String>,
+    /// Album hashes whose subtrees are excluded from nested media previews.
+    #[serde(rename = "mexclude")]
+    pub mexclude: Option<String>,
     /// Bare flag: include the ancestor chain.
     pub ancests: Option<String>,
     /// Page of direct children, used by `/childs`.
@@ -85,9 +89,10 @@ pub struct MediaListQuery {
     /// Accepted for compatibility; rating filtering is not implemented yet.
     #[allow(dead_code)]
     pub rating: Option<String>,
-    /// Accepted for compatibility; meta filtering is not implemented yet.
-    #[allow(dead_code)]
+    /// Danbooru-style meta filter, e.g. `size:<=1M,-date:2024-01-01..2024-12-31`.
     pub filter: Option<String>,
+    /// Album hashes whose subtrees are excluded from a nested selection.
+    pub exclude: Option<String>,
 }
 
 /// `?sign=<token>&exp=<unix timestamp>` on `/thumb/v1` and `/file/v1`.
@@ -1257,6 +1262,9 @@ pub struct MediaSelection<'a> {
     /// Include media of every descendant album.
     pub nested: bool,
     pub types: &'a [MediaType],
+    pub filters: &'a [MediaFilter],
+    /// Album ids excluded from a nested selection.
+    pub exclude: &'a [i64],
     pub sorts: &'a [MediaSort],
     /// `None` means "no limit".
     pub limit: Option<u32>,
@@ -1270,6 +1278,8 @@ pub async fn count_media(
     album_id: i64,
     nested: bool,
     types: &[MediaType],
+    filters: &[MediaFilter],
+    exclude: &[i64],
 ) -> Result<i64, AppError> {
     let mut builder = QueryBuilder::<Sqlite>::new("");
     if nested {
@@ -1286,6 +1296,10 @@ pub async fn count_media(
             .push_bind(album_id);
     }
     push_media_type_filter(&mut builder, types);
+    push_media_filters(&mut builder, filters);
+    if nested {
+        push_media_exclude(&mut builder, exclude);
+    }
 
     Ok(builder.build_query_scalar().fetch_one(pool).await?)
 }
@@ -1318,6 +1332,10 @@ pub async fn load_media_items(
             .push_bind(selection.album_id);
     }
     push_media_type_filter(&mut builder, selection.types);
+    push_media_filters(&mut builder, selection.filters);
+    if selection.nested {
+        push_media_exclude(&mut builder, selection.exclude);
+    }
     push_media_order(&mut builder, selection.sorts);
 
     match selection.limit {
@@ -1385,6 +1403,9 @@ pub struct MediaPreview<'a> {
     /// Include media of every descendant album.
     pub nested: bool,
     pub types: &'a [MediaType],
+    pub filters: &'a [MediaFilter],
+    /// Album ids excluded from a nested selection.
+    pub exclude: &'a [i64],
     pub sorts: &'a [MediaSort],
     /// `None` means "no limit".
     pub limit: Option<u32>,
@@ -1434,6 +1455,8 @@ fn first_sort_index(sorts: &[MediaSort]) -> &'static str {
 fn push_nested_top_n(
     builder: &mut QueryBuilder<Sqlite>,
     types: &[MediaType],
+    filters: &[MediaFilter],
+    exclude: &[i64],
     sorts: &[MediaSort],
     limit: u32,
 ) {
@@ -1450,6 +1473,8 @@ fn push_nested_top_n(
         builder.push(index);
         builder.push(" WHERE media.album_id = tree.id");
         push_media_type_filter(builder, types);
+        push_media_filters(builder, filters);
+        push_media_exclude(builder, exclude);
         builder.push(" ORDER BY ");
         push_media_order_exprs(builder, sorts);
         builder
@@ -1500,7 +1525,14 @@ pub async fn load_media_previews(
     if preview.nested {
         push_viewer_tree(&mut builder, viewer_ids);
         match preview.limit.filter(|limit| *limit <= MAX_NESTED_TOP_N) {
-            Some(limit) => push_nested_top_n(&mut builder, preview.types, preview.sorts, limit),
+            Some(limit) => push_nested_top_n(
+                &mut builder,
+                preview.types,
+                preview.filters,
+                preview.exclude,
+                preview.sorts,
+                limit,
+            ),
             None => {
                 builder.push("SELECT * FROM (SELECT ");
                 builder.push(MEDIA_COLUMNS);
@@ -1516,6 +1548,8 @@ pub async fn load_media_previews(
                      WHERE 1 = 1",
                 );
                 push_media_type_filter(&mut builder, preview.types);
+                push_media_filters(&mut builder, preview.filters);
+                push_media_exclude(&mut builder, preview.exclude);
                 builder.push(")");
                 if let Some(limit) = preview.limit {
                     builder.push(" WHERE rn <= ").push_bind(i64::from(limit));
@@ -1536,6 +1570,7 @@ pub async fn load_media_previews(
         push_id_list(&mut builder, viewer_ids);
         builder.push(")");
         push_media_type_filter(&mut builder, preview.types);
+        push_media_filters(&mut builder, preview.filters);
         builder.push(")");
         if let Some(limit) = preview.limit {
             builder.push(" WHERE rn <= ").push_bind(i64::from(limit));

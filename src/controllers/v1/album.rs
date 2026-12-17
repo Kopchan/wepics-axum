@@ -18,6 +18,7 @@ use crate::models::{Album, MediaType};
 use crate::resolvers::resolve_album;
 use crate::state::AppState;
 
+use super::filter::{MediaFilter, parse_filters, resolve_exclude};
 use super::secure::link_expiry;
 use super::types::{
     ALBUM_FIELDS_QUALIFIED, AlbumItem, AlbumQuery, AlbumSort, AlbumStatsPair, Limit, MediaItem,
@@ -41,6 +42,8 @@ struct AlbumBuildConfig<'a> {
     media_sort: &'a [MediaSort],
     album_sort: &'a [AlbumSort],
     media_types: &'a [MediaType],
+    media_filters: &'a [MediaFilter],
+    media_exclude: &'a [i64],
     exp: i64,
 }
 
@@ -128,6 +131,8 @@ impl AlbumTree {
                         context_album_id,
                         nested,
                         types: config.media_types,
+                        filters: config.media_filters,
+                        exclude: config.media_exclude,
                         sorts: config.media_sort,
                         limit: limit_option(limit),
                         exp: config.exp,
@@ -205,6 +210,11 @@ pub async fn get_album(
     let alimits = parse_layer_limits(query.alimit.as_deref(), DEFAULT_ALIMITS)?;
     let mlimits = parse_layer_limits(query.mlimit.as_deref(), DEFAULT_MLIMITS)?;
     let mnests = parse_layer_bools(query.mnest.as_deref());
+    let media_filters = parse_filters(query.mfilter.as_deref())?;
+    let media_exclude = resolve_exclude(&state.db, query.mexclude.as_deref()).await?;
+    if !media_exclude.is_empty() && !mnests.iter().any(|nested| *nested) {
+        return Err(AppError::BadRequest("mexclude requires mnest".to_string()));
+    }
     let exp = link_expiry();
 
     let ancestors = if flag(query.ancests.as_deref()) {
@@ -221,6 +231,8 @@ pub async fn get_album(
         media_sort: &media_sort,
         album_sort: &album_sort,
         media_types: &media_types,
+        media_filters: &media_filters,
+        media_exclude: &media_exclude,
         exp,
     };
     let tree = AlbumTree::load(
@@ -266,6 +278,11 @@ pub async fn list_children(
     let alimits = parse_layer_limits(query.alimit.as_deref(), DEFAULT_CHILD_ALIMITS)?;
     let mlimits = parse_layer_limits(query.mlimit.as_deref(), DEFAULT_CHILD_MLIMITS)?;
     let mnests = parse_layer_bools(query.mnest.as_deref());
+    let media_filters = parse_filters(query.mfilter.as_deref())?;
+    let media_exclude = resolve_exclude(&state.db, query.mexclude.as_deref()).await?;
+    if !media_exclude.is_empty() && !mnests.iter().any(|nested| *nested) {
+        return Err(AppError::BadRequest("mexclude requires mnest".to_string()));
+    }
     let limit = parse_limit(query.limit.as_deref(), Limit::All)?;
     let page = query.page.unwrap_or(1);
 
@@ -295,6 +312,8 @@ pub async fn list_children(
         media_sort: &media_sort,
         album_sort: &album_sort,
         media_types: &media_types,
+        media_filters: &media_filters,
+        media_exclude: &media_exclude,
         exp: link_expiry(),
     };
     let tree = AlbumTree::load(&state, &children, album.id, &config, &[]).await?;

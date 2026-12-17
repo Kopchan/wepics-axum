@@ -2,6 +2,7 @@
 
 mod album;
 mod file;
+mod filter;
 mod index;
 mod media;
 mod secure;
