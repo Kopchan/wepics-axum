@@ -5,9 +5,10 @@
 #
 # Lists user-visible features and fixes between <previous-tag> (default: the
 # start of history) and <to-ref> (default: HEAD), without the
-# conventional-commit prefix. Build, CI, Docker, dependency and release
-# housekeeping commits are skipped: they are not something a user will see.
-# Prints nothing when no commit matches.
+# conventional-commit prefix. Commits with a user-facing scope keep it as a
+# short label (for example `Web: Align the circle icon`). Build, CI, Docker,
+# dependency and release housekeeping commits are skipped: they are not
+# something a user will see. Prints nothing when no commit matches.
 
 set -euo pipefail
 
@@ -37,8 +38,27 @@ while IFS= read -r subject; do
       build|ci|docker|release|deps) continue ;;
     esac
 
+    case "$scope" in
+      api)         label="API" ;;
+      config)      label="Config" ;;
+      db)          label="DB" ;;
+      indexer)     label="Indexer" ;;
+      log)         label="Logging" ;;
+      secure-link) label="Secure links" ;;
+      thumb)       label="Thumbnails" ;;
+      transcode)   label="Transcoding" ;;
+      video)       label="Video" ;;
+      web)         label="Web" ;;
+      "")          label="" ;;
+      *)           label="$(printf '%s' "${scope:0:1}" | tr '[:lower:]' '[:upper:]')${scope:1}" ;;
+    esac
+
     first="${text:0:1}"
     text="$(printf '%s' "$first" | tr '[:lower:]' '[:upper:]')${text:1}"
+
+    if [[ -n "$label" ]]; then
+      text="${label}: ${text}"
+    fi
 
     if [[ "$type" == "feat" ]]; then
       features+=("$text")
