@@ -147,7 +147,8 @@ fi
 
   owner="${repo%%/*}"
   echo
-  echo "## Verify"
+  echo "<details>"
+  echo "<summary>Verify downloads</summary>"
   echo
   echo "Every download and the container image carry a GitHub build provenance"
   echo "attestation. Verify them with the [GitHub CLI](https://cli.github.com):"
@@ -156,4 +157,6 @@ fi
   echo "gh attestation verify <file> --repo ${repo}"
   echo "gh attestation verify oci://ghcr.io/${owner,,}/wepics-server:${version} --repo ${repo}"
   echo '```'
+  echo
+  echo "</details>"
 } > "$out"

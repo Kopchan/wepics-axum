@@ -472,6 +472,10 @@ jobs:
       artifact-metadata: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history and tags: the release notes compare against the
+          # previous release tag.
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v8
         with:
@@ -508,7 +512,33 @@ jobs:
           bash scripts/release-table.sh \
             "${{ needs.version.outputs.version }}" \
             artifacts \
-            "${RUNNER_TEMP}/release_notes.md"
+            "${RUNNER_TEMP}/downloads.md"
+          cat "${RUNNER_TEMP}/downloads.md"
+
+      # "What's new" goes first, in plain language and without commit prefixes.
+      # The download table and the attestation check follow it.
+      - name: Generate what's new
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="$VERSION"
+          if git rev-parse -q --verify "refs/tags/v${version}" >/dev/null; then
+            # Re-run for an existing tag: compare the tagged commit's parent.
+            prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "v${version}^" 2>/dev/null || true)"
+          else
+            prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)"
+          fi
+          bash scripts/release-notes.sh "$prev" > "${RUNNER_TEMP}/whats_new.md"
+          {
+            cat "${RUNNER_TEMP}/whats_new.md"
+            cat "${RUNNER_TEMP}/downloads.md"
+            if [[ -n "$prev" ]]; then
+              echo
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...v${version}"
+            fi
+          } > "${RUNNER_TEMP}/release_notes.md"
           cat "${RUNNER_TEMP}/release_notes.md"
 
       - uses: softprops/action-gh-release@v3
@@ -517,7 +547,6 @@ jobs:
           name: v${{ needs.version.outputs.version }}
           body_path: ${{ runner.temp }}/release_notes.md
           files: artifacts/*
-          generate_release_notes: true
 
       # Replace the README table with direct links to this release's native
       # assets. The compose link points at the repository's latest compose file.

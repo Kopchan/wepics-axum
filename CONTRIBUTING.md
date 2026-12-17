@@ -143,7 +143,10 @@ unless you were asked to; release commits use
 checks the release workflow and `release(cancel)` when such a bump is reverted.
 The tag `v<version>` triggers `.github/workflows/release.yml`, which builds the
 installers and portable archives, publishes the Docker image, creates the
-release assets and refreshes the README download links.
+release assets and refreshes the README download links. The release body starts
+with a **What's new** section built from the `feat` and `fix` commits since the
+previous tag (build, CI, Docker and dependency commits are skipped), followed by
+the download matrix and a collapsed verification note.
 
 ## Local data
 
