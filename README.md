@@ -176,7 +176,9 @@ Interactive Swagger UI is served by the binary at
 `http://localhost:33680/api/docs/` (the bare `/api/docs` redirects there). The
 machine-readable OpenAPI 3.1 document is at `/api/openapi.json`; it is generated
 from the handlers and schemas at build time, so it cannot drift from the code.
-Use it for client generation or any other OpenAPI tool.
+Use it for client generation or any other OpenAPI tool. The meta-filter syntax
+and accepted values are documented on the `filter`/`mfilter` parameters in
+Swagger UI.
 
 ## Media filters
 

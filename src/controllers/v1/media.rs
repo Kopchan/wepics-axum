@@ -11,7 +11,7 @@ use crate::helpers::pagination::DEFAULT_LIMIT;
 use crate::resolvers::{resolve_album, resolve_media};
 use crate::state::AppState;
 
-use super::filter::{parse_filters, resolve_exclude};
+use super::filter::{EXCLUDE_DESCRIPTION, FILTER_DESCRIPTION, parse_filters, resolve_exclude};
 use super::secure::link_expiry;
 use super::types::{
     Limit, MediaItem, MediaListQuery, MediaSelection, PaginateRes, count_media, load_media_items,
@@ -30,8 +30,8 @@ use super::types::{
         ("sort" = Option<String>, Query, description = "Sort array, e.g. date,size,-name"),
         ("type" = Option<String>, Query, description = "Media types, e.g. img,vid,aud,ani,vec"),
         ("nest" = Option<String>, Query, description = "Include media from descendant albums"),
-        ("filter" = Option<String>, Query, description = "Danbooru-style meta filter"),
-        ("exclude" = Option<String>, Query, description = "Album hashes excluded from a nested selection"),
+        ("filter" = Option<String>, Query, description = FILTER_DESCRIPTION),
+        ("exclude" = Option<String>, Query, description = EXCLUDE_DESCRIPTION),
     ),
     responses(
         (status = 200, description = "Page of media", body = PaginateRes<MediaItem>),

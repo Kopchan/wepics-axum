@@ -17,7 +17,9 @@ use crate::models::MediaType;
         version = env!("CARGO_PKG_VERSION"),
         description = "Read-only library API: albums, media pages, metadata filters, \
                        signed file links, thumbnails and video transcodes. \
-                       OpenAPI is generated from the handlers at build time."
+                       OpenAPI is generated from the handlers at build time; \
+                       see the `filter` parameter for the Danbooru-style \
+                       meta-filter syntax and accepted values."
     ),
     tags(
         (name = "Albums", description = "Album info, children and media previews"),

@@ -53,6 +53,41 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
         );
     }
 
+    let filter_description = media_params
+        .iter()
+        .find(|parameter| parameter["name"] == "filter")
+        .and_then(|parameter| parameter["description"].as_str())
+        .expect("filter description");
+    for needle in [
+        "Danbooru-style",
+        "pixels",
+        "duration:30~5%",
+        "type:img/vid",
+        "100...200",
+        "`K`/`M`/`G`",
+    ] {
+        assert!(
+            filter_description.contains(needle),
+            "filter description is missing {needle:?}"
+        );
+    }
+
+    let exclude_description = media_params
+        .iter()
+        .find(|parameter| parameter["name"] == "exclude")
+        .and_then(|parameter| parameter["description"].as_str())
+        .expect("exclude description");
+    assert!(exclude_description.contains("subtree"));
+
+    let album_params = spec["paths"]["/api/v1/album/{hash}"]["get"]["parameters"]
+        .as_array()
+        .expect("album parameters");
+    let mfilter = album_params
+        .iter()
+        .find(|parameter| parameter["name"] == "mfilter")
+        .expect("mfilter parameter");
+    assert_eq!(mfilter["description"], filter_description);
+
     let media_item = &spec["components"]["schemas"]["MediaItem"]["properties"];
     assert!(media_item["ratingLevel"].is_object());
     assert!(media_item["frameCount"].is_object());

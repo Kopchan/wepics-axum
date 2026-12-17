@@ -18,7 +18,9 @@ use crate::models::{Album, MediaType};
 use crate::resolvers::resolve_album;
 use crate::state::AppState;
 
-use super::filter::{MediaFilter, parse_filters, resolve_exclude};
+use super::filter::{
+    EXCLUDE_DESCRIPTION, FILTER_DESCRIPTION, MediaFilter, parse_filters, resolve_exclude,
+};
 use super::secure::link_expiry;
 use super::types::{
     ALBUM_FIELDS_QUALIFIED, AlbumItem, AlbumQuery, AlbumSort, AlbumStatsPair, Limit, MediaItem,
@@ -201,8 +203,8 @@ impl AlbumTree {
         ("alimit" = Option<String>, Query, description = "Child albums per layer, e.g. 10/10 or *"),
         ("mnest" = Option<String>, Query, description = "Nested-media flags per layer, e.g. -/+"),
         ("mtype" = Option<String>, Query, description = "Media types, e.g. img,vid,aud,ani,vec"),
-        ("mfilter" = Option<String>, Query, description = "Media meta filter"),
-        ("mexclude" = Option<String>, Query, description = "Album hashes excluded from nested previews"),
+        ("mfilter" = Option<String>, Query, description = FILTER_DESCRIPTION),
+        ("mexclude" = Option<String>, Query, description = EXCLUDE_DESCRIPTION),
         ("ancests" = Option<String>, Query, description = "Include the ancestor chain"),
         ("page" = Option<u32>, Query, description = "Page of children for /childs"),
         ("limit" = Option<String>, Query, description = "Page size for /childs, * for unlimited"),
@@ -301,8 +303,8 @@ pub async fn get_album(
         ("mlimit" = Option<String>, Query, description = "Media previews per layer, e.g. 0/30/4 or *"),
         ("mnest" = Option<String>, Query, description = "Nested-media flags per layer, e.g. -/+"),
         ("mtype" = Option<String>, Query, description = "Media types, e.g. img,vid,aud,ani,vec"),
-        ("mfilter" = Option<String>, Query, description = "Media meta filter"),
-        ("mexclude" = Option<String>, Query, description = "Album hashes excluded from nested previews"),
+        ("mfilter" = Option<String>, Query, description = FILTER_DESCRIPTION),
+        ("mexclude" = Option<String>, Query, description = EXCLUDE_DESCRIPTION),
         ("page" = Option<u32>, Query, description = "Page of direct children"),
         ("limit" = Option<String>, Query, description = "Page size, * for unlimited"),
     ),

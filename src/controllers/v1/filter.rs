@@ -21,6 +21,26 @@ use super::types::{media_type_db, parse_media_types};
 /// Upper bound on the number of conditions in one `filter`.
 const MAX_FILTERS: usize = 64;
 
+/// Markdown shown by Swagger UI for `filter` / `mfilter`.
+pub const FILTER_DESCRIPTION: &str = "\
+Danbooru-style meta filter. Conditions are comma-separated and ANDed; prefix `-` to negate one.\n\
+\n\
+**Fields:** `width`, `height`, `pixels`, `mpixels`, `size` (`filesize`), `ratio`, `date`, `duration`, `framerate`, `frames` (`frame_count`), `bitrate`, `rating` (`rating_level`), `type`, `ext` (`filetype`), `hash`.\n\
+\n\
+**Operators:** `100`, `100..200`, `100...200`, `100..`, `..200`, `<`, `<=`, `>`, `>=`. A plain number is exact; add `~N%` for an approximate match (`duration:30~5%`).\n\
+\n\
+**Units:** counts use `K`/`M`/`B` (1000-based); sizes use `K`/`M`/`G` (1024-based); durations accept `s`, `m`, `h`, `mm:ss`; ratios accept `16:9`, `16/9` or `1.78` and are compared rounded to two decimals.\n\
+\n\
+**Lists:** `type` and `ext` take `/`-separated values, e.g. `type:img/vid`, `ext:jpg/png`.\n\
+\n\
+**Negation:** negating a nullable field also matches rows where it is missing, so `-date:2024-01-01..2024-12-31` keeps undated files.\n\
+\n\
+**Examples:** `pixels:>5M`, `size:<=1M`, `ratio:>=16:9`, `-date:2024-01-01..2024-12-31`, `duration:30~5%`.";
+
+/// Markdown shown by Swagger UI for `exclude` / `mexclude`.
+pub const EXCLUDE_DESCRIPTION: &str = "\
+Comma-separated album hashes. Each album and its whole subtree are removed from a nested selection; requires `nest=true` on `/media`, or an enabled `mnest` layer on `/album` and `/childs`. Unknown hashes return `400`.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterField {
     Width,
