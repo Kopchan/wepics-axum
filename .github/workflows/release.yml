@@ -525,12 +525,14 @@ jobs:
           set -euo pipefail
           version="$VERSION"
           if git rev-parse -q --verify "refs/tags/v${version}" >/dev/null; then
-            # Re-run for an existing tag: compare the tagged commit's parent.
+            # Re-run for an existing tag: compare the previous tag with this one.
             prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "v${version}^" 2>/dev/null || true)"
+            to="v${version}"
           else
             prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)"
+            to="HEAD"
           fi
-          bash scripts/release-notes.sh "$prev" > "${RUNNER_TEMP}/whats_new.md"
+          bash scripts/release-notes.sh "$prev" "$to" > "${RUNNER_TEMP}/whats_new.md"
           {
             cat "${RUNNER_TEMP}/whats_new.md"
             cat "${RUNNER_TEMP}/downloads.md"
