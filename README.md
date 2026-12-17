@@ -172,6 +172,9 @@ licensing are in [docs/MEDIA_TOOLS.md](docs/MEDIA_TOOLS.md).
 
 ## Development
 
+Commit conventions, required checks and the pull request flow are described in
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
 ### Environment setup
 
 The repository is driven by [`just`](https://github.com/casey/just). Install
