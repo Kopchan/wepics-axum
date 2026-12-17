@@ -3,7 +3,7 @@
 # This is the compose file linked from README.md. It always pulls
 # ghcr.io/kopchan/wepics-server:latest.
 #
-#   docker compose -f docker/compose.latest.yaml up -d
+#   docker compose -f docker/compose.wepics-server.yaml up -d
 #
 # For a reproducible release, use compose.wepics-server_<version>.yaml from the
 # GitHub release page; that file pins the image to the exact version.

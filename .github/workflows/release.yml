@@ -520,7 +520,7 @@ jobs:
           generate_release_notes: true
 
       # Replace the README table with direct links to this release's native
-      # assets. The compose link stays stable and points at the `latest` asset.
+      # assets. The compose link points at the repository's latest compose file.
       - name: Update README download links
         shell: bash
         env:

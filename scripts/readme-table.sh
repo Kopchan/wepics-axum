@@ -3,8 +3,9 @@
 #
 #   scripts/readme-table.sh <version> <artifacts-dir> <output-file>
 #
-# Native links point at this version's release assets. The compose cell points
-# at docker/compose.latest.yaml on main, so it always pulls the `latest` image.
+# Native links point at this version's release assets. The compose cell opens
+# docker/compose.wepics-server.yaml on GitHub; its Download raw file button
+# saves it under that name, and the file always pulls the `latest` image.
 
 set -euo pipefail
 
@@ -20,7 +21,7 @@ trap 'rm -f "$tmp"' EXIT
 GITHUB_REPOSITORY="$repo" bash "${script_dir}/release-table.sh" \
   "$version" "$artifacts" "$tmp"
 
-latest_compose="https://raw.githubusercontent.com/${repo}/main/docker/compose.latest.yaml"
+latest_compose="docker/compose.wepics-server.yaml"
 
 awk '/^<table>/{ printing = 1 } printing { print } /^<\/table>/{ printing = 0 }' "$tmp" \
   | sed -E "s#https://github\.com/${repo}/releases/download/v${version}/compose\.[^\"]+#${latest_compose}#g" \

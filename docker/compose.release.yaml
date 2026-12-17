@@ -5,8 +5,9 @@
 #
 #   docker compose -f compose.wepics-server_0.1.1.yaml up -d
 #
-# For the latest image, use docker/compose.latest.yaml from the repository; it
-# is the compose file linked from README.md and always pulls `latest`.
+# For the latest image, use docker/compose.wepics-server.yaml from the
+# repository; it is the compose file linked from README.md and always pulls
+# `latest`.
 #
 # Run a different tag by overriding WEPICS_IMAGE:
 #

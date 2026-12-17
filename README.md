@@ -86,8 +86,9 @@ Docker image.
 The native buttons point to the exact assets of the
 [latest GitHub release](https://github.com/Kopchan/wepics-axum/releases/latest);
 the release workflow refreshes these links after every publish. The compose
-button downloads [`docker/compose.latest.yaml`](docker/compose.latest.yaml),
-which always pulls `ghcr.io/kopchan/wepics-server:latest`. The release body also
+button opens [`docker/compose.wepics-server.yaml`](docker/compose.wepics-server.yaml)
+on GitHub; use **Download raw file** to save it under that name. The file
+always pulls `ghcr.io/kopchan/wepics-server:latest`. The release body also
 contains a version-pinned `compose.wepics-server_<version>.yaml` and build
 provenance attestations.
 
@@ -105,7 +106,7 @@ provenance attestations.
   <tbody>
     <tr>
       <th>x64</th>
-      <td rowspan="2"><a href="https://raw.githubusercontent.com/Kopchan/wepics-axum/main/docker/compose.latest.yaml"><img src="https://img.shields.io/badge/-compose.yaml-2496ED?style=flat&amp;logo=docker&amp;logoColor=white" alt="compose.yaml"></a></td>
+      <td rowspan="2"><a href="docker/compose.wepics-server.yaml"><img src="https://img.shields.io/badge/-compose.yaml-2496ED?style=flat&amp;logo=docker&amp;logoColor=white" alt="compose.yaml"></a></td>
       <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.1.2/wepics-server_0.1.2_linux_x86_64.AppImage"><img src="https://img.shields.io/badge/-AppImage-4E9A06?style=flat&amp;logo=appimage&amp;logoColor=white" alt="AppImage"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.1.2/wepics-server_0.1.2_linux_amd64.deb"><img src="https://img.shields.io/badge/-deb-A80030?style=flat&amp;logo=debian&amp;logoColor=white" alt="deb"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.1.2/wepics-server_0.1.2_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td>
       <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.1.2/wepics-server_0.1.2_windows_x64-setup.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.1.2/wepics-server_0.1.2_windows_x64_en-US.msi"><img src="https://img.shields.io/badge/-msi-005A9E?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="msi"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.1.2/wepics-server_0.1.2_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td>
       <td>&mdash;</td>

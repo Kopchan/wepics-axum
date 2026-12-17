@@ -34,9 +34,14 @@ users do not need the sources or a local toolchain:
 docker compose -f compose.wepics-server_0.1.1.yaml up -d
 ```
 
-For the latest image, use the repository's
-[`docker/compose.latest.yaml`](compose.latest.yaml) — the compose file linked
-from README.md. It always pulls `ghcr.io/kopchan/wepics-server:latest`.
+For the latest image, open the repository's
+[`docker/compose.wepics-server.yaml`](compose.wepics-server.yaml) on GitHub and
+use **Download raw file** to save it. That file is linked from README.md and
+always pulls `ghcr.io/kopchan/wepics-server:latest`:
+
+```bash
+docker compose -f docker/compose.wepics-server.yaml up -d
+```
 
 The release body contains a table linking every asset, including the pinned
 compose file.
