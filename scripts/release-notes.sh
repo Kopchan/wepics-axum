@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
 # Build the "What's new" section of the release notes.
 #
-#   scripts/release-notes.sh <previous-tag>
+#   scripts/release-notes.sh [previous-tag] [to-ref]
 #
-# Lists user-visible features and fixes between <previous-tag> and HEAD without
-# the conventional-commit prefix. Build, CI, Docker, dependency and release
+# Lists user-visible features and fixes between <previous-tag> (default: the
+# start of history) and <to-ref> (default: HEAD), without the
+# conventional-commit prefix. Build, CI, Docker, dependency and release
 # housekeeping commits are skipped: they are not something a user will see.
 # Prints nothing when no commit matches.
 
 set -euo pipefail
 
 prev="${1:-}"
+to="${2:-HEAD}"
 
 if [[ -n "$prev" ]]; then
-  range="${prev}..HEAD"
+  range="${prev}..${to}"
 else
-  range="HEAD"
+  range="${to}"
 fi
 
 features=()
