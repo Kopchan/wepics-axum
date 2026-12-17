@@ -287,7 +287,7 @@ jobs:
           if-no-files-found: error
 
   docker:
-    name: Build container image (docker-${{ matrix.name }})
+    name: Build container (docker-${{ matrix.name }})
     needs: [version, test]
     if: needs.version.outputs.changed == 'true'
     strategy:
