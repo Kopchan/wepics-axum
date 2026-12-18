@@ -22,6 +22,7 @@ pub struct Album {
     /// Canonical URL name; `None` until an admin sets one.
     pub alias: Option<String>,
     /// JSON array of former aliases. Internal; the client sees `old_aliases`.
+    /// `album_old_aliases` mirrors it for indexed routing.
     #[serde(skip_serializing, default)]
     pub old_aliases: String,
     /// Age-rating level, matching the client's rating presets.

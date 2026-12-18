@@ -443,6 +443,11 @@ async fn album_and_media_metadata_match_the_client_contract() {
     assert_eq!(album_body["oldAliases"][0], "old-one");
     assert_eq!(album_body["oldAliases"][1], "old-two");
 
+    // Legacy aliases (and former hashes stored there) address the same album.
+    let (status, _, body) = send(&app, "/api/v1/album/old-one?mlimit=10").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_v1(&body)["hash"], album.hash);
+
     let preview = &album_body["media"][0];
     assert_eq!(preview["ratingLevel"], 12);
     assert!(
