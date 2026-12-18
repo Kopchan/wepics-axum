@@ -11,4 +11,5 @@ pub mod models;
 pub mod openapi;
 pub mod resolvers;
 pub mod routes;
+pub mod seed;
 pub mod state;

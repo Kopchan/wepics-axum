@@ -2,4 +2,5 @@
 
 mod album;
 mod media;
+mod rating;
 mod stats;

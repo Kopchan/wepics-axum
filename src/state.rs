@@ -115,6 +115,11 @@ impl AppState {
             .execute(&self.db)
             .await?;
 
+        // Reference data and its links to the level-only rows imported from
+        // the legacy database.
+        crate::seed::seed_age_ratings(&self.db).await?;
+        crate::seed::sync_age_rating_references(&self.db).await?;
+
         Ok(())
     }
 
