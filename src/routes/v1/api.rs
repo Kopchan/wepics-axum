@@ -23,4 +23,6 @@ pub fn router() -> Router<AppState> {
             get(controllers::v1::index_events),
         )
         .route("/index/events", get(controllers::v1::all_index_events))
+        .route("/setups", get(controllers::setups::get_setups))
+        .route("/setups/ratings", get(controllers::setups::get_ratings))
 }

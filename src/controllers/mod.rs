@@ -1,4 +1,5 @@
 mod page;
+pub mod setups;
 mod system;
 pub mod v1;
 

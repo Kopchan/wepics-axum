@@ -34,6 +34,8 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
         "/api/v1/album/{hash}/index",
         "/api/v1/album/{hash}/index/events",
         "/api/v1/index/events",
+        "/api/v1/setups",
+        "/api/v1/setups/ratings",
         "/file/v1/{album_hash}/{media_hash}",
         "/thumb/v1/{album_hash}/{media_hash}/{spec}",
         "/transc/v1/{album_hash}/{media_hash}/{spec}",

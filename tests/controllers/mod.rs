@@ -3,5 +3,6 @@
 mod cors;
 mod docs;
 mod pages;
+mod setups;
 mod static_files;
 mod v1;

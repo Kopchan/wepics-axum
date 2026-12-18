@@ -3,6 +3,7 @@
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
+use crate::controllers::setups;
 use crate::controllers::v1 as v1c;
 use crate::controllers::v1::types::{
     AlbumItem, AlbumStats, AlbumStatsPair, MediaAlbum, MediaItem, PaginateRes,
@@ -25,6 +26,7 @@ use crate::models::MediaType;
         (name = "Albums", description = "Album info, children and media previews"),
         (name = "Media", description = "Paginated media and single items"),
         (name = "Indexing", description = "Background index jobs and SSE progress"),
+        (name = "Setups", description = "Public setup values such as age ratings"),
         (name = "Files", description = "Original files served through signed links"),
         (name = "Previews", description = "Generated thumbnails and video transcodes")
     ),
@@ -38,7 +40,9 @@ use crate::models::MediaType;
         v1c::all_index_events,
         v1c::get_file,
         v1c::get_thumb,
-        v1c::get_transcode
+        v1c::get_transcode,
+        setups::get_setups,
+        setups::get_ratings
     ),
     components(schemas(
         MediaType,
@@ -49,7 +53,10 @@ use crate::models::MediaType;
         AlbumStatsPair,
         PaginateRes<MediaItem>,
         PaginateRes<AlbumItem>,
-        v1c::IndexResponse
+        v1c::IndexResponse,
+        setups::RatingItem,
+        setups::Setups,
+        setups::SetupsResponse
     ))
 )]
 pub struct ApiDoc;
