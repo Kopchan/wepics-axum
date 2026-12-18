@@ -322,6 +322,156 @@ async fn single_media_info_carries_signature_without_album() {
     drop(dir);
 }
 
+#[tokio::test]
+async fn media_links_are_signed_for_the_requested_album_identifier() {
+    let (dir, state) = setup().await;
+    let root_id = root_album_id(&state).await;
+    let album = insert_child(&state.db, root_id, "Aliased", at(1)).await;
+    let media = insert_media(
+        &state.db,
+        album.id,
+        NewMedia {
+            name: "cover.jpg",
+            hash: "cover-m",
+            date: Some(at(1)),
+            size: 8,
+        },
+    )
+    .await;
+    insert_typed_media(
+        &state.db,
+        album.id,
+        "clip.mp4",
+        "clip-m",
+        MediaType::Video,
+        320,
+        240,
+        None,
+        4096,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE albums SET alias = 'canonical', old_aliases = '[\"old-one\"]' WHERE id = ?1",
+    )
+    .bind(album.id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let source = state.media_path(&album, &media).unwrap();
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"jpegdata").unwrap();
+    // Seed the preview cache so the thumbnail request verifies the link and
+    // returns without needing libvips in tiny test environments.
+    let cached_thumb = state.thumb_dir().join("w144").join("cover-m.webp");
+    std::fs::create_dir_all(cached_thumb.parent().unwrap()).unwrap();
+    std::fs::write(&cached_thumb, b"RIFFxxxxWEBP").unwrap();
+
+    let app = app(state.clone());
+
+    // Media of the requested album is signed with the path alias, not with the
+    // canonical hash stored in the database.
+    let (status, _, body) = send(&app, "/api/v1/album/old-one/media?sort=name").await;
+    assert_eq!(status, StatusCode::OK);
+    let list = parse_v1(&body);
+    let items = list["items"].as_array().unwrap();
+    let cover = items.iter().find(|item| item["hash"] == "cover-m").unwrap();
+    assert!(cover.get("album").is_none());
+    let cover_sign = cover["sign"].as_str().unwrap();
+    let cover_exp = cover["exp"].as_i64().unwrap();
+    assert!(state.verify_media("old-one", "cover-m", cover_sign, cover_exp));
+    assert!(!state.verify_media(&album.hash, "cover-m", cover_sign, cover_exp));
+
+    let query = format!("sign={cover_sign}&exp={cover_exp}");
+    let (status, _, body) = send(&app, &format!("/file/v1/old-one/cover-m?{query}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"jpegdata");
+    let (status, _, body) = send(&app, &format!("/thumb/v1/old-one/cover-m/w144?{query}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"RIFFxxxxWEBP");
+
+    // A valid alias signature passes link validation for transcodes too; the
+    // missing source file then produces 404 instead of 403.
+    let clip = items.iter().find(|item| item["hash"] == "clip-m").unwrap();
+    let clip_sign = clip["sign"].as_str().unwrap();
+    let clip_exp = clip["exp"].as_i64().unwrap();
+    let clip_query = format!("sign={clip_sign}&exp={clip_exp}");
+    let (status, _, _) = send(
+        &app,
+        &format!("/transc/v1/old-one/clip-m/h144?{clip_query}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let canonical_sign = state.sign_media(&album.hash, "clip-m", clip_exp);
+    let (status, _, _) = send(
+        &app,
+        &format!("/transc/v1/old-one/clip-m/h144?sign={canonical_sign}&exp={clip_exp}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Requesting through the canonical alias signs links for that alias.
+    let (status, _, body) = send(&app, "/api/v1/album/canonical/media?sort=name").await;
+    assert_eq!(status, StatusCode::OK);
+    let alias_page = parse_v1(&body);
+    let alias_cover = alias_page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["hash"] == "cover-m")
+        .unwrap();
+    assert!(state.verify_media(
+        "canonical",
+        "cover-m",
+        alias_cover["sign"].as_str().unwrap(),
+        alias_cover["exp"].as_i64().unwrap()
+    ));
+
+    // Album previews of the requested album use the requested alias too.
+    let (status, _, body) = send(&app, "/api/v1/album/old-one?mlimit=10").await;
+    assert_eq!(status, StatusCode::OK);
+    let preview = &parse_v1(&body)["media"][0];
+    assert!(preview.get("album").is_none());
+    assert!(state.verify_media(
+        "old-one",
+        preview["hash"].as_str().unwrap(),
+        preview["sign"].as_str().unwrap(),
+        preview["exp"].as_i64().unwrap()
+    ));
+
+    // Nested previews carry their owning album, whose canonical hash the client
+    // uses in the media URL, so those links keep the owning album signature.
+    let (status, _, body) = send(&app, "/api/v1/album/root?alimit=10&mlimit=0/10").await;
+    assert_eq!(status, StatusCode::OK);
+    let root_body = parse_v1(&body);
+    let nested = root_body["children"][0]["media"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["hash"] == "cover-m")
+        .unwrap();
+    assert_eq!(nested["album"]["hash"], album.hash);
+    assert!(state.verify_media(
+        &album.hash,
+        "cover-m",
+        nested["sign"].as_str().unwrap(),
+        nested["exp"].as_i64().unwrap()
+    ));
+
+    // The single-media endpoint signs with the path alias as well.
+    let (status, _, body) = send(&app, "/api/v1/album/old-one/media/cover-m").await;
+    assert_eq!(status, StatusCode::OK);
+    let single = parse_v1(&body);
+    assert!(state.verify_media(
+        "old-one",
+        "cover-m",
+        single["sign"].as_str().unwrap(),
+        single["exp"].as_i64().unwrap()
+    ));
+
+    drop(dir);
+}
+
 async fn insert_media_album(state: &wepics_server::state::AppState) -> i64 {
     crate::common::insert_album(&state.db, "Trip", "abc123")
         .await

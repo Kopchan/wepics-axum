@@ -79,6 +79,7 @@ pub async fn list_media(
         &state,
         &MediaSelection {
             album_id: album.id,
+            context_album_hash: &album_hash,
             nested,
             types: &types,
             filters: &filters,
@@ -115,5 +116,11 @@ pub async fn get_media(
     let album = resolve_album(&state, &album_hash).await?;
     let media = resolve_media(&state, &album, &media_hash).await?;
 
-    Ok(Json(MediaItem::new(&state, &album, &media, link_expiry())))
+    Ok(Json(MediaItem::new(
+        &state,
+        &album,
+        &media,
+        &album_hash,
+        link_expiry(),
+    )))
 }

@@ -370,6 +370,9 @@ struct MediaParts<'a> {
     /// Whether `album` is serialized. It is omitted when the media belongs to
     /// the album being viewed, because the URL already carries that hash.
     include_album: bool,
+    /// Album identifier used for the link signature when it differs from the
+    /// canonical album hash (media of the album in the request path).
+    sign_album_hash: Option<&'a str>,
     name: &'a str,
     hash: &'a str,
     media_type: MediaType,
@@ -385,13 +388,23 @@ struct MediaParts<'a> {
 
 impl MediaItem {
     /// Single-media response: the album is implied by the request path.
-    pub fn new(state: &AppState, album: &Album, media: &Media, exp: i64) -> Self {
+    ///
+    /// The signature uses the identifier from the request path so links built
+    /// by the client with that same identifier verify against it.
+    pub fn new(
+        state: &AppState,
+        album: &Album,
+        media: &Media,
+        requested_album_hash: &str,
+        exp: i64,
+    ) -> Self {
         Self::from_parts(
             state,
             exp,
             MediaParts {
                 album: media_album(album),
                 include_album: false,
+                sign_album_hash: Some(requested_album_hash),
                 name: &media.name,
                 hash: &media.hash,
                 media_type: media.r#type,
@@ -407,9 +420,17 @@ impl MediaItem {
         )
     }
 
-    /// Builds an item from a joined row. `context_album_id` is the album in the
-    /// request path: media that belong to it are serialized without `album`.
-    fn from_row(state: &AppState, row: MediaRow, exp: i64, context_album_id: i64) -> Self {
+    /// Builds an item from a joined row. `context_album_id` and
+    /// `context_album_hash` describe the album in the request path: media that
+    /// belong to it are serialized without `album` and signed with the
+    /// requested hash/alias, which is what the client uses in the media URL.
+    fn from_row(
+        state: &AppState,
+        row: MediaRow,
+        exp: i64,
+        context_album_id: i64,
+        context_album_hash: &str,
+    ) -> Self {
         let include_album = row.album_id != context_album_id;
         Self::from_parts(
             state,
@@ -423,6 +444,7 @@ impl MediaItem {
                     rating_level: row.album_rating_level,
                 },
                 include_album,
+                sign_album_hash: (!include_album).then_some(context_album_hash),
                 name: &row.name,
                 hash: &row.hash,
                 media_type: row.media_type,
@@ -439,31 +461,47 @@ impl MediaItem {
     }
 
     fn from_parts(state: &AppState, exp: i64, parts: MediaParts<'_>) -> Self {
-        let (name, ext) = split_file_name(parts.name);
-        let bitrate = parts
-            .duration
+        let MediaParts {
+            album,
+            include_album,
+            sign_album_hash,
+            name: raw_name,
+            hash,
+            media_type,
+            width,
+            height,
+            duration,
+            framerate,
+            frame_count,
+            date,
+            size,
+            rating_level,
+        } = parts;
+        let (name, ext) = split_file_name(raw_name);
+        let bitrate = duration
             .filter(|duration| *duration > 0.0)
-            .map(|duration| parts.size as f64 * 8.0 / duration);
+            .map(|duration| size as f64 * 8.0 / duration);
+        let sign_album_hash = sign_album_hash.unwrap_or(&album.hash);
 
         Self {
-            hash: parts.hash.to_string(),
-            sign: state.sign_media(&parts.album.hash, parts.hash, exp),
+            hash: hash.to_string(),
+            sign: state.sign_media(sign_album_hash, hash, exp),
             exp,
             name,
             ext,
-            media_type: media_type_name(parts.media_type),
-            ratio: (parts.height > 0).then(|| parts.width as f64 / parts.height as f64),
-            width: parts.width,
-            height: parts.height,
-            size: parts.size,
-            date: parts.date,
-            rating_level: parts.rating_level,
-            album: parts.include_album.then_some(parts.album),
+            media_type: media_type_name(media_type),
+            ratio: (height > 0).then(|| width as f64 / height as f64),
+            width,
+            height,
+            size,
+            date,
+            rating_level,
+            album: include_album.then_some(album),
             reactions: None,
-            duration: parts.duration,
+            duration,
             bitrate,
-            framerate: parts.framerate,
-            frame_count: parts.frame_count,
+            framerate,
+            frame_count,
         }
     }
 }
@@ -1267,6 +1305,8 @@ struct MediaRow {
 /// Everything needed to select a portion of an album's media.
 pub struct MediaSelection<'a> {
     pub album_id: i64,
+    /// Album identifier from the request path, used for media signatures.
+    pub context_album_hash: &'a str,
     /// Include media of every descendant album.
     pub nested: bool,
     pub types: &'a [MediaType],
@@ -1365,7 +1405,15 @@ pub async fn load_media_items(
     let rows: Vec<MediaRow> = builder.build_query_as().fetch_all(&state.db).await?;
     Ok(rows
         .into_iter()
-        .map(|row| MediaItem::from_row(state, row, selection.exp, selection.album_id))
+        .map(|row| {
+            MediaItem::from_row(
+                state,
+                row,
+                selection.exp,
+                selection.album_id,
+                selection.context_album_hash,
+            )
+        })
         .collect())
 }
 
@@ -1408,6 +1456,9 @@ pub struct MediaPreview<'a> {
     /// Album from the request path; media owned by it are serialized without
     /// their `album`, which the client already knows from the URL.
     pub context_album_id: i64,
+    /// Album identifier from the request path, used for those media
+    /// signatures so the client's links with the same path alias verify.
+    pub context_album_hash: &'a str,
     /// Include media of every descendant album.
     pub nested: bool,
     pub types: &'a [MediaType],
@@ -1597,6 +1648,7 @@ pub async fn load_media_previews(
                 row,
                 preview.exp,
                 preview.context_album_id,
+                preview.context_album_hash,
             ));
     }
 

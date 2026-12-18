@@ -64,12 +64,14 @@ struct AlbumTree {
 impl AlbumTree {
     /// Loads all albums, previews and stats needed for one response.
     ///
-    /// `context_album_id` is the album from the request path; media owned by it
-    /// are serialized without their `album`.
+    /// `context_album_id` and `context_album_hash` describe the album from the
+    /// request path; media owned by it are serialized without their `album` and
+    /// signed with the requested identifier.
     async fn load(
         state: &AppState,
         roots: &[Album],
         context_album_id: i64,
+        context_album_hash: &str,
         config: &AlbumBuildConfig<'_>,
         extra_stats: &[i64],
     ) -> Result<Self, AppError> {
@@ -131,6 +133,7 @@ impl AlbumTree {
                     ids,
                     &MediaPreview {
                         context_album_id,
+                        context_album_hash,
                         nested,
                         types: config.media_types,
                         filters: config.media_filters,
@@ -265,6 +268,7 @@ pub async fn get_album(
         &state,
         std::slice::from_ref(&album),
         album.id,
+        &hash,
         &config,
         &ancestor_ids,
     )
@@ -365,7 +369,7 @@ pub async fn list_children(
         media_exclude: &media_exclude,
         exp: link_expiry(),
     };
-    let tree = AlbumTree::load(&state, &children, album.id, &config, &[]).await?;
+    let tree = AlbumTree::load(&state, &children, album.id, &hash, &config, &[]).await?;
     let items = children
         .iter()
         .map(|child| tree.build_item(child.id))
