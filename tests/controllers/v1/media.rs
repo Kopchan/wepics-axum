@@ -439,8 +439,8 @@ async fn media_links_are_signed_for_the_requested_album_identifier() {
         preview["exp"].as_i64().unwrap()
     ));
 
-    // Nested previews carry their owning album, whose canonical hash the client
-    // uses in the media URL, so those links keep the owning album signature.
+    // Nested previews carry their owning album and are signed with its alias
+    // when it has one; the client builds the media URL from the same alias.
     let (status, _, body) = send(&app, "/api/v1/album/root?alimit=10&mlimit=0/10").await;
     assert_eq!(status, StatusCode::OK);
     let root_body = parse_v1(&body);
@@ -451,7 +451,14 @@ async fn media_links_are_signed_for_the_requested_album_identifier() {
         .find(|item| item["hash"] == "cover-m")
         .unwrap();
     assert_eq!(nested["album"]["hash"], album.hash);
+    assert_eq!(nested["album"]["alias"], "canonical");
     assert!(state.verify_media(
+        "canonical",
+        "cover-m",
+        nested["sign"].as_str().unwrap(),
+        nested["exp"].as_i64().unwrap()
+    ));
+    assert!(!state.verify_media(
         &album.hash,
         "cover-m",
         nested["sign"].as_str().unwrap(),

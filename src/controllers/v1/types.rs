@@ -371,7 +371,8 @@ struct MediaParts<'a> {
     /// the album being viewed, because the URL already carries that hash.
     include_album: bool,
     /// Album identifier used for the link signature when it differs from the
-    /// canonical album hash (media of the album in the request path).
+    /// owning album's canonical hash (media of the album in the request path).
+    /// When omitted, the owning album's alias is preferred over its hash.
     sign_album_hash: Option<&'a str>,
     name: &'a str,
     hash: &'a str,
@@ -424,6 +425,8 @@ impl MediaItem {
     /// `context_album_hash` describe the album in the request path: media that
     /// belong to it are serialized without `album` and signed with the
     /// requested hash/alias, which is what the client uses in the media URL.
+    /// Media from other albums are signed with their owning album's alias when
+    /// present, otherwise with its canonical hash.
     fn from_row(
         state: &AppState,
         row: MediaRow,
@@ -481,7 +484,9 @@ impl MediaItem {
         let bitrate = duration
             .filter(|duration| *duration > 0.0)
             .map(|duration| size as f64 * 8.0 / duration);
-        let sign_album_hash = sign_album_hash.unwrap_or(&album.hash);
+        let sign_album_hash = sign_album_hash
+            .or(album.alias.as_deref())
+            .unwrap_or(&album.hash);
 
         Self {
             hash: hash.to_string(),
