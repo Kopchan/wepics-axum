@@ -355,13 +355,13 @@ async fn sync_indexes_files_and_discovers_child_albums() {
 
     // The subdirectory became a child album with its own (not yet indexed) row.
     let winter: Album = sqlx::query_as(
-        "SELECT id, name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, guest_allow, indexed_at, sort_name, created_at, updated_at
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, access, hidden, title, description, indexed_at, sort_name, created_at, updated_at
          FROM albums WHERE path = 'Winter'",
     )
     .fetch_one(&state.db)
     .await
     .unwrap();
-    assert_eq!(winter.name, "Winter");
+    assert_eq!(winter.path_name, "Winter");
     assert_eq!(winter.parent_id, Some(root_id));
     assert_eq!(winter.path, "Winter");
     assert_eq!(winter.indexed_at, None);
@@ -599,7 +599,7 @@ async fn symlinked_album_directory_is_indexed() {
     wait_for_indexed(&state, root_id, since).await;
 
     let moe: Album = sqlx::query_as(
-        "SELECT id, name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, guest_allow, indexed_at, sort_name, created_at, updated_at \
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, access, hidden, title, description, indexed_at, sort_name, created_at, updated_at \
          FROM albums WHERE path = 'Moe'",
     )
     .fetch_one(&state.db)

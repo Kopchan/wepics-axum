@@ -39,6 +39,14 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
         "/file/v1/{album_hash}/{media_hash}",
         "/thumb/v1/{album_hash}/{media_hash}/{spec}",
         "/transc/v1/{album_hash}/{media_hash}/{spec}",
+        "/api/v1/auth/signup",
+        "/api/v1/auth/login",
+        "/api/v1/auth/logout",
+        "/api/v1/users",
+        "/api/v1/album/{hash}/access",
+        "/api/v1/tags",
+        "/api/v1/tags/{id}",
+        "/api/v1/album/{album}/media/{media}/tag",
     ] {
         assert!(spec["paths"][path].is_object(), "missing path {path}");
     }

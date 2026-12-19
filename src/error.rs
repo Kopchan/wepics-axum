@@ -8,6 +8,7 @@ use serde_json::json;
 pub enum AppError {
     NotFound,
     BadRequest(String),
+    Conflict(String),
     Forbidden(String),
     NotImplemented(String),
     Internal(String),
@@ -20,6 +21,7 @@ impl std::fmt::Display for AppError {
         match self {
             AppError::NotFound => write!(f, "not found"),
             AppError::BadRequest(message) => write!(f, "bad request: {message}"),
+            AppError::Conflict(message) => write!(f, "conflict: {message}"),
             AppError::Forbidden(message) => write!(f, "forbidden: {message}"),
             AppError::NotImplemented(message) => write!(f, "not implemented: {message}"),
             AppError::Internal(message) => write!(f, "internal error: {message}"),
@@ -34,6 +36,7 @@ impl std::error::Error for AppError {
         match self {
             AppError::NotFound
             | AppError::BadRequest(_)
+            | AppError::Conflict(_)
             | AppError::Forbidden(_)
             | AppError::NotImplemented(_)
             | AppError::Internal(_) => None,
@@ -67,6 +70,7 @@ impl IntoResponse for AppError {
         let (status, message) = match self {
             AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
+            AppError::Conflict(message) => (StatusCode::CONFLICT, message),
             AppError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             AppError::NotImplemented(message) => (StatusCode::NOT_IMPLEMENTED, message),
             AppError::Internal(message) => {

@@ -67,8 +67,8 @@ WHERE duplica.media_id <> excluded.media_id
    OR duplica.data <> excluded.data
 "#;
 
-const ALBUM_SELECT: &str = "SELECT id, name, hash, parent_id, path, alias, old_aliases, \
-     rating_level, order_level, guest_allow, indexed_at, sort_name, \
+const ALBUM_SELECT: &str = "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, \
+     rating_level, order_level, access, hidden, title, description, indexed_at, sort_name, \
      created_at, updated_at FROM albums WHERE id = ?1";
 
 /// Options for a manual index request.
@@ -221,7 +221,7 @@ impl Progress {
             job_id: self.job_id,
             root_hash: self.root_hash.clone(),
             album_hash: album.hash.clone(),
-            album_name: album.name.clone(),
+            album_name: album.path_name.clone(),
             phase,
             files_done: self.files_done,
             files_total: self.files_total,
@@ -545,7 +545,7 @@ async fn sync_one(
         let mut new_albums = 0_u64;
         for child in &dirs {
             let inserted = sqlx::query(
-                "INSERT INTO albums (name, hash, sort_name, parent_id, path)
+                "INSERT INTO albums (path_name, hash, sort_name, parent_id, path)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(path) DO NOTHING",
             )

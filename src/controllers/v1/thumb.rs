@@ -17,6 +17,8 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 
+use crate::access::can_view_album;
+use crate::auth::Viewer;
 use crate::error::AppError;
 use crate::helpers::thumb::{NO_COVER, parse_spec, render, render_cover};
 use crate::models::{Media, MediaType};
@@ -50,11 +52,15 @@ pub async fn get_thumb(
     State(state): State<AppState>,
     UrlPath((album_hash, media_hash, spec)): UrlPath<(String, String, String)>,
     Query(query): Query<LinkQuery>,
+    viewer: Viewer,
 ) -> Result<Response, AppError> {
     let exp = verify_link(&state, &album_hash, &media_hash, &query)?;
 
     let (direction, size) = parse_spec(&spec, &state.config.preview.sizes)?;
     let album = resolve_album(&state, &album_hash).await?;
+    if !can_view_album(&state.db, &viewer, album.id).await? {
+        return Err(AppError::Forbidden("no access to this album".into()));
+    }
     let media = resolve_media(&state, &album, &media_hash).await?;
 
     if !matches!(

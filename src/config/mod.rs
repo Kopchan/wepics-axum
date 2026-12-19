@@ -231,6 +231,25 @@ pub struct CacheConfig {
     pub static_recheck: Duration,
 }
 
+/// Authentication and registration settings.
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    /// Whether `POST /api/v2/auth/signup` is open to new users.
+    pub allow_signup: bool,
+    /// Lifetime of a bearer token, in days.
+    pub token_days: u32,
+    /// Optional administrator created on first start when the database has no
+    /// administrator yet.
+    pub bootstrap_admin: Option<BootstrapAdmin>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BootstrapAdmin {
+    pub login: String,
+    pub password: String,
+    pub nickname: String,
+}
+
 /// Effective configuration after merging the file, environment and CLI.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -240,6 +259,7 @@ pub struct AppConfig {
     pub preview: PreviewConfig,
     pub tools: ToolsConfig,
     pub cache: CacheConfig,
+    pub auth: AuthConfig,
     pub log: log::LogConfig,
 }
 
@@ -287,6 +307,11 @@ impl AppConfig {
             },
             cache: CacheConfig {
                 static_recheck: Duration::from_millis(DEFAULT_STATIC_RECHECK_MS),
+            },
+            auth: AuthConfig {
+                allow_signup: true,
+                token_days: 30,
+                bootstrap_admin: None,
             },
             log: log::LogConfig::defaults(),
         }

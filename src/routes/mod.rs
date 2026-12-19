@@ -1,4 +1,5 @@
 pub mod v1;
+pub mod v2;
 
 use axum::Router;
 use axum::extract::Request;
@@ -72,7 +73,8 @@ pub fn app(state: AppState) -> Router {
             "/public",
             ServeDir::new(&public_dir).append_index_html_on_directories(false),
         )
-        .nest("/api/v1", v1::api::router())
+        .nest("/api/v1", v1::router())
+        .nest("/api/v2", v2::router())
         .nest("/file/v1", v1::files::router())
         .nest("/thumb/v1", v1::thumb::router())
         .nest("/transc/v1", v1::transc::router())

@@ -10,7 +10,11 @@ mod thumb;
 mod transc;
 pub mod types;
 
-pub use album::{__path_get_album, __path_list_children, get_album, list_children};
+pub use album::AlbumPatch;
+pub use album::{
+    __path_get_album, __path_list_children, __path_update_album, get_album, list_children,
+    update_album,
+};
 pub use file::{__path_get_file, get_file};
 pub use index::{
     __path_all_index_events, __path_index_events, __path_start_index, IndexResponse,

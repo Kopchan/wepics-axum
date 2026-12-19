@@ -12,6 +12,8 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
 use utoipa::ToSchema;
 
+use crate::access::can_view_album;
+use crate::auth::Viewer;
 use crate::error::AppError;
 use crate::helpers::flags::flag;
 use crate::hubs::indexer::IndexEvent;
@@ -55,8 +57,12 @@ pub async fn start_index(
     State(state): State<AppState>,
     Path(hash): Path<String>,
     Query(query): Query<IndexQuery>,
+    viewer: Viewer,
 ) -> Result<Json<IndexResponse>, AppError> {
     let album = resolve_album(&state, &hash).await?;
+    if !can_view_album(&state.db, &viewer, album.id).await? {
+        return Err(AppError::Forbidden("no access to this album".into()));
+    }
     let options = IndexOptions {
         force: flag(query.force.as_deref()),
         nested: flag(query.nested.as_deref()),
@@ -87,8 +93,12 @@ type SseStream = axum::response::sse::KeepAliveStream<EventStream>;
 pub async fn index_events(
     State(state): State<AppState>,
     Path(hash): Path<String>,
+    viewer: Viewer,
 ) -> Result<Sse<SseStream>, AppError> {
     let album = resolve_album(&state, &hash).await?;
+    if !can_view_album(&state.db, &viewer, album.id).await? {
+        return Err(AppError::Forbidden("no access to this album".into()));
+    }
 
     let hub = state.index_hub();
     let receiver = hub.subscribe();

@@ -9,14 +9,19 @@ use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use serde::{Deserialize, Deserializer};
 use sqlx::{QueryBuilder, Sqlite};
+use utoipa::ToSchema;
 
+use crate::access::{can_view_album, push_album_visible, visible_album_ids};
+use crate::auth::Viewer;
 use crate::error::AppError;
 use crate::helpers::flags::flag;
 use crate::indexer::{self, SyncStart};
-use crate::models::{Album, MediaType};
+use crate::models::{Album, AlbumAccess, MediaType, natural_sort_key};
 use crate::resolvers::resolve_album;
 use crate::state::AppState;
+use crate::tag_filter;
 
 use super::filter::{
     EXCLUDE_DESCRIPTION, FILTER_DESCRIPTION, MediaFilter, parse_filters, resolve_exclude,
@@ -45,7 +50,9 @@ struct AlbumBuildConfig<'a> {
     album_sort: &'a [AlbumSort],
     media_types: &'a [MediaType],
     media_filters: &'a [MediaFilter],
+    media_tag_filters: &'a [crate::tag_filter::TagFilter],
     media_exclude: &'a [i64],
+    visible: &'a [i64],
     exp: i64,
 }
 
@@ -104,6 +111,7 @@ impl AlbumTree {
                 &parent_ids,
                 config.album_sort,
                 limit_option(config.alimits[level]),
+                config.visible,
             )
             .await?;
 
@@ -137,7 +145,9 @@ impl AlbumTree {
                         nested,
                         types: config.media_types,
                         filters: config.media_filters,
+                        tag_filters: config.media_tag_filters,
                         exclude: config.media_exclude,
+                        visible: config.visible,
                         sorts: config.media_sort,
                         limit: limit_option(limit),
                         exp: config.exp,
@@ -193,7 +203,149 @@ impl AlbumTree {
     }
 }
 
-/// `GET /api/v1/album/{hash}`.
+/// Editable album fields. Absent fields stay unchanged; `null` clears a
+/// nullable field.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumPatch {
+    #[serde(default)]
+    pub path_name: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub alias: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub old_aliases: Option<Option<Vec<String>>>,
+    #[serde(default)]
+    pub access: Option<AlbumAccess>,
+    #[serde(default)]
+    pub hidden: Option<bool>,
+}
+
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+fn clean_text(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn validate_alias(value: Option<String>) -> Result<Option<String>, AppError> {
+    let value = clean_text(value);
+    if let Some(alias) = &value
+        && (alias.contains('/')
+            || alias.contains('?')
+            || alias.contains('#')
+            || alias.chars().any(char::is_whitespace))
+    {
+        return Err(AppError::BadRequest(
+            "alias must be a single URL segment".into(),
+        ));
+    }
+    Ok(value)
+}
+
+/// `POST|PATCH /api/v1/album/{hash}` - edit the display fields and access.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/album/{hash}",
+    tag = "Albums",
+    params(
+        ("hash" = String, Path, description = "Album hash"),
+    ),
+    request_body = AlbumPatch,
+    responses(
+        (status = 200, description = "Updated album", body = AlbumItem),
+        (status = 400, description = "Invalid value", body = String, content_type = "text/plain"),
+        (status = 403, description = "Administrator rights required", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album not found", body = String, content_type = "text/plain"),
+        (status = 409, description = "Alias already taken", body = String, content_type = "text/plain"),
+    )
+)]
+pub async fn update_album(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    viewer: Viewer,
+    Json(patch): Json<AlbumPatch>,
+) -> Result<Json<AlbumItem>, AppError> {
+    viewer.require_admin()?;
+    let album = resolve_album(&state, &hash).await?;
+
+    let path_name = patch
+        .path_name
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| album.path_name.clone());
+
+    let mut old_aliases: Vec<String> = serde_json::from_str(&album.old_aliases).unwrap_or_default();
+    let alias = match patch.alias {
+        Some(alias) => {
+            let alias = validate_alias(alias)?;
+            if alias != album.alias
+                && let Some(previous) = &album.alias
+                && !old_aliases.contains(previous)
+            {
+                old_aliases.push(previous.clone());
+            }
+            alias
+        }
+        None => album.alias.clone(),
+    };
+    if let Some(value) = patch.old_aliases {
+        old_aliases = value.unwrap_or_default();
+        old_aliases.retain(|value| !value.trim().is_empty());
+    }
+
+    let title = match patch.title {
+        Some(title) => clean_text(title),
+        None => album.title.clone(),
+    };
+    let description = match patch.description {
+        Some(description) => description.filter(|value| !value.trim().is_empty()),
+        None => album.description.clone(),
+    };
+    let access = patch.access.unwrap_or(album.access);
+    let hidden = patch.hidden.unwrap_or(album.hidden);
+    let sort_name = natural_sort_key(&path_name);
+    let old_aliases = serde_json::to_string(&old_aliases).unwrap_or_else(|_| "[]".into());
+
+    sqlx::query(
+        "UPDATE albums SET path_name = ?1, title = ?2, description = ?3, alias = ?4, \
+         old_aliases = ?5, access = ?6, hidden = ?7, sort_name = ?8 WHERE id = ?9",
+    )
+    .bind(&path_name)
+    .bind(&title)
+    .bind(&description)
+    .bind(&alias)
+    .bind(&old_aliases)
+    .bind(access)
+    .bind(hidden)
+    .bind(&sort_name)
+    .bind(album.id)
+    .execute(&state.db)
+    .await
+    .map_err(|err| match err {
+        sqlx::Error::Database(database) if database.is_unique_violation() => {
+            AppError::Conflict("alias is already taken".into())
+        }
+        other => AppError::Database(other),
+    })?;
+
+    let album = resolve_album(&state, &hash).await?;
+    let stats = load_album_stats_map(&state.db, &[album.id]).await?;
+    let stats = stats.get(&album.id).copied().unwrap_or_default();
+    Ok(Json(AlbumItem::new(&album, stats)))
+}
+
+/// GET /api/v1/album/{hash}.
 #[utoipa::path(
     get,
     path = "/api/v1/album/{hash}",
@@ -206,6 +358,7 @@ impl AlbumTree {
         ("alimit" = Option<String>, Query, description = "Child albums per layer, e.g. 10/10 or *"),
         ("mnest" = Option<String>, Query, description = "Nested-media flags per layer, e.g. -/+"),
         ("mtype" = Option<String>, Query, description = "Media types, e.g. img,vid,aud,ani,vec"),
+        ("mtag" = Option<String>, Query, description = "Comma-separated tag names; all must match"),
         ("mfilter" = Option<String>, Query, description = FILTER_DESCRIPTION),
         ("mexclude" = Option<String>, Query, description = EXCLUDE_DESCRIPTION),
         ("ancests" = Option<String>, Query, description = "Include the ancestor chain"),
@@ -222,8 +375,17 @@ pub async fn get_album(
     State(state): State<AppState>,
     Path(hash): Path<String>,
     Query(query): Query<AlbumQuery>,
+    viewer: Viewer,
 ) -> Result<Json<AlbumItem>, AppError> {
     let album = resolve_album(&state, &hash).await?;
+    if !can_view_album(&state.db, &viewer, album.id).await? {
+        return Err(AppError::Forbidden("no access to this album".into()));
+    }
+    let mut visible = visible_album_ids(&state.db, &viewer).await?;
+    if !visible.contains(&album.id) {
+        // A hidden album still opens by hash, and its own media must be shown.
+        visible.push(album.id);
+    }
 
     // A stale or never-indexed album starts a background scan and the current
     // (possibly empty) index is returned immediately.
@@ -240,6 +402,7 @@ pub async fn get_album(
     let mlimits = parse_layer_limits(query.mlimit.as_deref(), DEFAULT_MLIMITS)?;
     let mnests = parse_layer_bools(query.mnest.as_deref());
     let media_filters = parse_filters(query.mfilter.as_deref())?;
+    let media_tag_filters = tag_filter::load(&state.db, &viewer, query.mtag.as_deref()).await?;
     let media_exclude = resolve_exclude(&state.db, query.mexclude.as_deref()).await?;
     if !media_exclude.is_empty() && !mnests.iter().any(|nested| *nested) {
         return Err(AppError::BadRequest("mexclude requires mnest".to_string()));
@@ -261,7 +424,9 @@ pub async fn get_album(
         album_sort: &album_sort,
         media_types: &media_types,
         media_filters: &media_filters,
+        media_tag_filters: &media_tag_filters,
         media_exclude: &media_exclude,
+        visible: &visible,
         exp,
     };
     let tree = AlbumTree::load(
@@ -307,6 +472,7 @@ pub async fn get_album(
         ("mlimit" = Option<String>, Query, description = "Media previews per layer, e.g. 0/30/4 or *"),
         ("mnest" = Option<String>, Query, description = "Nested-media flags per layer, e.g. -/+"),
         ("mtype" = Option<String>, Query, description = "Media types, e.g. img,vid,aud,ani,vec"),
+        ("mtag" = Option<String>, Query, description = "Comma-separated tag names; all must match"),
         ("mfilter" = Option<String>, Query, description = FILTER_DESCRIPTION),
         ("mexclude" = Option<String>, Query, description = EXCLUDE_DESCRIPTION),
         ("page" = Option<u32>, Query, description = "Page of direct children"),
@@ -322,8 +488,13 @@ pub async fn list_children(
     State(state): State<AppState>,
     Path(hash): Path<String>,
     Query(query): Query<AlbumQuery>,
+    viewer: Viewer,
 ) -> Result<Json<PaginateRes<AlbumItem>>, AppError> {
     let album = resolve_album(&state, &hash).await?;
+    if !can_view_album(&state.db, &viewer, album.id).await? {
+        return Err(AppError::Forbidden("no access to this album".into()));
+    }
+    let visible = visible_album_ids(&state.db, &viewer).await?;
 
     let album_sort = parse_album_sort(query.asort.as_deref())?;
     let media_sort = parse_media_sort(query.msort.as_deref())?;
@@ -332,6 +503,7 @@ pub async fn list_children(
     let mlimits = parse_layer_limits(query.mlimit.as_deref(), DEFAULT_CHILD_MLIMITS)?;
     let mnests = parse_layer_bools(query.mnest.as_deref());
     let media_filters = parse_filters(query.mfilter.as_deref())?;
+    let media_tag_filters = tag_filter::load(&state.db, &viewer, query.mtag.as_deref()).await?;
     let media_exclude = resolve_exclude(&state.db, query.mexclude.as_deref()).await?;
     if !media_exclude.is_empty() && !mnests.iter().any(|nested| *nested) {
         return Err(AppError::BadRequest("mexclude requires mnest".to_string()));
@@ -351,12 +523,12 @@ pub async fn list_children(
         Limit::Fixed(limit) => (Some(limit), i64::from(page - 1) * i64::from(limit)),
     };
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums WHERE parent_id = ?1")
-        .bind(album.id)
-        .fetch_one(&state.db)
-        .await?;
+    let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM albums WHERE parent_id = ");
+    count.push_bind(album.id);
+    push_album_visible(&mut count, &visible);
+    let total: i64 = count.build_query_scalar().fetch_one(&state.db).await?;
 
-    let children = load_children(&state, &album, &album_sort, limit, offset).await?;
+    let children = load_children(&state, &album, &album_sort, limit, offset, &visible).await?;
 
     let config = AlbumBuildConfig {
         alimits: &alimits,
@@ -366,7 +538,9 @@ pub async fn list_children(
         album_sort: &album_sort,
         media_types: &media_types,
         media_filters: &media_filters,
+        media_tag_filters: &media_tag_filters,
         media_exclude: &media_exclude,
+        visible: &visible,
         exp: link_expiry(),
     };
     let tree = AlbumTree::load(&state, &children, album.id, &hash, &config, &[]).await?;
@@ -396,6 +570,7 @@ async fn load_children(
     sorts: &[AlbumSort],
     limit: Option<u32>,
     offset: i64,
+    visible: &[i64],
 ) -> Result<Vec<Album>, AppError> {
     let mut builder = QueryBuilder::<Sqlite>::new("SELECT ");
     builder.push(ALBUM_FIELDS_QUALIFIED);
@@ -404,6 +579,7 @@ async fn load_children(
          WHERE albums.parent_id = ",
     );
     builder.push_bind(album.id);
+    crate::access::push_album_visible(&mut builder, visible);
     push_album_order(&mut builder, sorts);
 
     match limit {

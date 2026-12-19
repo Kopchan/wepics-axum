@@ -171,6 +171,26 @@ Portable builds ship the LGPL FFmpeg and a prebuilt libvips under `tools/`.
 | --- | --- | --- |
 | `static_recheck_ms` | `5000` | How long a precompressed static file is trusted before its source `mtime` is checked again. `0` re-checks every request. |
 
+## `[auth]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `allow_signup` | `true` | Open registration at `POST /api/v1/auth/signup`. |
+| `token_days` | `30` | Bearer token lifetime in days. |
+| `bootstrap_admin_login` | — | Login of an administrator created on first start when no administrator exists. |
+| `bootstrap_admin_password` | — | Password for `bootstrap_admin_login`; both keys must be set together. |
+| `bootstrap_admin_nickname` | login | Optional display name for the bootstrap administrator. |
+
+The same keys are available as `AUTH_ALLOW_SIGNUP`, `AUTH_TOKEN_DAYS`,
+`AUTH_BOOTSTRAP_ADMIN_LOGIN`, `AUTH_BOOTSTRAP_ADMIN_PASSWORD` and
+`AUTH_BOOTSTRAP_ADMIN_NICKNAME`, and as `--auth-*` command-line flags.
+
+A one-off administrator can also be created without starting the server:
+
+```bash
+wepics-server admin create --login admin --password change-me --nickname Admin
+```
+
 ## Logging
 
 Logging is configured by `[log]`, named sinks and per-module overrides. The

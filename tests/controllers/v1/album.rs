@@ -417,7 +417,7 @@ async fn album_and_media_metadata_match_the_client_contract() {
 
     sqlx::query(
         "UPDATE albums SET alias = 'canonical', old_aliases = '[\"old-one\",\"old-two\"]', \
-         rating_level = 18, order_level = 7, guest_allow = 1 WHERE id = ?1",
+         rating_level = 18, order_level = 7, access = 'public' WHERE id = ?1",
     )
     .bind(album.id)
     .execute(&state.db)
@@ -439,7 +439,7 @@ async fn album_and_media_metadata_match_the_client_contract() {
     assert_eq!(album_body["alias"], "canonical");
     assert_eq!(album_body["ratingLevel"], 18);
     assert_eq!(album_body["orderLevel"], 7);
-    assert_eq!(album_body["guestAllow"], true);
+    assert_eq!(album_body["access"], "public");
     assert_eq!(album_body["oldAliases"][0], "old-one");
     assert_eq!(album_body["oldAliases"][1], "old-two");
 

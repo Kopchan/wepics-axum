@@ -6,3 +6,4 @@ mod pages;
 mod setups;
 mod static_files;
 mod v1;
+mod v2;

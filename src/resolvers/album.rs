@@ -2,8 +2,8 @@ use crate::error::AppError;
 use crate::models::Album;
 use crate::state::AppState;
 
-const ALBUM_SELECT: &str = "SELECT id, name, hash, parent_id, path, alias, old_aliases, \
-     rating_level, order_level, guest_allow, indexed_at, sort_name, \
+const ALBUM_SELECT: &str = "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, \
+     rating_level, order_level, access, hidden, title, description, indexed_at, sort_name, \
      created_at, updated_at FROM albums \
      WHERE hash = ?1 OR alias = ?1 \
         OR id IN (SELECT album_id FROM album_old_aliases WHERE alias = ?1) \

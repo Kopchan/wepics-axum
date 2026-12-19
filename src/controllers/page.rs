@@ -94,12 +94,12 @@ async fn render_bot_page(
     let title = if is_root {
         SITE_NAME.to_string()
     } else {
-        format!("{} — {SITE_NAME}", album.name)
+        format!("{} - {SITE_NAME}", album.display_title())
     };
     let description = if is_root {
         DEFAULT_DESCRIPTION.to_string()
     } else {
-        format!("Альбом «{}», {media_count} медиа.", album.name)
+        format!("Альбом «{}», {media_count} медиа.", album.display_title())
     };
 
     let canonical_path = if is_root {
@@ -123,7 +123,13 @@ async fn render_bot_page(
         }
     });
 
-    let meta = social_meta(&title, &description, &url, image.as_ref(), &album.name);
+    let meta = social_meta(
+        &title,
+        &description,
+        &url,
+        image.as_ref(),
+        album.display_title(),
+    );
     let index = tokio::fs::read_to_string(state.config.path.public.join("index.html")).await?;
 
     Ok(html_response(

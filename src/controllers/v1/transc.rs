@@ -18,6 +18,8 @@ use axum::response::Response;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio_stream::Stream;
 
+use crate::access::can_view_album;
+use crate::auth::Viewer;
 use crate::error::AppError;
 use crate::helpers::thumb::parse_spec;
 use crate::helpers::video::{TranscodeRequest, spawn_transcode};
@@ -53,6 +55,7 @@ pub async fn get_transcode(
     State(state): State<AppState>,
     Path((album_hash, media_hash, spec)): Path<(String, String, String)>,
     Query(query): Query<LinkQuery>,
+    viewer: Viewer,
 ) -> Result<Response, AppError> {
     // The feature switch is checked before touching the file: an operator who
     // turned transcoding off gets a clear 501 instead of a redirect or a 404.
@@ -72,6 +75,9 @@ pub async fn get_transcode(
     }
 
     let album = resolve_album(&state, &album_hash).await?;
+    if !can_view_album(&state.db, &viewer, album.id).await? {
+        return Err(AppError::Forbidden("no access to this album".into()));
+    }
     let media = resolve_media(&state, &album, &media_hash).await?;
     if !matches!(media.r#type, MediaType::Video | MediaType::Animated) {
         return Err(AppError::BadRequest(

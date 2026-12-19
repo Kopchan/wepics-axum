@@ -88,6 +88,41 @@ pub async fn send(app: &Router, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
     send_with(app, Method::GET, uri, HeaderMap::new()).await
 }
 
+/// Sends a JSON body, optionally with a bearer token.
+pub async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: serde_json::Value,
+    token: Option<&str>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Some(token) = token {
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("token is ASCII"),
+        );
+    }
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    *request.headers_mut() = headers;
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, body)
+}
+
 pub async fn send_range(app: &Router, uri: &str, range: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -125,9 +160,9 @@ pub async fn send_with(
 
 pub async fn insert_album(pool: &SqlitePool, name: &str, hash: &str) -> Album {
     sqlx::query_as(
-        "INSERT INTO albums (name, hash, sort_name, path, indexed_at)
+        "INSERT INTO albums (path_name, hash, sort_name, path, indexed_at)
          VALUES (?1, ?2, ?3, ?2, ?4)
-         RETURNING id, name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, guest_allow, indexed_at, sort_name, created_at, updated_at",
+         RETURNING id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, access, hidden, title, description, indexed_at, sort_name, created_at, updated_at",
     )
     .bind(name)
     .bind(hash)
@@ -145,9 +180,9 @@ pub async fn insert_child(
     created_at: DateTime<Utc>,
 ) -> Album {
     sqlx::query_as(
-        "INSERT INTO albums (name, hash, sort_name, parent_id, path, created_at, indexed_at)
+        "INSERT INTO albums (path_name, hash, sort_name, parent_id, path, created_at, indexed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         RETURNING id, name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, guest_allow, indexed_at, sort_name, created_at, updated_at",
+         RETURNING id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, access, hidden, title, description, indexed_at, sort_name, created_at, updated_at",
     )
     .bind(name)
     .bind(format!("{parent_id}-{name}"))

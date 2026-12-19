@@ -180,6 +180,17 @@ Use it for client generation or any other OpenAPI tool. The meta-filter syntax
 and accepted values are documented on the `filter`/`mfilter` parameters in
 Swagger UI.
 
+Authentication uses `Authorization: Bearer` tokens issued by
+`/api/v1/auth/signup`, `/api/v1/auth/login` and revoked by
+`/api/v1/auth/logout`; administrators list accounts at `/api/v1/users`.
+
+Album visibility is `access = inherit | private | members | public` plus
+per-user rules at `/api/v1/album/{hash}/access`; `hidden` albums stay out of
+lists but still open by hash or alias. Tags are managed under `/api/v1/tags`
+(approved, pending requests and personal), can be nested through parent tags,
+and attach to media, an album or a whole subtree at
+`/api/v1/album/.../tag`.
+
 ## Media filters
 
 `GET /api/v1/album/{hash}/media` accepts a Danbooru-style meta filter:

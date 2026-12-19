@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 use utoipa::ToSchema;
 
+use crate::access::{push_album_visible, push_media_visible};
 use crate::error::AppError;
-use crate::models::{Album, Media, MediaType};
+use crate::models::{Album, AlbumAccess, Media, MediaType};
 use crate::state::AppState;
+use crate::tag_filter::{TagFilter, push as push_tag_filters};
 
 use super::filter::{MediaFilter, push_media_exclude, push_media_filters};
 
@@ -21,7 +23,7 @@ use super::filter::{MediaFilter, push_media_exclude, push_media_filters};
 pub const MEDIA_COLUMNS: &str = "media.name, media.hash, media.\"type\", media.width, \
      media.height, media.duration_sec, media.framerate, media.frame_count, media.date, media.size, \
      media.rating_level, media.album_id, \
-     albums.hash AS album_hash, albums.name AS album_name, albums.path AS album_path, \
+     albums.hash AS album_hash, albums.path_name AS album_name, albums.path AS album_path, \
      albums.alias AS album_alias, albums.rating_level AS album_rating_level";
 
 /// FROM clause matching [`MEDIA_COLUMNS`].
@@ -29,10 +31,10 @@ pub const MEDIA_FROM: &str = " FROM media JOIN albums ON albums.id = media.album
 
 /// Qualified album columns, matching the [`Album`] fields. Used by queries that
 /// join `albums` with `album_stats`.
-pub const ALBUM_FIELDS_QUALIFIED: &str = "albums.id, albums.name, albums.hash, \
+pub const ALBUM_FIELDS_QUALIFIED: &str = "albums.id, albums.path_name, albums.hash, \
      albums.parent_id, albums.path, albums.alias, albums.old_aliases, albums.rating_level, \
-     albums.order_level, albums.guest_allow, albums.indexed_at, albums.sort_name, \
-     albums.created_at, albums.updated_at";
+     albums.order_level, albums.access, albums.hidden, albums.title, albums.description, \
+     albums.indexed_at, albums.sort_name, albums.created_at, albums.updated_at";
 
 /// `GET /api/v1/album/{hash}` parameters.
 #[derive(Debug, Deserialize)]
@@ -49,9 +51,8 @@ pub struct AlbumQuery {
     pub mnest: Option<String>,
     /// Media type filter, `img,vid,aud,ani,vec`.
     pub mtype: Option<String>,
-    /// Accepted for compatibility; tag filtering is not implemented yet.
+    /// Comma-separated tag names for media previews; all must match.
     #[serde(rename = "mtag")]
-    #[allow(dead_code)]
     pub mtag: Option<String>,
     /// Accepted for compatibility; rating filtering is not implemented yet.
     #[serde(rename = "mrating")]
@@ -84,8 +85,7 @@ pub struct MediaListQuery {
     pub media_type: Option<String>,
     /// Include media of all descendant albums.
     pub nest: Option<String>,
-    /// Accepted for compatibility; tag filtering is not implemented yet.
-    #[allow(dead_code)]
+    /// Comma-separated tag names; all must match.
     pub tag: Option<String>,
     /// Accepted for compatibility; rating filtering is not implemented yet.
     #[allow(dead_code)]
@@ -234,7 +234,15 @@ pub struct AlbumItem {
     pub hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// Legacy alias for `pathName`.
     pub name: String,
+    pub path_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub access: AlbumAccess,
+    pub hidden: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -259,8 +267,6 @@ pub struct AlbumItem {
     pub content_sort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<MediaItem>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guest_allow: Option<bool>,
     /// Present on album-info responses only: `started`, `running` or nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync: Option<String>,
@@ -339,7 +345,12 @@ impl AlbumItem {
         Self {
             hash: album.hash.clone(),
             alias: album.alias.clone(),
-            name: album.name.clone(),
+            name: album.path_name.clone(),
+            path_name: album.path_name.clone(),
+            title: album.title.clone(),
+            description: album.description.clone(),
+            access: album.access,
+            hidden: album.hidden,
             path: (!album.path.is_empty()).then(|| album.path.clone()),
             rating_level: album.rating_level,
             ancestors: None,
@@ -351,7 +362,6 @@ impl AlbumItem {
             created_at: Some(album.created_at),
             content_sort: None,
             media: None,
-            guest_allow: album.guest_allow,
             sync: None,
         }
     }
@@ -515,7 +525,7 @@ fn media_album(album: &Album) -> MediaAlbum {
     MediaAlbum {
         hash: album.hash.clone(),
         alias: album.alias.clone(),
-        name: album.name.clone(),
+        name: album.path_name.clone(),
         path: (!album.path.is_empty()).then(|| album.path.clone()),
         rating_level: album.rating_level,
     }
@@ -1321,8 +1331,11 @@ pub struct MediaSelection<'a> {
     pub nested: bool,
     pub types: &'a [MediaType],
     pub filters: &'a [MediaFilter],
+    pub tag_filters: &'a [TagFilter],
     /// Album ids excluded from a nested selection.
     pub exclude: &'a [i64],
+    /// Album ids visible to the viewer; filters nested media.
+    pub visible: &'a [i64],
     pub sorts: &'a [MediaSort],
     /// `None` means "no limit".
     pub limit: Option<u32>,
@@ -1331,13 +1344,16 @@ pub struct MediaSelection<'a> {
 }
 
 /// Counts media in one album or its whole subtree.
+#[allow(clippy::too_many_arguments)]
 pub async fn count_media(
     pool: &SqlitePool,
     album_id: i64,
     nested: bool,
     types: &[MediaType],
     filters: &[MediaFilter],
+    tag_filters: &[TagFilter],
     exclude: &[i64],
+    visible: &[i64],
 ) -> Result<i64, AppError> {
     let mut builder = QueryBuilder::<Sqlite>::new("");
     if nested {
@@ -1355,7 +1371,9 @@ pub async fn count_media(
     }
     push_media_type_filter(&mut builder, types);
     push_media_filters(&mut builder, filters);
+    push_tag_filters(&mut builder, tag_filters);
     if nested {
+        push_media_visible(&mut builder, visible);
         push_media_exclude(&mut builder, exclude);
     }
 
@@ -1391,7 +1409,9 @@ pub async fn load_media_items(
     }
     push_media_type_filter(&mut builder, selection.types);
     push_media_filters(&mut builder, selection.filters);
+    push_tag_filters(&mut builder, selection.tag_filters);
     if selection.nested {
+        push_media_visible(&mut builder, selection.visible);
         push_media_exclude(&mut builder, selection.exclude);
     }
     push_media_order(&mut builder, selection.sorts);
@@ -1437,6 +1457,7 @@ pub async fn load_children_batch(
     parent_ids: &[i64],
     sorts: &[AlbumSort],
     limit: Option<u32>,
+    visible: &[i64],
 ) -> Result<Vec<Album>, AppError> {
     if parent_ids.is_empty() || limit == Some(0) {
         return Ok(Vec::new());
@@ -1452,7 +1473,9 @@ pub async fn load_children_batch(
          WHERE albums.parent_id IN (",
     );
     push_id_list(&mut builder, parent_ids);
-    builder.push("))");
+    builder.push(")");
+    push_album_visible(&mut builder, visible);
+    builder.push(")");
     if let Some(limit) = limit {
         builder.push(" WHERE rn <= ").push_bind(i64::from(limit));
     }
@@ -1473,8 +1496,11 @@ pub struct MediaPreview<'a> {
     pub nested: bool,
     pub types: &'a [MediaType],
     pub filters: &'a [MediaFilter],
+    pub tag_filters: &'a [TagFilter],
     /// Album ids excluded from a nested selection.
     pub exclude: &'a [i64],
+    /// Album ids visible to the viewer; filters nested media.
+    pub visible: &'a [i64],
     pub sorts: &'a [MediaSort],
     /// `None` means "no limit".
     pub limit: Option<u32>,
@@ -1521,11 +1547,14 @@ fn first_sort_index(sorts: &[MediaSort]) -> &'static str {
 
 /// Pushes a nested-preview query that takes the first `limit` media of every
 /// album and only then ranks that small candidate set per viewer.
+#[allow(clippy::too_many_arguments)]
 fn push_nested_top_n(
     builder: &mut QueryBuilder<Sqlite>,
     types: &[MediaType],
     filters: &[MediaFilter],
+    tag_filters: &[TagFilter],
     exclude: &[i64],
+    visible: &[i64],
     sorts: &[MediaSort],
     limit: u32,
 ) {
@@ -1543,6 +1572,8 @@ fn push_nested_top_n(
         builder.push(" WHERE media.album_id = tree.id");
         push_media_type_filter(builder, types);
         push_media_filters(builder, filters);
+        push_tag_filters(builder, tag_filters);
+        push_media_visible(builder, visible);
         push_media_exclude(builder, exclude);
         builder.push(" ORDER BY ");
         push_media_order_exprs(builder, sorts);
@@ -1598,7 +1629,9 @@ pub async fn load_media_previews(
                 &mut builder,
                 preview.types,
                 preview.filters,
+                preview.tag_filters,
                 preview.exclude,
+                preview.visible,
                 preview.sorts,
                 limit,
             ),
@@ -1618,6 +1651,8 @@ pub async fn load_media_previews(
                 );
                 push_media_type_filter(&mut builder, preview.types);
                 push_media_filters(&mut builder, preview.filters);
+                push_tag_filters(&mut builder, preview.tag_filters);
+                push_media_visible(&mut builder, preview.visible);
                 push_media_exclude(&mut builder, preview.exclude);
                 builder.push(")");
                 if let Some(limit) = preview.limit {
@@ -1640,6 +1675,7 @@ pub async fn load_media_previews(
         builder.push(")");
         push_media_type_filter(&mut builder, preview.types);
         push_media_filters(&mut builder, preview.filters);
+        push_tag_filters(&mut builder, preview.tag_filters);
         builder.push(")");
         if let Some(limit) = preview.limit {
             builder.push(" WHERE rn <= ").push_bind(i64::from(limit));

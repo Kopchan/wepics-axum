@@ -46,6 +46,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 sha2 = "0.11"
 rcgen = "0.14"
 hmac = "0.13"
+# Password hashing for user accounts.
+argon2 = "0.6.0"
 
 # --- Serialization & Encoding ---
 base64 = "0.23"

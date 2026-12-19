@@ -109,11 +109,15 @@ impl AppState {
         tokio::fs::create_dir_all(self.config.transcode_dir()).await?;
 
         // `OR IGNORE` makes restarts idempotent.
-        sqlx::query("INSERT OR IGNORE INTO albums (name, hash, sort_name) VALUES (?1, ?1, ?2)")
-            .bind(ROOT_ALBUM_HASH)
-            .bind(crate::models::natural_sort_key(ROOT_ALBUM_HASH))
-            .execute(&self.db)
-            .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO albums (path_name, hash, sort_name) VALUES (?1, ?1, ?2)",
+        )
+        .bind(ROOT_ALBUM_HASH)
+        .bind(crate::models::natural_sort_key(ROOT_ALBUM_HASH))
+        .execute(&self.db)
+        .await?;
+
+        crate::auth::bootstrap_admin(&self.db, &self.config.auth).await?;
 
         // Reference data and its links to the level-only rows imported from
         // the legacy database.

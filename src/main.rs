@@ -10,6 +10,21 @@ use wepics_server::routes;
 use wepics_server::state::AppState;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `wepics-server admin create ...` is a one-shot command, not a server.
+    if let Some(args) = wepics_server::auth::admin_subcommand() {
+        let cfg = Arc::new(AppConfig::load()?);
+        let _log_guards = logging::init(&cfg.log)?;
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(async move {
+                let state = AppState::connect(cfg).await?;
+                wepics_server::auth::admin_create_command(&state, &args).await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })?;
+        return Ok(());
+    }
+
     // Build the config before the runtime exists so a bundled libvips can be
     // located through `VIPSHOME` while writing the environment is still
     // single-threaded. `AppConfig::load` merges config.toml, the environment

@@ -1,3 +1,5 @@
+pub mod access;
+pub mod auth;
 pub mod config;
 pub mod controllers;
 pub mod cors;
@@ -13,3 +15,4 @@ pub mod resolvers;
 pub mod routes;
 pub mod seed;
 pub mod state;
+pub mod tag_filter;

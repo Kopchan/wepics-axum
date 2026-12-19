@@ -10,7 +10,7 @@ fn album(indexed_at: Option<chrono::DateTime<Utc>>) -> Album {
     let now = Utc::now();
     Album {
         id: 1,
-        name: "album".into(),
+        path_name: "album".into(),
         hash: "hash".into(),
         parent_id: None,
         path: "album".into(),
@@ -18,7 +18,10 @@ fn album(indexed_at: Option<chrono::DateTime<Utc>>) -> Album {
         old_aliases: "[]".into(),
         rating_level: None,
         order_level: 0,
-        guest_allow: None,
+        access: wepics_server::models::AlbumAccess::Inherit,
+        hidden: false,
+        title: None,
+        description: None,
         sort_name: "album".into(),
         indexed_at,
         created_at: now,

@@ -36,7 +36,7 @@ async fn age_ratings_are_seeded_once_and_linked_to_levels() {
 
     // Rows imported with only the cached level get the entity relation.
     sqlx::query(
-        "INSERT INTO albums (name, hash, sort_name, path, rating_level) \
+        "INSERT INTO albums (path_name, hash, sort_name, path, rating_level) \
          VALUES ('Rated', 'rated', 'rated', 'Rated', 40)",
     )
     .execute(&pool)
@@ -65,7 +65,7 @@ async fn sync_skips_rows_with_pre_existing_foreign_key_violations() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO albums (name, hash, sort_name, path, parent_id, rating_level) \
+        "INSERT INTO albums (path_name, hash, sort_name, path, parent_id, rating_level) \
          VALUES ('Orphan', 'orphan', 'orphan', 'Orphan', 999, 40)",
     )
     .execute(&pool)
@@ -105,7 +105,7 @@ async fn legacy_mysql_order_levels_are_restored_by_hash_and_path() {
 
     // A hash that exists in the legacy database.
     sqlx::query(
-        "INSERT INTO albums (name, hash, sort_name, path) \
+        "INSERT INTO albums (path_name, hash, sort_name, path) \
          VALUES ('lovecacao', '7qUfA6NDzAEvVnXDUNriv8uMf', 'lovecacao', 'Moe/Parsed/artstation/lovecacao')",
     )
     .execute(&pool)
@@ -115,7 +115,7 @@ async fn legacy_mysql_order_levels_are_restored_by_hash_and_path() {
     // The case-only duplicate of an Unsplash album uses another hash; the
     // migration falls back to the path for it.
     sqlx::query(
-        "INSERT INTO albums (name, hash, sort_name, path) \
+        "INSERT INTO albums (path_name, hash, sort_name, path) \
          VALUES ('1.Winter', 'lowercase-winter', '1.winter', 'unsplash/1.Winter')",
     )
     .execute(&pool)

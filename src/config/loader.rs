@@ -16,10 +16,10 @@ use serde::Deserialize;
 use super::log::{self, LogOverrides};
 use super::support::MediaSupport;
 use super::{
-    AppConfig, CacheConfig, DEFAULT_BIND_ATTEMPTS, DEFAULT_CONFIG_FILE, DEFAULT_DATA_DIR,
-    DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_PREVIEW_SIZES, DEFAULT_PUBLIC_DIR,
-    DEFAULT_STATIC_RECHECK_MS, DEFAULT_TRANSCODE_SECONDS, IndexerConfig, PathConfig, PreviewConfig,
-    ServeConfig, ToolsConfig, TranscodeConfig,
+    AppConfig, AuthConfig, BootstrapAdmin, CacheConfig, DEFAULT_BIND_ATTEMPTS, DEFAULT_CONFIG_FILE,
+    DEFAULT_DATA_DIR, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_PREVIEW_SIZES,
+    DEFAULT_PUBLIC_DIR, DEFAULT_STATIC_RECHECK_MS, DEFAULT_TRANSCODE_SECONDS, IndexerConfig,
+    PathConfig, PreviewConfig, ServeConfig, ToolsConfig, TranscodeConfig,
 };
 
 /// Partial values from one layer. `None` means "not set here".
@@ -32,6 +32,7 @@ struct Overrides {
     preview: PreviewOverrides,
     tools: ToolsOverrides,
     cache: CacheOverrides,
+    auth: AuthOverrides,
     log: LogOverrides,
 }
 
@@ -102,6 +103,16 @@ struct CacheOverrides {
     static_recheck_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct AuthOverrides {
+    allow_signup: Option<bool>,
+    token_days: Option<u32>,
+    bootstrap_admin_login: Option<String>,
+    bootstrap_admin_password: Option<String>,
+    bootstrap_admin_nickname: Option<String>,
+}
+
 impl Overrides {
     /// Applies `higher` on top of `self`.
     fn overlay(&mut self, higher: Self) {
@@ -111,6 +122,7 @@ impl Overrides {
         self.preview.overlay(higher.preview);
         self.tools.overlay(higher.tools);
         self.cache.overlay(higher.cache);
+        self.auth.overlay(higher.auth);
         self.log.overlay(higher.log);
     }
 
@@ -186,6 +198,7 @@ impl Overrides {
         );
 
         let log = self.log.resolve(base, &data)?;
+        let auth = self.auth.resolve()?;
 
         Ok(AppConfig {
             serve: ServeConfig {
@@ -263,6 +276,7 @@ impl Overrides {
                         .unwrap_or(DEFAULT_STATIC_RECHECK_MS),
                 ),
             },
+            auth,
             log,
         })
     }
@@ -335,6 +349,52 @@ impl ToolsOverrides {
 impl CacheOverrides {
     fn overlay(&mut self, higher: Self) {
         overlay(&mut self.static_recheck_ms, higher.static_recheck_ms);
+    }
+}
+
+impl AuthOverrides {
+    fn overlay(&mut self, higher: Self) {
+        overlay(&mut self.allow_signup, higher.allow_signup);
+        overlay(&mut self.token_days, higher.token_days);
+        overlay(
+            &mut self.bootstrap_admin_login,
+            higher.bootstrap_admin_login,
+        );
+        overlay(
+            &mut self.bootstrap_admin_password,
+            higher.bootstrap_admin_password,
+        );
+        overlay(
+            &mut self.bootstrap_admin_nickname,
+            higher.bootstrap_admin_nickname,
+        );
+    }
+
+    fn resolve(self) -> Result<AuthConfig, Box<dyn Error>> {
+        let bootstrap_admin = match (self.bootstrap_admin_login, self.bootstrap_admin_password) {
+            (None, None) => None,
+            (Some(login), Some(password)) => {
+                let nickname = self
+                    .bootstrap_admin_nickname
+                    .map(|nickname| nickname.trim().to_string())
+                    .filter(|nickname| !nickname.is_empty())
+                    .unwrap_or_else(|| login.clone());
+                Some(BootstrapAdmin {
+                    login,
+                    password,
+                    nickname,
+                })
+            }
+            _ => {
+                return Err("auth.bootstrap_admin_login and auth.bootstrap_admin_password must be set together".into());
+            }
+        };
+
+        Ok(AuthConfig {
+            allow_signup: self.allow_signup.unwrap_or(true),
+            token_days: positive_u32("auth.token_days", self.token_days, 30)?,
+            bootstrap_admin,
+        })
     }
 }
 
@@ -469,6 +529,16 @@ time = {transcode_time}
 [cache]
 static_recheck_ms = {static_recheck}
 
+[auth]
+# Open registration for ordinary users.
+allow_signup = true
+# Bearer token lifetime, in days.
+token_days = 30
+# Created on first start when the database has no administrator yet.
+# bootstrap_admin_login = "admin"
+# bootstrap_admin_password = "change-me"
+# bootstrap_admin_nickname = "Admin"
+
 {log}"#,
         config = path.display(),
         data = toml_string(DEFAULT_DATA_DIR),
@@ -502,6 +572,51 @@ fn size_array(values: &[u32]) -> String {
 fn toml_string(value: &str) -> String {
     let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
+}
+
+/// Admin commands only need the storage flags from the command line; their own
+/// options are parsed by `auth::admin_create_command`.
+fn admin_overrides(args: &[String]) -> Overrides {
+    let mut overrides = Overrides::default();
+    let mut index = 2; // skip `admin create`
+    while index < args.len() {
+        let argument = &args[index];
+        index += 1;
+        let (flag, inline) = match argument.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (argument.as_str(), None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| {
+                    let value = args.get(index)?.clone();
+                    index += 1;
+                    Some(value)
+                })
+                .map(PathBuf::from)
+        };
+        match flag {
+            "--path-config" => overrides.path.config = value(),
+            "--path-data" => overrides.path.data = value(),
+            "--path-media" => overrides.path.media = value(),
+            "--path-cache" => overrides.path.cache = value(),
+            "--path-public" => overrides.path.public = value(),
+            "--path-database" => overrides.path.database = value(),
+            "--path-database-url" => {
+                overrides.path.database_url = inline.clone().or_else(|| {
+                    let value = args.get(index)?.clone();
+                    index += 1;
+                    Some(value)
+                });
+            }
+            "--login" | "--password" | "--nickname" if inline.is_none() => {
+                index += 1;
+            }
+            _ => {}
+        }
+    }
+    overrides
 }
 
 fn env_overrides() -> Result<Overrides, Box<dyn Error>> {
@@ -551,12 +666,24 @@ fn env_overrides() -> Result<Overrides, Box<dyn Error>> {
         cache: CacheOverrides {
             static_recheck_ms: env_number("CACHE_STATIC_RECHECK_MS")?,
         },
+        auth: AuthOverrides {
+            allow_signup: env_bool("AUTH_ALLOW_SIGNUP")?,
+            token_days: env_number("AUTH_TOKEN_DAYS")?,
+            bootstrap_admin_login: env_string("AUTH_BOOTSTRAP_ADMIN_LOGIN"),
+            bootstrap_admin_password: env_string("AUTH_BOOTSTRAP_ADMIN_PASSWORD"),
+            bootstrap_admin_nickname: env_string("AUTH_BOOTSTRAP_ADMIN_NICKNAME"),
+        },
         log: log::env_overrides()?,
     })
 }
 
 fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `admin create ...` is a separate command handled by `main`; the server
+    // configuration ignores it and still loads config.toml and the environment.
+    if args.first().map(String::as_str) == Some("admin") {
+        return Ok(admin_overrides(&args));
+    }
     let mut overrides = Overrides::default();
     let mut index = 0;
 
@@ -698,6 +825,24 @@ fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
                 overrides.cache.static_recheck_ms =
                     Some(cli_number(&mut index, &args, flag, inline)?)
             }
+            "--auth-allow-signup" => {
+                overrides.auth.allow_signup = Some(cli_bool(&mut index, &args, flag, inline)?)
+            }
+            "--auth-token-days" => {
+                overrides.auth.token_days = Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--auth-bootstrap-admin-login" => {
+                overrides.auth.bootstrap_admin_login =
+                    Some(cli_string(&mut index, &args, flag, inline)?)
+            }
+            "--auth-bootstrap-admin-password" => {
+                overrides.auth.bootstrap_admin_password =
+                    Some(cli_string(&mut index, &args, flag, inline)?)
+            }
+            "--auth-bootstrap-admin-nickname" => {
+                overrides.auth.bootstrap_admin_nickname =
+                    Some(cli_string(&mut index, &args, flag, inline)?)
+            }
             "--log-level" => {
                 overrides.log.level = Some(cli_number(&mut index, &args, flag, inline)?)
             }
@@ -778,6 +923,12 @@ Options:
   --tools-disabled <LIST>          Force tools off (TOOLS_DISABLED)
 
   --cache-static-recheck-ms <MS>   CACHE_STATIC_RECHECK_MS
+
+  --auth-allow-signup <BOOL>       Open registration (AUTH_ALLOW_SIGNUP)
+  --auth-token-days <DAYS>         Token lifetime (AUTH_TOKEN_DAYS)
+  --auth-bootstrap-admin-login <LOGIN>      AUTH_BOOTSTRAP_ADMIN_LOGIN
+  --auth-bootstrap-admin-password <PASSWORD> AUTH_BOOTSTRAP_ADMIN_PASSWORD
+  --auth-bootstrap-admin-nickname <NAME>    AUTH_BOOTSTRAP_ADMIN_NICKNAME
 
   --log-level <LEVEL>              off|error|warn|info|debug|trace (LOG_LEVEL)
   --log-format <FORMAT>            text|json (LOG_FORMAT)

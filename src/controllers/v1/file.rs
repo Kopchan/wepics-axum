@@ -11,6 +11,8 @@ use tower::{Layer, ServiceExt};
 use tower_http::services::ServeFile;
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::access::can_view_album;
+use crate::auth::Viewer;
 use crate::error::AppError;
 use crate::resolvers::{resolve_album, resolve_media};
 use crate::state::AppState;
@@ -39,12 +41,16 @@ pub async fn get_file(
     State(state): State<AppState>,
     Path((album_hash, media_hash)): Path<(String, String)>,
     Query(query): Query<LinkQuery>,
+    viewer: Viewer,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let exp = verify_link(&state, &album_hash, &media_hash, &query)?;
 
     let album = resolve_album(&state, &album_hash).await?;
+    if !can_view_album(&state.db, &viewer, album.id).await? {
+        return Err(AppError::Forbidden("no access to this album".into()));
+    }
     let media = resolve_media(&state, &album, &media_hash).await?;
 
     let path = state.media_path(&album, &media).ok_or(AppError::NotFound)?;

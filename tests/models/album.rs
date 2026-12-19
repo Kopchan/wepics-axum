@@ -7,8 +7,8 @@ use wepics_server::models::{Album, MediaType, natural_sort_key};
 
 async fn insert_album(pool: &SqlitePool, name: &str, hash: &str, parent_id: Option<i64>) -> Album {
     sqlx::query_as(
-        "INSERT INTO albums (name, hash, sort_name, parent_id, path) VALUES (?1, ?2, ?3, ?4, ?2)
-         RETURNING id, name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, guest_allow, indexed_at, sort_name, created_at, updated_at",
+        "INSERT INTO albums (path_name, hash, sort_name, parent_id, path) VALUES (?1, ?2, ?3, ?4, ?2)
+         RETURNING id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, access, hidden, title, description, indexed_at, sort_name, created_at, updated_at",
     )
     .bind(name)
     .bind(hash)
@@ -76,7 +76,7 @@ async fn album_hashes_are_unique() {
     let pool = test_pool().await;
 
     insert_album(&pool, "A", "same-hash", None).await;
-    let err = sqlx::query("INSERT INTO albums (name, hash) VALUES ('B', 'same-hash')")
+    let err = sqlx::query("INSERT INTO albums (path_name, hash) VALUES ('B', 'same-hash')")
         .execute(&pool)
         .await
         .unwrap_err();
@@ -94,7 +94,7 @@ async fn updated_at_is_refreshed_on_update() {
 
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-    sqlx::query("UPDATE albums SET name = ?1 WHERE id = ?2")
+    sqlx::query("UPDATE albums SET path_name = ?1 WHERE id = ?2")
         .bind("B")
         .bind(album.id)
         .execute(&pool)
@@ -102,7 +102,7 @@ async fn updated_at_is_refreshed_on_update() {
         .unwrap();
 
     let updated: Album = sqlx::query_as(
-        "SELECT id, name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, guest_allow, indexed_at, sort_name, created_at, updated_at
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, order_level, access, hidden, title, description, indexed_at, sort_name, created_at, updated_at
          FROM albums WHERE id = ?1",
     )
     .bind(album.id)
