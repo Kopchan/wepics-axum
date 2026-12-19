@@ -84,6 +84,26 @@ async fn media_filters_by_meta_values() {
         vec!["big.png", "clip.mp4"]
     );
     assert_eq!(
+        names(&app, "filter=resolution:1500..").await,
+        vec!["big.png", "clip.mp4"]
+    );
+    assert_eq!(
+        names(&app, "filter=resolution:..1000").await,
+        vec!["small.jpg", "still.webp"]
+    );
+    assert_eq!(
+        names(&app, "filter=shortside:1000..").await,
+        vec!["big.png", "clip.mp4"]
+    );
+    assert_eq!(
+        names(&app, "filter=shortside:..500").await,
+        vec!["still.webp"]
+    );
+    assert_eq!(
+        names(&app, "filter=resolution:1500..,shortside:900..").await,
+        vec!["big.png", "clip.mp4"]
+    );
+    assert_eq!(
         names(&app, "filter=pixels:%3E1M").await,
         vec!["big.png", "clip.mp4"]
     );
@@ -110,6 +130,14 @@ async fn media_filters_by_meta_values() {
     assert_eq!(
         names(&app, "filter=ratio:%3E=16:9").await,
         vec!["big.png", "clip.mp4"]
+    );
+    assert_eq!(
+        names(&app, "filter=ratio:%3D%3E16:9").await,
+        vec!["big.png", "clip.mp4"]
+    );
+    assert_eq!(
+        names(&app, "filter=ratio:%3D%3C1:1").await,
+        vec!["still.webp"]
     );
     assert_eq!(names(&app, "filter=duration:30~5%").await, vec!["clip.mp4"]);
     assert_eq!(names(&app, "filter=frames:%3E100").await, vec!["clip.mp4"]);

@@ -25,9 +25,9 @@ const MAX_FILTERS: usize = 64;
 pub const FILTER_DESCRIPTION: &str = "\
 Danbooru-style meta filter. Conditions are comma-separated and ANDed; prefix `-` to negate one.\n\
 \n\
-**Fields:** `width`, `height`, `pixels`, `mpixels`, `size` (`filesize`), `ratio`, `date`, `duration`, `framerate`, `frames` (`frame_count`), `bitrate`, `rating` (`rating_level`), `type`, `ext` (`filetype`), `hash`.\n\
+**Fields:** `width`, `height`, `resolution` (max axis), `shortside` (min axis), `pixels`, `mpixels`, `size` (`filesize`), `ratio`, `date`, `duration`, `framerate`, `frames` (`frame_count`), `bitrate`, `rating` (`rating_level`), `type`, `ext` (`filetype`), `hash`.\n\
 \n\
-**Operators:** `100`, `100..200`, `100...200`, `100..`, `..200`, `<`, `<=`, `>`, `>=`. A plain number is exact; add `~N%` for an approximate match (`duration:30~5%`).\n\
+**Operators:** `100`, `100..200`, `100...200`, `100..`, `..200`, `<`, `<=` (`=<`), `>`, `>=` (`=>`). A plain number is exact; add `~N%` for an approximate match (`duration:30~5%`).\n\
 \n\
 **Units:** counts use `K`/`M`/`B` (1000-based); sizes use `K`/`M`/`G` (1024-based); durations accept `s`, `m`, `h`, `mm:ss`; ratios accept `16:9`, `16/9` or `1.78` and are compared rounded to two decimals.\n\
 \n\
@@ -45,6 +45,8 @@ Comma-separated album hashes. Each album and its whole subtree are removed from 
 enum FilterField {
     Width,
     Height,
+    Resolution,
+    ShortSide,
     Pixels,
     Mpixels,
     Size,
@@ -65,6 +67,8 @@ impl FilterField {
         Some(match key.trim().to_ascii_lowercase().as_str() {
             "width" => Self::Width,
             "height" => Self::Height,
+            "resolution" | "longside" | "long_side" | "maxside" | "max_side" => Self::Resolution,
+            "shortside" | "short_side" | "minsize" | "min_side" => Self::ShortSide,
             "pixels" => Self::Pixels,
             "mpixels" => Self::Mpixels,
             "size" | "filesize" => Self::Size,
@@ -230,7 +234,11 @@ fn parse_numeric_term(field: FilterField, value: &str, term: &str) -> Result<Fil
         });
     }
 
-    let (op, rest) = if let Some(rest) = value.strip_prefix(">=") {
+    let (op, rest) = if let Some(rest) = value.strip_prefix("=>") {
+        (FilterOpKind::Ge, rest)
+    } else if let Some(rest) = value.strip_prefix("=<") {
+        (FilterOpKind::Le, rest)
+    } else if let Some(rest) = value.strip_prefix(">=") {
         (FilterOpKind::Ge, rest)
     } else if let Some(rest) = value.strip_prefix("<=") {
         (FilterOpKind::Le, rest)
@@ -299,6 +307,8 @@ fn parse_value(field: FilterField, raw: &str) -> Result<FilterValue, AppError> {
     Ok(match field {
         FilterField::Width
         | FilterField::Height
+        | FilterField::Resolution
+        | FilterField::ShortSide
         | FilterField::Pixels
         | FilterField::Frames
         | FilterField::Rating => FilterValue::Int(parse_count(raw)?),
@@ -763,6 +773,8 @@ fn field_sql(field: FilterField) -> &'static str {
     match field {
         FilterField::Width => "media.width",
         FilterField::Height => "media.height",
+        FilterField::Resolution => "MAX(media.width, media.height)",
+        FilterField::ShortSide => "MIN(media.width, media.height)",
         FilterField::Pixels => "(media.width * media.height)",
         FilterField::Mpixels => "(media.width * media.height / 1000000.0)",
         FilterField::Size => "media.size",
