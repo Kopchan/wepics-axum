@@ -10,18 +10,33 @@ use wepics_server::routes;
 use wepics_server::state::AppState;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // `wepics-server admin create ...` is a one-shot command, not a server.
+    // `wepics-server admin ...` is a one-shot command, not a server.
     if let Some(args) = wepics_server::auth::admin_subcommand() {
+        if let Some(help) = wepics_server::auth::admin_help(&args) {
+            print!("{help}");
+            return Ok(());
+        }
+        if args.first().map(String::as_str) != Some("create") {
+            eprintln!("unknown admin command `{}`", args.first().map(String::as_str).unwrap_or(""));
+            eprint!("{}", wepics_server::auth::ADMIN_USAGE);
+            std::process::exit(2);
+        }
+
         let cfg = Arc::new(AppConfig::load()?);
-        let _log_guards = logging::init(&cfg.log)?;
-        tokio::runtime::Builder::new_multi_thread()
+        // CLI commands do not start a server and must not write the server
+        // startup marker into the log sinks.
+        let result = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
             .block_on(async move {
                 let state = AppState::connect(cfg).await?;
-                wepics_server::auth::admin_create_command(&state, &args).await?;
+                wepics_server::auth::admin_create_command(&state, &args[1..]).await?;
                 Ok::<(), Box<dyn std::error::Error>>(())
-            })?;
+            });
+        if let Err(err) = result {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
         return Ok(());
     }
 

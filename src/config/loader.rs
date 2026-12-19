@@ -576,9 +576,9 @@ fn toml_string(value: &str) -> String {
 
 /// Admin commands only need the storage flags from the command line; their own
 /// options are parsed by `auth::admin_create_command`.
-fn admin_overrides(args: &[String]) -> Overrides {
+fn admin_overrides(args: &[String], start: usize) -> Overrides {
     let mut overrides = Overrides::default();
-    let mut index = 2; // skip `admin create`
+    let mut index = start;
     while index < args.len() {
         let argument = &args[index];
         index += 1;
@@ -681,8 +681,13 @@ fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `admin create ...` is a separate command handled by `main`; the server
     // configuration ignores it and still loads config.toml and the environment.
-    if args.first().map(String::as_str) == Some("admin") {
-        return Ok(admin_overrides(&args));
+    let admin_start = match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
+        (Some("admin"), _) => Some(2),
+        (Some("cli"), Some("admin")) => Some(3),
+        _ => None,
+    };
+    if let Some(start) = admin_start {
+        return Ok(admin_overrides(&args, start));
     }
     let mut overrides = Overrides::default();
     let mut index = 0;

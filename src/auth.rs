@@ -366,9 +366,7 @@ pub async fn admin_create_command(state: &AppState, args: &[String]) -> Result<(
                 index += 1;
             }
             "--help" | "-h" => {
-                println!(
-                    "Usage: wepics-server admin create --login <login> --password <password> [--nickname <name>]"
-                );
+                print!("{ADMIN_CREATE_USAGE}");
                 return Ok(());
             }
             other => {
@@ -394,15 +392,53 @@ pub async fn admin_create_command(state: &AppState, args: &[String]) -> Result<(
     Ok(())
 }
 
-/// Parses `admin create` from `std::env::args()` when present.
+/// Parses `admin ...` and its alias `cli admin ...` from `std::env::args()`.
+/// Returns the arguments after `admin`.
 pub fn admin_subcommand() -> Option<Vec<String>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("admin")
-        && args.get(1).map(String::as_str) == Some("create")
-    {
-        Some(args.into_iter().skip(2).collect())
+    let mut args = std::env::args().skip(1);
+    let first = args.next()?;
+    let command = if first == "cli" { args.next()? } else { first };
+    if command == "admin" {
+        Some(args.collect())
     } else {
         None
+    }
+}
+
+pub const ADMIN_USAGE: &str = "\
+Usage: wepics-server admin <COMMAND>
+
+Commands:
+  create    Create an administrator account
+
+Options:
+  -h, --help    Show this help without starting the server
+";
+
+pub const ADMIN_CREATE_USAGE: &str = "\
+Usage: wepics-server admin create --login <login> --password <password> [--nickname <name>]
+
+Options:
+  --login <LOGIN>        Administrator login
+  --password <PASSWORD>  Administrator password (at least 8 characters)
+  --nickname <NAME>      Display name (defaults to the login)
+  --path-config <PATH>   Config file location
+  --path-data <PATH>     Data root
+  -h, --help             Show this help
+";
+
+/// Returns help text for `admin`, `admin -h` and `admin create -h`.
+/// Unknown admin commands are handled by the caller and never start the server.
+pub fn admin_help(args: &[String]) -> Option<&'static str> {
+    match args {
+        [] => Some(ADMIN_USAGE),
+        [flag] if flag == "-h" || flag == "--help" => Some(ADMIN_USAGE),
+        [command, flag]
+            if command == "create" && (flag == "-h" || flag == "--help") =>
+        {
+            Some(ADMIN_CREATE_USAGE)
+        }
+        _ => None,
     }
 }
 
