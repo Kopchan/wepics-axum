@@ -273,6 +273,10 @@ installation.
 | `just` | List recipes. |
 | `just dev` | Build and run in development mode. |
 | `just prod` | Build and run in release mode. |
+| `just launch [args]` | Run the already-built release binary; arguments are passed through. |
+| `just launch-dev [args]` | Run the already-built debug binary. |
+| `just cli [args]` | Run the release CLI; no arguments prints `--help`. |
+| `just cli-dev [args]` | Run the debug CLI; no arguments prints `--help`. |
 | `just build [--data-dir=<path>]` | Build the release binary. |
 | `just check` | Type-check the main code. |
 | `just check-all` | Type-check all targets (tests, examples, ...). |
@@ -296,6 +300,10 @@ instead.
 | --- | --- |
 | `dev` | Run the application in development mode. |
 | `prod` | Run the application in release mode. |
+| `launch [args]` | Run `target/release/wepics-server` without rebuilding. |
+| `launch-dev [args]` | Run `target/debug/wepics-server` without rebuilding. |
+| `cli [args]` | Run the release binary as a CLI; no arguments prints help. |
+| `cli-dev [args]` | Run the debug binary as a CLI; no arguments prints help. |
 
 **Build and distribution**
 

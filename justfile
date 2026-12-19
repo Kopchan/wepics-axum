@@ -9,6 +9,13 @@ cargo_cmd := if os_family() == "windows" {
   'bash "' + justfile_directory() + '/scripts/cargo-tools.sh"'
 }
 
+# Built binaries and direct invocation (no rebuild).
+bin_ext := if os_family() == "windows" { ".exe" } else { "" }
+release_cli := justfile_directory() + "/target/release/wepics-server" + bin_ext
+debug_cli := justfile_directory() + "/target/debug/wepics-server" + bin_ext
+release_run := if os_family() == "windows" { "& '" + release_cli + "'" } else { "'" + release_cli + "'" }
+debug_run := if os_family() == "windows" { "& '" + debug_cli + "'" } else { "'" + debug_cli + "'" }
+
 # List available recipes by default
 [private]
 default:
@@ -26,6 +33,26 @@ dev:
 [group: 'Development & Run']
 prod:
   @{{ cargo_cmd }} run --release
+
+# Run the built release binary without rebuilding; arguments are passed through
+[group: 'Development & Run']
+launch *args:
+  @{{ if args == "" { release_run } else { release_run + " " + args } }}
+
+# Run the built debug binary without rebuilding; arguments are passed through
+[group: 'Development & Run']
+launch-dev *args:
+  @{{ if args == "" { debug_run } else { debug_run + " " + args } }}
+
+# Run the release CLI; no arguments prints --help
+[group: 'Development & Run']
+cli *args:
+  @{{ if args == "" { release_run + " --help" } else { release_run + " " + args } }}
+
+# Run the debug CLI; no arguments prints --help
+[group: 'Development & Run']
+cli-dev *args:
+  @{{ if args == "" { debug_run + " --help" } else { debug_run + " " + args } }}
 
 
 # --- Build & Distribution ---
