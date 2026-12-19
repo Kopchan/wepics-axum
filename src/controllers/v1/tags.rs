@@ -75,17 +75,14 @@ fn normalize_name(name: &str) -> Result<String, AppError> {
     if name.is_empty() || name.len() > 128 {
         return Err(AppError::field(
             "name",
-            "tag name must be between 1 and 128 characters",
+            "must be between 1 and 128 characters",
         ));
     }
     if name
         .chars()
         .any(|character| character.is_whitespace() || character == ',')
     {
-        return Err(AppError::field(
-            "name",
-            "tag name must not contain spaces or commas",
-        ));
+        return Err(AppError::field("name", "must not contain spaces or commas"));
     }
     Ok(name)
 }
@@ -99,7 +96,7 @@ fn normalize_category(category: Option<&str>) -> Result<String, AppError> {
         "personal" => Ok("personal".into()),
         other => Err(AppError::field(
             "category",
-            format!("unknown tag category `{other}`"),
+            format!("unknown category `{other}`"),
         )),
     }
 }

@@ -70,7 +70,7 @@ fn check_nickname(nickname: String) -> Result<String, AppError> {
     if nickname.is_empty() || nickname.chars().count() > 64 {
         return Err(AppError::field(
             "nickname",
-            "nickname must be between 1 and 64 characters",
+            "must be between 1 and 64 characters",
         ));
     }
     Ok(nickname)
@@ -78,10 +78,7 @@ fn check_nickname(nickname: String) -> Result<String, AppError> {
 
 fn check_password(password: String) -> Result<String, AppError> {
     if password.chars().count() < 8 {
-        return Err(AppError::field(
-            "password",
-            "password must be at least 8 characters",
-        ));
+        return Err(AppError::field("password", "must be at least 8 characters"));
     }
     Ok(password)
 }

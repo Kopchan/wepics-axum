@@ -246,10 +246,7 @@ fn validate_alias(value: Option<String>) -> Result<Option<String>, AppError> {
             || alias.contains('#')
             || alias.chars().any(char::is_whitespace))
     {
-        return Err(AppError::field(
-            "alias",
-            "alias must be a single URL segment",
-        ));
+        return Err(AppError::field("alias", "must be a single URL segment"));
     }
     Ok(value)
 }
@@ -284,10 +281,7 @@ pub async fn update_album(
         Some(value) => {
             let value = value.trim().to_string();
             if value.is_empty() {
-                return Err(AppError::field(
-                    "pathName",
-                    "breadcrumb name must not be empty",
-                ));
+                return Err(AppError::field("pathName", "must not be empty"));
             }
             value
         }
@@ -320,10 +314,7 @@ pub async fn update_album(
                 .as_ref()
                 .is_some_and(|title| title.chars().count() > 200)
             {
-                return Err(AppError::field(
-                    "title",
-                    "title must be at most 200 characters",
-                ));
+                return Err(AppError::field("title", "must be at most 200 characters"));
             }
             title
         }

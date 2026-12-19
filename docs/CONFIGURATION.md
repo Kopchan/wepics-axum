@@ -248,8 +248,8 @@ which the frontend renders under the matching input:
   "error": "validation failed",
   "message": "validation failed",
   "errors": {
-    "login": ["login is already taken"],
-    "password": ["password must be at least 8 characters"]
+    "login": ["is already taken"],
+    "password": ["must be at least 8 characters"]
   }
 }
 ```

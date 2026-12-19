@@ -35,7 +35,7 @@ pub async fn signup(
         errors
             .entry("login".into())
             .or_default()
-            .push("login must be between 3 and 64 characters".into());
+            .push("must be between 3 and 64 characters".into());
     } else if !login
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || "_-.".contains(character))
@@ -43,25 +43,25 @@ pub async fn signup(
         errors
             .entry("login".into())
             .or_default()
-            .push("login may contain letters, digits, `_`, `-` and `.`".into());
+            .push("may contain letters, digits, `_`, `-` and `.`".into());
     } else if find_user(&state.db, login).await?.is_some() {
         errors
             .entry("login".into())
             .or_default()
-            .push("login is already taken".into());
+            .push("is already taken".into());
     }
 
     if nickname.is_empty() || nickname.len() > 64 {
         errors
             .entry("nickname".into())
             .or_default()
-            .push("nickname must be between 1 and 64 characters".into());
+            .push("must be between 1 and 64 characters".into());
     }
     if request.password.chars().count() < 8 {
         errors
             .entry("password".into())
             .or_default()
-            .push("password must be at least 8 characters".into());
+            .push("must be at least 8 characters".into());
     }
 
     if !errors.is_empty() {
@@ -77,7 +77,7 @@ pub async fn signup(
     )
     .await
     .map_err(|err| match err {
-        AppError::BadRequest(_) => AppError::field("login", "login is already taken"),
+        AppError::BadRequest(_) => AppError::field("login", "is already taken"),
         other => other,
     })?;
     let token = issue_token(&state.db, user.id, state.config.auth.token_days).await?;
