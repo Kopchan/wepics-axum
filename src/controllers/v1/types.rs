@@ -1025,10 +1025,13 @@ pub fn push_media_order_exprs(builder: &mut QueryBuilder<Sqlite>, sorts: &[Media
             }
             MediaSortField::Random => match sort.seed {
                 Some(seed) => {
+                    // Mix the seed into the row id before the fixed hash step.
+                    // Adding the seed at the end would only rotate the list,
+                    // so nearby seeds would leave almost the same order.
                     builder
-                        .push("ABS(media.id * 2654435761 + ")
+                        .push("ABS((((media.id * ((ABS(")
                         .push_bind(seed)
-                        .push(") % 2147483647")
+                        .push(") % 100000) + 1)) % 2147483647) * 2654435761) % 2147483647)")
                         .push(direction);
                 }
                 None => {
@@ -1217,10 +1220,12 @@ pub fn push_album_order_exprs(builder: &mut QueryBuilder<Sqlite>, sorts: &[Album
             },
             AlbumSortField::Random => match sort.seed {
                 Some(seed) => {
+                    // Same seeded mixing as media random sort; an additive
+                    // seed would only rotate the existing order.
                     builder
-                        .push("ABS(albums.id * 2654435761 + ")
+                        .push("ABS((((albums.id * ((ABS(")
                         .push_bind(seed)
-                        .push(") % 2147483647")
+                        .push(") % 100000) + 1)) % 2147483647) * 2654435761) % 2147483647)")
                         .push(direction);
                 }
                 None => {

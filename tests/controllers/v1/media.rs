@@ -479,6 +479,42 @@ async fn media_links_are_signed_for_the_requested_album_identifier() {
     drop(dir);
 }
 
+#[tokio::test]
+async fn random_sort_seed_is_deterministic_and_changes_order() {
+    let (dir, state) = setup().await;
+    let root_id = root_album_id(&state).await;
+
+    for index in 1..=12 {
+        insert_media(
+            &state.db,
+            root_id,
+            NewMedia {
+                name: &format!("random{index}.jpg"),
+                hash: &format!("random{index}"),
+                date: Some(at(index)),
+                size: i64::from(index),
+            },
+        )
+        .await;
+    }
+
+    let app = app(state.clone());
+
+    let (status, _, body) = send(&app, "/api/v1/album/root/media?limit=*&sort=random:111").await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let first = v1_names(&parse_v1(&body), "items");
+
+    let (status, _, body) = send(&app, "/api/v1/album/root/media?limit=*&sort=random:111").await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(v1_names(&parse_v1(&body), "items"), first);
+
+    let (status, _, body) = send(&app, "/api/v1/album/root/media?limit=*&sort=random:222").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(v1_names(&parse_v1(&body), "items"), first);
+
+    drop(dir);
+}
+
 async fn insert_media_album(state: &wepics_server::state::AppState) -> i64 {
     crate::common::insert_album(&state.db, "Trip", "abc123")
         .await
