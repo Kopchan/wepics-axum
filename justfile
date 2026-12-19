@@ -15,6 +15,13 @@ release_cli := justfile_directory() + "/target/release/wepics-server" + bin_ext
 debug_cli := justfile_directory() + "/target/debug/wepics-server" + bin_ext
 release_run := if os_family() == "windows" { "& '" + release_cli + "'" } else { "'" + release_cli + "'" }
 debug_run := if os_family() == "windows" { "& '" + debug_cli + "'" } else { "'" + debug_cli + "'" }
+launcher_dir := justfile_directory() + "/wepics-launcher"
+target_release := justfile_directory() + "/target/release"
+copy_wrappers := if os_family() == "windows" {
+  "Copy-Item -Force '" + launcher_dir + "/wepics.cmd' '" + target_release + "/wepics.cmd'; Copy-Item -Force '" + launcher_dir + "/wepics.sh' '" + target_release + "/wepics.sh'"
+} else {
+  "cp '" + launcher_dir + "/wepics.cmd' '" + target_release + "/wepics.cmd' && cp '" + launcher_dir + "/wepics.sh' '" + target_release + "/wepics.sh' && chmod +x '" + target_release + "/wepics.sh'"
+}
 
 # List available recipes by default
 [private]
@@ -57,11 +64,23 @@ cli-dev *args:
 
 # --- Build & Distribution ---
 
-# Build release binary (optionally: just build --data-dir=<>)
+# Build release binaries and copy the wepics wrappers next to them
 [group: 'Build & Distribution']
 [arg("WEPICS_DATA_DIR", long="data-dir")]
 build $WEPICS_DATA_DIR="":
-  @{{ cargo_cmd }} build --release
+  @{{ cargo_cmd }} build --release --workspace
+  @{{ copy_wrappers }}
+
+# Build only the launcher in release mode
+[group: 'Build & Distribution']
+launcher:
+  @{{ cargo_cmd }} build --release -p wepics-launcher
+  @{{ copy_wrappers }}
+
+# Run the built launcher without rebuilding; arguments are passed through
+[group: 'Development & Run']
+wepics *args:
+  @{{ if os_family() == "windows" { "& '" + target_release + "/wepics.exe'" + (if args == "" { "" } else { " " + args }) } else { "'" + target_release + "/wepics'" + (if args == "" { "" } else { " " + args }) } }}
 
 # Package the installer
 [group: 'Build & Distribution']
@@ -103,17 +122,17 @@ check:
 # Check all targets (main code, tests, examples...) for compilation errors
 [group: 'Code Quality & Testing']
 check-all:
-  @cargo check --all-targets
+  @cargo check --workspace --all-targets
 
 # Run all tests across the workspace
 [group: 'Code Quality & Testing']
 test:
-  @{{ cargo_cmd }} test
+  @{{ cargo_cmd }} test --workspace
 
 # Run Clippy linter with strict warnings
 [group: 'Code Quality & Testing']
 lint:
-  @cargo clippy --all-targets --all-features -- -D warnings
+  @cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 
 # --- Dependencies ---

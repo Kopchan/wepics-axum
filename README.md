@@ -18,11 +18,12 @@ It indexes images, animations, SVG, video and audio, keeps the catalogue in
 SQLite, generates WebP thumbnails and video previews, and serves a bundled
 SPA/PWA over HTTP or HTTPS.
 
-The server is a single Rust binary plus a `public/` frontend. There is no
-external database, message broker or media service to run. Portable builds
+The server itself is a single Rust binary plus a `public/` frontend. There is
+no external database, message broker or media service to run. Portable builds
 ship an LGPL FFmpeg and a prebuilt libvips beside the executable, so the same
 layout works from a folder, an AppImage, a DMG, an MSI/NSIS installer or the
-Docker image.
+Docker image. Portable archives also include the small `wepics` launcher
+described below.
 
 ## Features
 
@@ -124,6 +125,40 @@ provenance attestations.
 macOS builds are Apple Silicon only; there is no Intel macOS asset. The compose
 button uses the latest image; see [docker/README.md](docker/README.md) for
 ports, volumes, configuration and verification commands.
+
+## Launcher
+
+Portable archives and installers ship a small `wepics` launcher next to
+`wepics-server`. It starts and stops the server in the background, runs the
+server CLI, manages login startup and provides a tray icon. The same launcher
+works with either a native binary or the Docker image; the active engine is
+stored in `launcher.toml`.
+
+```text
+wepics                 interactive menu, or the tray when started without a console
+wepics setup           add to PATH, configure login startup, write config files
+wepics install         download and install or update the server
+wepics start --tray    start the server and show the tray icon
+wepics stop|restart
+wepics status|open|logs [-f]
+wepics config          show paths, values and server defaults
+wepics cli ...         pass arguments to wepics-server
+wepics tray|menu       force one of the default modes
+```
+
+`wepics install` downloads the portable archive for the current platform from
+GitHub Releases, keeps an existing `data/` directory, and runs
+`wepics-server --version` afterwards. Use `--engine docker` to generate a
+compose file and run the published image instead; both engines use the same
+ports and cannot run at the same time.
+
+Launcher settings live in `launcher.toml` (Windows:
+`%APPDATA%\Wepics\launcher.toml`; Linux: `$XDG_CONFIG_HOME/wepics/launcher.toml`
+or `~/.config/wepics/launcher.toml`; macOS:
+`~/Library/Application Support/Wepics/launcher.toml`). The important keys are
+`engine.mode`, `server.http_port`, `server.https_port`, `native.install_dir`
+and `startup.with_tray`. The tray menu can start and stop the active engine and
+switch between native and Docker once both are installed.
 
 ## Configuration
 
@@ -277,7 +312,9 @@ installation.
 | `just launch-dev [args]` | Run the already-built debug binary. |
 | `just cli [args]` | Run the release CLI; no arguments prints `--help`. |
 | `just cli-dev [args]` | Run the debug CLI; no arguments prints `--help`. |
-| `just build [--data-dir=<path>]` | Build the release binary. |
+| `just wepics [args]` | Run the built launcher; arguments are passed through. |
+| `just launcher` | Build only the launcher and copy the wrappers next to it. |
+| `just build [--data-dir=<path>]` | Build the release workspace (server and launcher). |
 | `just check` | Type-check the main code. |
 | `just check-all` | Type-check all targets (tests, examples, ...). |
 | `just test` | Run the full test suite. |
@@ -382,6 +419,7 @@ src/
 
 migrations/          SQLite schema migrations, applied on startup
 public/              built SPA/PWA, icons and service worker
+wepics-launcher/     `wepics` launcher: install, run, setup, CLI passthrough and tray
 docker/              Dockerfile, build/pinned/latest compose files and Docker docs
 scripts/             toolchain download, Cargo wrapper, release/README tables
 tests/               integration tests

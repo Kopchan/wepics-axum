@@ -1,0 +1,139 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+use crate::config::EngineMode;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "wepics",
+    version,
+    about = "Install, run and manage a Wepics Server",
+    long_about = "Wepics Server launcher. Without arguments it opens an interactive menu in a terminal, or the tray icon when started without a console."
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Add the launcher to PATH, configure login startup and write config files
+    Setup,
+    /// Download and install or update Wepics Server
+    Install {
+        /// Engine to install: native or docker
+        #[arg(long, value_enum)]
+        engine: Option<EngineMode>,
+        /// Install directory (defaults to the platform data directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Release tag to install, for example 0.2.1
+        #[arg(long)]
+        version: Option<String>,
+        /// Replace existing files without asking
+        #[arg(long)]
+        force: bool,
+        /// Do not offer to start the server after installing
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Start the server in the background
+    Start {
+        /// Also open the tray icon
+        #[arg(long)]
+        tray: bool,
+    },
+    /// Stop the server
+    Stop,
+    /// Restart the server
+    Restart {
+        /// Also open the tray icon
+        #[arg(long)]
+        tray: bool,
+    },
+    /// Show the engine, install, startup and server state
+    Status,
+    /// Open the web interface in the default browser
+    Open,
+    /// Show the server log
+    Logs {
+        /// Keep following the log
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Show current settings and the server defaults
+    Config {
+        /// Write a server config.toml when it does not exist
+        #[arg(long)]
+        write: bool,
+    },
+    /// Pass arguments to wepics-server (admin create, --help, ...)
+    #[command(disable_help_flag = true, disable_help_subcommand = true)]
+    Cli {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run only the tray icon
+    Tray,
+    /// Force the interactive console menu
+    Menu,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_passthrough_keeps_hyphenated_arguments() {
+        let cli = Cli::try_parse_from([
+            "wepics",
+            "cli",
+            "admin",
+            "create",
+            "--login",
+            "admin",
+            "--password",
+            "secret",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Cli { args }) => {
+                assert_eq!(args[0], "admin");
+                assert!(args.contains(&"--password".to_string()));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_passthrough_keeps_help_for_the_server() {
+        let cli = Cli::try_parse_from(["wepics", "cli", "--help"]).unwrap();
+        match cli.command {
+            Some(Command::Cli { args }) => assert_eq!(args, vec!["--help".to_string()]),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_passthrough_keeps_admin_help() {
+        let cli = Cli::try_parse_from(["wepics", "cli", "admin", "-h"]).unwrap();
+        match cli.command {
+            Some(Command::Cli { args }) => {
+                assert_eq!(args, vec!["admin".to_string(), "-h".to_string()])
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn install_accepts_an_engine() {
+        let cli = Cli::try_parse_from(["wepics", "install", "--engine", "docker"]).unwrap();
+        match cli.command {
+            Some(Command::Install { engine, .. }) => {
+                assert_eq!(engine, Some(EngineMode::Docker));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}

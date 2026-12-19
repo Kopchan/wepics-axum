@@ -1,0 +1,288 @@
+#[cfg(any(windows, target_os = "macos"))]
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+use crate::config::{LauncherConfig, Layout};
+use crate::engine;
+use crate::platform;
+use crate::setup;
+
+const ICON_PNG: &[u8] = include_bytes!("../../public/assets/icon/app128.png");
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+
+struct TrayUi {
+    cfg: LauncherConfig,
+    layout: Layout,
+    status_item: MenuItem,
+    start_item: MenuItem,
+    stop_item: MenuItem,
+    restart_item: MenuItem,
+    open_item: MenuItem,
+    engine_item: MenuItem,
+    tray: TrayIcon,
+    last_refresh: Instant,
+}
+
+impl TrayUi {
+    fn new(cfg: LauncherConfig) -> Result<Self> {
+        let layout = Layout::new(&cfg);
+        let status_item = MenuItem::with_id("status", "Status...", false, None);
+        let open_item = MenuItem::with_id("open", "Open in browser", true, None);
+        let start_item = MenuItem::with_id("start", "Start", true, None);
+        let stop_item = MenuItem::with_id("stop", "Stop", true, None);
+        let restart_item = MenuItem::with_id("restart", "Restart", true, None);
+        let logs_item = MenuItem::with_id("logs", "Show logs", true, None);
+        let engine_item = MenuItem::with_id("engine", "Switch engine", true, None);
+        let config_item = MenuItem::with_id("config", "Edit launcher configuration", true, None);
+        let folder_item = MenuItem::with_id("folder", "Open install folder", true, None);
+        let quit_item = MenuItem::with_id("quit", "Quit", true, None);
+
+        let menu = Menu::new();
+        menu.append_items(&[
+            &status_item,
+            &PredefinedMenuItem::separator(),
+            &open_item,
+            &start_item,
+            &stop_item,
+            &restart_item,
+            &PredefinedMenuItem::separator(),
+            &logs_item,
+            &engine_item,
+            &config_item,
+            &folder_item,
+            &PredefinedMenuItem::separator(),
+            &quit_item,
+        ])?;
+
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("Wepics Server")
+            .with_icon(load_icon()?)
+            .build()
+            .context("cannot create the tray icon (no system tray available?)")?;
+
+        let mut ui = Self {
+            cfg,
+            layout,
+            status_item,
+            start_item,
+            stop_item,
+            restart_item,
+            open_item,
+            engine_item,
+            tray,
+            last_refresh: Instant::now(),
+        };
+        ui.refresh();
+        Ok(ui)
+    }
+
+    fn refresh(&mut self) {
+        let status = engine::status(&self.cfg, &self.layout);
+        let running = status.is_running();
+        let line = engine::status_line(&self.cfg, &self.layout);
+        self.status_item.set_text(format!("Status: {line}"));
+        self.start_item.set_enabled(!running);
+        self.stop_item.set_enabled(running);
+        self.restart_item.set_enabled(running);
+        self.open_item.set_enabled(running);
+        let next = match self.cfg.engine.mode {
+            crate::config::EngineMode::Native => crate::config::EngineMode::Docker,
+            crate::config::EngineMode::Docker => crate::config::EngineMode::Native,
+        };
+        self.engine_item.set_text(format!(
+            "Switch engine ({} -> {next})",
+            self.cfg.engine.mode
+        ));
+        let _ = self
+            .tray
+            .set_tooltip(Some(format!("Wepics Server - {line}")));
+        self.last_refresh = Instant::now();
+    }
+
+    /// Returns true when the tray should exit.
+    fn handle_menu(&mut self, id: &str) -> bool {
+        let action = match id {
+            "open" => engine::open(&self.cfg, &self.layout),
+            "start" => engine::start(&self.cfg, &self.layout),
+            "stop" => engine::stop(&self.cfg, &self.layout),
+            "restart" => engine::restart(&self.cfg, &self.layout),
+            "logs" => {
+                let target = if self.layout.console_log.is_file() {
+                    self.layout.console_log.clone()
+                } else {
+                    self.layout.data_dir.join("logs")
+                };
+                platform::open_path(&target)
+            }
+            "engine" => self.switch_engine(),
+            "config" => setup::edit_config(&self.cfg, &self.layout),
+            "folder" => {
+                let _ = std::fs::create_dir_all(&self.layout.install_dir);
+                platform::open_path(&self.layout.install_dir)
+            }
+            "quit" => return true,
+            _ => Ok(()),
+        };
+
+        if let Err(err) = action {
+            self.status_item.set_text(format!("Error: {err}"));
+            return false;
+        }
+        self.refresh_data_after_action();
+        false
+    }
+
+    fn switch_engine(&mut self) -> anyhow::Result<()> {
+        if engine::status(&self.cfg, &self.layout).is_running() {
+            anyhow::bail!("stop the server before switching engines");
+        }
+        let target = match self.cfg.engine.mode {
+            crate::config::EngineMode::Native => crate::config::EngineMode::Docker,
+            crate::config::EngineMode::Docker => crate::config::EngineMode::Native,
+        };
+        match target {
+            crate::config::EngineMode::Native if !self.layout.server_binary.is_file() => {
+                anyhow::bail!(
+                    "native server is not installed; run `wepics install --engine native`"
+                )
+            }
+            crate::config::EngineMode::Docker if !self.layout.compose_file.is_file() => {
+                anyhow::bail!(
+                    "Docker files are not installed; run `wepics install --engine docker`"
+                )
+            }
+            _ => {}
+        }
+        self.cfg.engine.mode = target;
+        self.cfg.startup.engine = target;
+        self.cfg.save()?;
+        Ok(())
+    }
+
+    fn refresh_data_after_action(&mut self) {
+        if let Ok(cfg) = LauncherConfig::load() {
+            self.cfg = cfg;
+            self.layout = Layout::new(&self.cfg);
+        }
+        self.refresh();
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn handle_click(&mut self, button: tray_icon::MouseButton, state: tray_icon::MouseButtonState) {
+        if button == tray_icon::MouseButton::Left && state == tray_icon::MouseButtonState::Up {
+            let _ = engine::open(&self.cfg, &self.layout);
+        }
+    }
+
+    fn due(&self) -> bool {
+        self.last_refresh.elapsed() >= REFRESH_EVERY
+    }
+}
+
+fn load_icon() -> Result<Icon> {
+    let image = image::load_from_memory(ICON_PNG)
+        .context("cannot decode the tray icon")?
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    Icon::from_rgba(image.into_raw(), width, height).map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+enum UserEvent {
+    Menu(MenuEvent),
+    Tray(tray_icon::TrayIconEvent),
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl winit::application::ApplicationHandler<UserEvent> for TrayUi {
+    fn resumed(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop) {}
+
+    fn window_event(
+        &mut self,
+        _event_loop: &winit::event_loop::ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        _event: winit::event::WindowEvent,
+    ) {
+    }
+
+    fn user_event(&mut self, event_loop: &winit::event_loop::ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Menu(event) => {
+                if self.handle_menu(event.id.0.as_str()) {
+                    event_loop.exit();
+                }
+            }
+            UserEvent::Tray(tray_icon::TrayIconEvent::Click {
+                button,
+                button_state,
+                ..
+            }) => self.handle_click(button, button_state),
+            UserEvent::Tray(_) => {}
+        }
+    }
+
+    fn new_events(
+        &mut self,
+        _event_loop: &winit::event_loop::ActiveEventLoop,
+        cause: winit::event::StartCause,
+    ) {
+        if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) && self.due() {
+            self.refresh();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+        let wait = REFRESH_EVERY.saturating_sub(self.last_refresh.elapsed());
+        event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+            Instant::now() + wait.max(Duration::from_millis(100)),
+        ));
+    }
+}
+
+pub fn run(cfg: LauncherConfig) -> Result<()> {
+    let mut ui = TrayUi::new(cfg)?;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use winit::event_loop::EventLoop;
+
+        let event_loop = EventLoop::<UserEvent>::with_user_event()
+            .build()
+            .context("cannot create the tray event loop")?;
+        let menu_proxy = event_loop.create_proxy();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+            let _ = menu_proxy.send_event(UserEvent::Menu(event));
+        })));
+        let tray_proxy = event_loop.create_proxy();
+        tray_icon::TrayIconEvent::set_event_handler(Some(move |event| {
+            let _ = tray_proxy.send_event(UserEvent::Tray(event));
+        }));
+        event_loop
+            .run_app(&mut ui)
+            .context("tray event loop failed")?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut quit = false;
+        while !quit {
+            while let Ok(event) = MenuEvent::receiver().try_recv() {
+                if ui.handle_menu(event.id.0.as_str()) {
+                    quit = true;
+                    break;
+                }
+            }
+            if ui.due() {
+                ui.refresh();
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    Ok(())
+}

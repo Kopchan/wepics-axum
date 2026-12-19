@@ -104,7 +104,7 @@ jobs:
           fi
 
           # Documentation and release housekeeping do not need the Rust suite.
-          paths=(src tests migrations public .github/workflows Cargo.toml Cargo.lock build.rs scripts justfile .cargo)
+          paths=(src tests migrations public wepics-launcher .github/workflows Cargo.toml Cargo.lock build.rs scripts justfile .cargo)
           if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "${paths[@]}"; then
             echo "code=false" >> "$GITHUB_OUTPUT"
           else
@@ -137,7 +137,7 @@ jobs:
       - name: Run tests
         if: needs.changes.outputs.code == 'true'
         shell: bash
-        run: bash scripts/cargo-tools.sh test
+        run: bash scripts/cargo-tools.sh test --workspace
 
   build:
     name: Build native (${{ matrix.name }})
@@ -216,7 +216,7 @@ jobs:
       - name: Build release (Linux)
         if: runner.os == 'Linux'
         shell: bash
-        run: bash scripts/cargo-tools.sh build --release
+        run: bash scripts/cargo-tools.sh build --release --workspace
 
       - name: Build release (macOS)
         if: runner.os == 'macOS'
@@ -229,12 +229,12 @@ jobs:
           PKG_CONFIG_LIBDIR: ${{ github.workspace }}/tools/vips/lib/pkgconfig
         run: |
           cargo clean -p vips-sys
-          bash scripts/cargo-tools.sh build --release
+          bash scripts/cargo-tools.sh build --release --workspace
 
       - name: Build release (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/cargo-tools.ps1 build --release
+        run: ./scripts/cargo-tools.ps1 build --release --workspace
 
       - name: Package installers
         shell: bash
@@ -285,6 +285,9 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item "target/release/wepics-server.exe" $dir
+          Copy-Item "target/release/wepics.exe" $dir
+          Copy-Item "wepics-launcher/wepics.cmd" $dir
+          Copy-Item "wepics-launcher/wepics.sh" $dir
           Copy-Item -Recurse "public" "$dir/public"
           Copy-Item -Recurse "runtime/tools" "$dir/tools"
 
@@ -307,6 +310,10 @@ jobs:
 
           mkdir -p "dist/${name}"
           cp "target/release/wepics-server" "dist/${name}/"
+          cp "target/release/wepics" "dist/${name}/"
+          cp "wepics-launcher/wepics.sh" "dist/${name}/"
+          cp "wepics-launcher/wepics.cmd" "dist/${name}/"
+          chmod +x "dist/${name}/wepics" "dist/${name}/wepics.sh"
           cp -a "public" "dist/${name}/public"
           cp -a "runtime/tools" "dist/${name}/tools"
 

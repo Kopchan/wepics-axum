@@ -1,3 +1,8 @@
+[workspace]
+members = ["wepics-launcher"]
+default-members = ["."]
+resolver = "3"
+
 [package]
 name = "wepics-server"
 version = "0.2.1"
@@ -96,12 +101,19 @@ FileDescription = "Wepics Server — Media Gallery"
 product-name = "Wepics Server"
 description = "Wepics Server — Media Gallery"
 identifier = "com.wepics.wepicserv"
+# The launcher is the user-facing binary; the server runs next to it.
+binaries = [
+    { path = "wepics", main = true },
+    { path = "wepics-server", main = false },
+]
 # The installer copies these next to the binary. `path.public` then resolves to
 # `public` beside the executable, together with the `data` root. `runtime/tools`
 # is built by `just tools-stage` and becomes `tools/ffmpeg` + `tools/vips`.
 resources = [
     { src = "public", target = "public" },
     { src = "runtime/tools", target = "tools" },
+    { src = "wepics-launcher/wepics.cmd", target = "wepics.cmd" },
+    { src = "wepics-launcher/wepics.sh", target = "wepics.sh" },
 ]
 icons = [
     "public/assets/icon/app.ico",

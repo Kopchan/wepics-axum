@@ -23,6 +23,55 @@ Changing `path.config` inside the file does not move the already-loaded file.
 
 `--help` lists every command-line flag.
 
+## Launcher configuration
+
+The optional `wepics` launcher stores its own settings in `launcher.toml`; this
+file is separate from the server's `config.toml`. Locations:
+
+```text
+Windows  %APPDATA%\Wepics\launcher.toml
+Linux    $XDG_CONFIG_HOME/wepics/launcher.toml  (or ~/.config/wepics/launcher.toml)
+macOS    ~/Library/Application Support/Wepics/launcher.toml
+```
+
+Set `WEPICS_LAUNCHER_CONFIG` to use a different path. A fresh configuration
+looks like this:
+
+```toml
+[engine]
+mode = "native"                 # native | docker
+
+[server]
+http_port = 33680
+https_port = 33643
+
+[native]
+install_dir = ""                # empty: detect a portable folder or use the default
+binary = ""                     # empty: <install_dir>/wepics-server[.exe]
+data = "data"
+media = "media"
+public = "public"
+
+[docker]
+image = "ghcr.io/kopchan/wepics-server:latest"
+container = "wepics-server"
+project = "wepics-server"
+compose_file = "compose.yaml"
+data_volume = "wepics-data"
+media = "media"
+
+[startup]
+enabled = false
+with_tray = true
+engine = "native"               # native | docker
+```
+
+`wepics install` fills `native.install_dir` and switches `engine.mode`.
+`wepics setup` writes `startup.*` and installs the login entry. Only one engine
+runs at a time; both use `server.http_port` and `server.https_port`.
+`wepics config` prints the resolved paths and server defaults, and `wepics
+config --write` creates the server's `config.toml` when it is missing.
+
 ## Paths and storage
 
 Relative paths are resolved against the executable's directory in an installed
