@@ -148,18 +148,20 @@ impl FromRequestParts<AppState> for Viewer {
         };
         let header = header
             .to_str()
-            .map_err(|_| AppError::Forbidden("invalid Authorization header".into()))?;
+            .map_err(|_| AppError::Unauthorized("invalid Authorization header".into()))?;
         let token = header
             .strip_prefix("Bearer ")
             .or_else(|| header.strip_prefix("bearer "))
-            .ok_or_else(|| AppError::Forbidden("expected a Bearer token".into()))?;
+            .ok_or_else(|| AppError::Unauthorized("expected a Bearer token".into()))?;
 
         match user_for_token(&state.db, token).await? {
             Some(user) => Ok(Self {
                 user: Some(user),
                 token: Some(token.to_string()),
             }),
-            None => Err(AppError::Forbidden("invalid or expired token".to_string())),
+            None => Err(AppError::Unauthorized(
+                "invalid or expired token".to_string(),
+            )),
         }
     }
 }

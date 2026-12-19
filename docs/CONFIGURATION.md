@@ -185,10 +185,73 @@ The same keys are available as `AUTH_ALLOW_SIGNUP`, `AUTH_TOKEN_DAYS`,
 `AUTH_BOOTSTRAP_ADMIN_LOGIN`, `AUTH_BOOTSTRAP_ADMIN_PASSWORD` and
 `AUTH_BOOTSTRAP_ADMIN_NICKNAME`, and as `--auth-*` command-line flags.
 
+A complete example:
+
+```toml
+[auth]
+allow_signup = true
+token_days = 30
+bootstrap_admin_login = "admin"
+bootstrap_admin_password = "change-me"
+bootstrap_admin_nickname = "Admin"
+```
+
+The same values through the environment:
+
+```text
+AUTH_ALLOW_SIGNUP=true
+AUTH_TOKEN_DAYS=30
+AUTH_BOOTSTRAP_ADMIN_LOGIN=admin
+AUTH_BOOTSTRAP_ADMIN_PASSWORD=change-me
+AUTH_BOOTSTRAP_ADMIN_NICKNAME=Admin
+```
+
+Rules:
+
+- `bootstrap_admin_login` and `bootstrap_admin_password` must be set together;
+  setting only one fails configuration validation.
+- The bootstrap account is created only when the database has no administrator
+  yet. An existing account with that login is promoted to `admin`.
+- Registration creates `role = "user"`; the first registered user does **not**
+  become an administrator automatically.
+- With `allow_signup = false`, `POST /api/v1/auth/signup` returns `403`.
+- Logins are 3–64 characters (`a-z`, `A-Z`, `0-9`, `_`, `-`, `.`); passwords
+  are at least 8 characters and nicknames 1–64.
+
 A one-off administrator can also be created without starting the server:
 
 ```bash
 wepics-server admin create --login admin --password change-me --nickname Admin
+# with a non-default data directory:
+wepics-server admin create --path-data /srv/wepics --login admin --password change-me
+```
+
+`admin create` refuses a login that is already taken.
+
+Administrators can change an existing account with:
+
+```text
+PATCH /api/v1/users/{id}   {"role": "admin", "nickname": "Admin"}
+```
+
+A user can edit their own nickname and password, but never their role:
+
+```text
+PATCH /api/v1/users/me     {"nickname": "Alice", "password": "new-password"}
+```
+
+Validation failures use `422 Unprocessable Entity` with per-field messages,
+which the frontend renders under the matching input:
+
+```json
+{
+  "error": "validation failed",
+  "message": "validation failed",
+  "errors": {
+    "login": ["login is already taken"],
+    "password": ["password must be at least 8 characters"]
+  }
+}
 ```
 
 ## Logging

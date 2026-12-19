@@ -1,5 +1,5 @@
 use axum::Router;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 
 use crate::controllers;
 use crate::state::AppState;
@@ -35,6 +35,8 @@ pub fn router() -> Router<AppState> {
         .route("/auth/logout", post(controllers::v1::logout))
         .route("/users", get(controllers::v1::list_users))
         .route("/users/audit", get(controllers::v1::list_audit))
+        .route("/users/me", patch(controllers::v1::update_me))
+        .route("/users/{id}", patch(controllers::v1::update_user))
         .route(
             "/album/{hash}/access",
             get(controllers::v1::list_album_access).post(controllers::v1::set_album_access),

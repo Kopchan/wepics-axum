@@ -44,6 +44,7 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
         "/api/v1/auth/logout",
         "/api/v1/users",
         "/api/v1/users/audit",
+        "/api/v1/users/me",
         "/api/v1/album/{hash}/access",
         "/api/v1/tags",
         "/api/v1/tags/{id}",

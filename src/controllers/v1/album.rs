@@ -246,8 +246,9 @@ fn validate_alias(value: Option<String>) -> Result<Option<String>, AppError> {
             || alias.contains('#')
             || alias.chars().any(char::is_whitespace))
     {
-        return Err(AppError::BadRequest(
-            "alias must be a single URL segment".into(),
+        return Err(AppError::field(
+            "alias",
+            "alias must be a single URL segment",
         ));
     }
     Ok(value)
@@ -279,11 +280,19 @@ pub async fn update_album(
     viewer.require_admin()?;
     let album = resolve_album(&state, &hash).await?;
 
-    let path_name = patch
-        .path_name
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| album.path_name.clone());
+    let path_name = match patch.path_name {
+        Some(value) => {
+            let value = value.trim().to_string();
+            if value.is_empty() {
+                return Err(AppError::field(
+                    "pathName",
+                    "breadcrumb name must not be empty",
+                ));
+            }
+            value
+        }
+        None => album.path_name.clone(),
+    };
 
     let mut old_aliases: Vec<String> = serde_json::from_str(&album.old_aliases).unwrap_or_default();
     let alias = match patch.alias {
@@ -305,7 +314,19 @@ pub async fn update_album(
     }
 
     let title = match patch.title {
-        Some(title) => clean_text(title),
+        Some(title) => {
+            let title = clean_text(title);
+            if title
+                .as_ref()
+                .is_some_and(|title| title.chars().count() > 200)
+            {
+                return Err(AppError::field(
+                    "title",
+                    "title must be at most 200 characters",
+                ));
+            }
+            title
+        }
         None => album.title.clone(),
     };
     let description = match patch.description {

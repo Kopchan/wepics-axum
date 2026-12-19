@@ -43,4 +43,7 @@ pub use tags::{
 };
 pub use thumb::{__path_get_thumb, get_thumb};
 pub use transc::{__path_get_transcode, get_transcode};
-pub use users::{__path_list_audit, __path_list_users, list_audit, list_users};
+pub use users::{
+    __path_list_audit, __path_list_users, __path_update_me, __path_update_user, SelfPatch,
+    UserPatch, list_audit, list_users, update_me, update_user,
+};

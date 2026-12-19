@@ -184,6 +184,13 @@ Authentication uses `Authorization: Bearer` tokens issued by
 `/api/v1/auth/signup`, `/api/v1/auth/login` and revoked by
 `/api/v1/auth/logout`; administrators list accounts at `/api/v1/users`.
 
+The first administrator is explicit: set
+`auth.bootstrap_admin_login`/`auth.bootstrap_admin_password`, run
+`wepics-server admin create`, or let an administrator assign the role with
+`PATCH /api/v1/users/{id}`. A user edits their own profile at
+`PATCH /api/v1/users/me` and cannot change their own role. See
+[auth configuration](docs/CONFIGURATION.md#auth) for the full rules.
+
 Album visibility is `access = inherit | private | members | public` plus
 per-user rules at `/api/v1/album/{hash}/access`; `hidden` albums stay out of
 lists but still open by hash or alias. Tags are managed under `/api/v1/tags`
@@ -232,7 +239,7 @@ and `/childs` use `mexclude` together with `mnest`.
 ## Development
 
 Commit conventions, required checks and the pull request flow are described in
-[CONTRIBUTING.md](CONTRIBUTING.md).
+[CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
 ### Environment setup
 

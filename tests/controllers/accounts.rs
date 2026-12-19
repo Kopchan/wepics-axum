@@ -51,7 +51,7 @@ async fn signup_login_logout_and_admin_users() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (status, _, _) = send_json(
         &app,
@@ -104,7 +104,7 @@ async fn signup_login_logout_and_admin_users() {
         Some(&token),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -425,7 +425,7 @@ async fn repeated_failed_logins_are_rate_limited() {
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     let (status, _, _) = send_json(
@@ -437,4 +437,125 @@ async fn repeated_failed_logins_are_rate_limited() {
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn signup_returns_field_errors() {
+    let (_dir, state) = setup().await;
+    let app = app(state);
+
+    let (status, _, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/signup",
+        json!({"nickname": "", "login": "x", "password": "short"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let body = parse_v1(&body);
+    assert_eq!(body["message"], "validation failed");
+    for field in ["nickname", "login", "password"] {
+        assert!(
+            body["errors"][field]
+                .as_array()
+                .is_some_and(|errors| !errors.is_empty()),
+            "missing error for {field}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn self_profile_and_admin_role_changes() {
+    let (_dir, state) = setup().await;
+    let app = app(state.clone());
+
+    let (status, _, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/signup",
+        json!({"nickname": "Alice", "login": "alice", "password": "password123"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = parse_v1(&body)["token"].as_str().unwrap().to_string();
+
+    let (status, _, body) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/users/me",
+        json!({"nickname": "Alice2", "password": "newpassword", "role": "admin"}),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(parse_v1(&body)["nickname"], "Alice2");
+    assert_eq!(parse_v1(&body)["isAdmin"], false);
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        json!({"login": "alice", "password": "password123"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        json!({"login": "alice", "password": "newpassword"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let admin = admin_token(&state).await;
+    let alice_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE login = 'alice'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let (status, _, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/users/{alice_id}"),
+        json!({"role": "admin"}),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_v1(&body)["isAdmin"], true);
+
+    let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE login = 'admin'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let (status, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/users/{admin_id}"),
+        json!({"role": "user"}),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/users/audit",
+        json!(null),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        parse_v1(&body)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["action"] == "user.update")
+    );
 }

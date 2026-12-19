@@ -1,7 +1,12 @@
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+
+/// Field name -> messages, rendered under each form input.
+pub type ValidationErrors = BTreeMap<String, Vec<String>>;
 
 /// Single error type for handlers: everything converts into a JSON response.
 #[derive(Debug)]
@@ -10,11 +15,22 @@ pub enum AppError {
     BadRequest(String),
     Conflict(String),
     TooManyRequests(String),
+    Unauthorized(String),
     Forbidden(String),
+    Validation(ValidationErrors),
     NotImplemented(String),
     Internal(String),
     Database(sqlx::Error),
     Io(std::io::Error),
+}
+
+impl AppError {
+    /// One field error. Use [`ValidationErrors`] directly for several fields.
+    pub fn field(field: &str, message: impl Into<String>) -> Self {
+        let mut errors = ValidationErrors::new();
+        errors.insert(field.to_string(), vec![message.into()]);
+        Self::Validation(errors)
+    }
 }
 
 impl std::fmt::Display for AppError {
@@ -24,7 +40,9 @@ impl std::fmt::Display for AppError {
             AppError::BadRequest(message) => write!(f, "bad request: {message}"),
             AppError::Conflict(message) => write!(f, "conflict: {message}"),
             AppError::TooManyRequests(message) => write!(f, "too many requests: {message}"),
+            AppError::Unauthorized(message) => write!(f, "unauthorized: {message}"),
             AppError::Forbidden(message) => write!(f, "forbidden: {message}"),
+            AppError::Validation(errors) => write!(f, "validation failed: {errors:?}"),
             AppError::NotImplemented(message) => write!(f, "not implemented: {message}"),
             AppError::Internal(message) => write!(f, "internal error: {message}"),
             AppError::Database(err) => write!(f, "database error: {err}"),
@@ -40,7 +58,9 @@ impl std::error::Error for AppError {
             | AppError::BadRequest(_)
             | AppError::Conflict(_)
             | AppError::TooManyRequests(_)
+            | AppError::Unauthorized(_)
             | AppError::Forbidden(_)
+            | AppError::Validation(_)
             | AppError::NotImplemented(_)
             | AppError::Internal(_) => None,
             AppError::Database(err) => Some(err),
@@ -70,18 +90,25 @@ impl From<std::io::Error> for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
-            AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
-            AppError::Conflict(message) => (StatusCode::CONFLICT, message),
-            AppError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
-            AppError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
-            AppError::NotImplemented(message) => (StatusCode::NOT_IMPLEMENTED, message),
+        let (status, message, errors) = match self {
+            AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string(), None),
+            AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message, None),
+            AppError::Conflict(message) => (StatusCode::CONFLICT, message, None),
+            AppError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message, None),
+            AppError::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message, None),
+            AppError::Forbidden(message) => (StatusCode::FORBIDDEN, message, None),
+            AppError::Validation(errors) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation failed".to_string(),
+                Some(errors),
+            ),
+            AppError::NotImplemented(message) => (StatusCode::NOT_IMPLEMENTED, message, None),
             AppError::Internal(message) => {
                 tracing::error!("internal error: {message}");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".to_string(),
+                    None,
                 )
             }
             // Internal details stay in logs, not in the response.
@@ -90,6 +117,7 @@ impl IntoResponse for AppError {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".to_string(),
+                    None,
                 )
             }
             AppError::Io(err) => {
@@ -97,10 +125,15 @@ impl IntoResponse for AppError {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".to_string(),
+                    None,
                 )
             }
         };
 
-        (status, Json(json!({ "error": message }))).into_response()
+        let mut body = json!({ "error": message, "message": message });
+        if let Some(errors) = errors {
+            body["errors"] = json!(errors);
+        }
+        (status, Json(body)).into_response()
     }
 }

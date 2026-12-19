@@ -73,16 +73,18 @@ pub struct TagTargetQuery {
 fn normalize_name(name: &str) -> Result<String, AppError> {
     let name = name.trim().to_ascii_lowercase();
     if name.is_empty() || name.len() > 128 {
-        return Err(AppError::BadRequest(
-            "tag name must be between 1 and 128 characters".into(),
+        return Err(AppError::field(
+            "name",
+            "tag name must be between 1 and 128 characters",
         ));
     }
     if name
         .chars()
         .any(|character| character.is_whitespace() || character == ',')
     {
-        return Err(AppError::BadRequest(
-            "tag name must not contain spaces or commas".into(),
+        return Err(AppError::field(
+            "name",
+            "tag name must not contain spaces or commas",
         ));
     }
     Ok(name)
@@ -95,9 +97,10 @@ fn normalize_category(category: Option<&str>) -> Result<String, AppError> {
         "copyright" => Ok("copyright".into()),
         "meta" => Ok("meta".into()),
         "personal" => Ok("personal".into()),
-        other => Err(AppError::BadRequest(format!(
-            "unknown tag category `{other}`"
-        ))),
+        other => Err(AppError::field(
+            "category",
+            format!("unknown tag category `{other}`"),
+        )),
     }
 }
 
