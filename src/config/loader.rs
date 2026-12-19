@@ -681,7 +681,10 @@ fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `admin create ...` is a separate command handled by `main`; the server
     // configuration ignores it and still loads config.toml and the environment.
-    let admin_start = match (args.first().map(String::as_str), args.get(1).map(String::as_str)) {
+    let admin_start = match (
+        args.first().map(String::as_str),
+        args.get(1).map(String::as_str),
+    ) {
         (Some("admin"), _) => Some(2),
         (Some("cli"), Some("admin")) => Some(3),
         _ => None,

@@ -433,9 +433,7 @@ pub fn admin_help(args: &[String]) -> Option<&'static str> {
     match args {
         [] => Some(ADMIN_USAGE),
         [flag] if flag == "-h" || flag == "--help" => Some(ADMIN_USAGE),
-        [command, flag]
-            if command == "create" && (flag == "-h" || flag == "--help") =>
-        {
+        [command, flag] if command == "create" && (flag == "-h" || flag == "--help") => {
             Some(ADMIN_CREATE_USAGE)
         }
         _ => None,

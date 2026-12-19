@@ -17,7 +17,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         if args.first().map(String::as_str) != Some("create") {
-            eprintln!("unknown admin command `{}`", args.first().map(String::as_str).unwrap_or(""));
+            eprintln!(
+                "unknown admin command `{}`",
+                args.first().map(String::as_str).unwrap_or("")
+            );
             eprint!("{}", wepics_server::auth::ADMIN_USAGE);
             std::process::exit(2);
         }
