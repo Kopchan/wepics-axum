@@ -383,4 +383,58 @@ async fn album_patch_updates_display_fields_and_rejects_alias_conflicts() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/users/audit",
+        json!(null),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        parse_v1(&body)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["action"] == "album.update")
+    );
+}
+
+#[tokio::test]
+async fn repeated_failed_logins_are_rate_limited() {
+    let (_dir, state) = setup().await;
+    let app = app(state);
+
+    send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/signup",
+        json!({"nickname": "Eve", "login": "eve", "password": "password123"}),
+        None,
+    )
+    .await;
+
+    for _ in 0..10 {
+        let (status, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/auth/login",
+            json!({"login": "eve", "password": "wrong-password"}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        json!({"login": "eve", "password": "password123"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }

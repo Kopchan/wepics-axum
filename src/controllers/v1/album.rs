@@ -339,6 +339,22 @@ pub async fn update_album(
         other => AppError::Database(other),
     })?;
 
+    crate::audit::record(
+        &state.db,
+        viewer.user_id(),
+        "album.update",
+        &hash,
+        serde_json::json!({
+            "pathName": path_name,
+            "title": title,
+            "description": description,
+            "alias": alias,
+            "access": access,
+            "hidden": hidden,
+        }),
+    )
+    .await;
+
     let album = resolve_album(&state, &hash).await?;
     let stats = load_album_stats_map(&state.db, &[album.id]).await?;
     let stats = stats.get(&album.id).copied().unwrap_or_default();

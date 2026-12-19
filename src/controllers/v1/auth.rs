@@ -73,9 +73,18 @@ pub async fn login(
     State(state): State<AppState>,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<AuthResponse>, AppError> {
-    let user = authenticate(&state.db, &request.login, &request.password)
-        .await?
-        .ok_or_else(|| AppError::Forbidden("invalid login or password".into()))?;
+    let key = request.login.trim().to_ascii_lowercase();
+    if !state.login_allowed(&key) {
+        return Err(AppError::TooManyRequests(
+            "too many failed login attempts, try again later".into(),
+        ));
+    }
+
+    let Some(user) = authenticate(&state.db, &request.login, &request.password).await? else {
+        state.login_failed(&key);
+        return Err(AppError::Forbidden("invalid login or password".into()));
+    };
+    state.login_succeeded(&key);
     let token = issue_token(&state.db, user.id, state.config.auth.token_days).await?;
     Ok(Json(AuthResponse {
         token,

@@ -9,6 +9,7 @@ pub enum AppError {
     NotFound,
     BadRequest(String),
     Conflict(String),
+    TooManyRequests(String),
     Forbidden(String),
     NotImplemented(String),
     Internal(String),
@@ -22,6 +23,7 @@ impl std::fmt::Display for AppError {
             AppError::NotFound => write!(f, "not found"),
             AppError::BadRequest(message) => write!(f, "bad request: {message}"),
             AppError::Conflict(message) => write!(f, "conflict: {message}"),
+            AppError::TooManyRequests(message) => write!(f, "too many requests: {message}"),
             AppError::Forbidden(message) => write!(f, "forbidden: {message}"),
             AppError::NotImplemented(message) => write!(f, "not implemented: {message}"),
             AppError::Internal(message) => write!(f, "internal error: {message}"),
@@ -37,6 +39,7 @@ impl std::error::Error for AppError {
             AppError::NotFound
             | AppError::BadRequest(_)
             | AppError::Conflict(_)
+            | AppError::TooManyRequests(_)
             | AppError::Forbidden(_)
             | AppError::NotImplemented(_)
             | AppError::Internal(_) => None,
@@ -71,6 +74,7 @@ impl IntoResponse for AppError {
             AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             AppError::Conflict(message) => (StatusCode::CONFLICT, message),
+            AppError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message),
             AppError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             AppError::NotImplemented(message) => (StatusCode::NOT_IMPLEMENTED, message),
             AppError::Internal(message) => {

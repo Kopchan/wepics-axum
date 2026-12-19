@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -33,6 +34,56 @@ pub struct AppState {
     thumb_hub: ThumbHub,
     /// Deduplicates concurrent transcode generation requests.
     transcode_hub: TranscodeHub,
+    /// Per-login login failure limiter.
+    login_limiter: Arc<LoginLimiter>,
+}
+
+const LOGIN_MAX_ATTEMPTS: u32 = 10;
+const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Default)]
+struct LoginLimiter {
+    attempts: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+impl LoginLimiter {
+    fn allow(&self, key: &str) -> bool {
+        let Ok(mut attempts) = self.attempts.lock() else {
+            return true;
+        };
+        match attempts.get(key) {
+            Some((count, reset_at))
+                if *count >= LOGIN_MAX_ATTEMPTS && Instant::now() < *reset_at =>
+            {
+                false
+            }
+            Some((_, reset_at)) if Instant::now() >= *reset_at => {
+                attempts.remove(key);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn fail(&self, key: &str) {
+        let Ok(mut attempts) = self.attempts.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let entry = attempts
+            .entry(key.to_string())
+            .or_insert((0, now + LOGIN_WINDOW));
+        if now >= entry.1 {
+            *entry = (0, now + LOGIN_WINDOW);
+        }
+        entry.0 = entry.0.saturating_add(1);
+    }
+
+    fn clear(&self, key: &str) {
+        if let Ok(mut attempts) = self.attempts.lock() {
+            attempts.remove(key);
+        }
+    }
 }
 
 impl AppState {
@@ -47,6 +98,7 @@ impl AppState {
             index_hub: IndexHub::default(),
             thumb_hub: ThumbHub::default(),
             transcode_hub: TranscodeHub::default(),
+            login_limiter: Arc::new(LoginLimiter::default()),
         }
     }
 
@@ -135,6 +187,21 @@ impl AppState {
     /// Cached original-size frame for a video or animation.
     pub fn frame_path(&self, media_hash: &str) -> PathBuf {
         self.config.frames_dir().join(format!("{media_hash}.png"))
+    }
+
+    /// Whether a login may be attempted right now.
+    pub fn login_allowed(&self, login: &str) -> bool {
+        self.login_limiter.allow(login)
+    }
+
+    /// Records a failed login attempt.
+    pub fn login_failed(&self, login: &str) {
+        self.login_limiter.fail(login);
+    }
+
+    /// Clears the failure counter after a successful login.
+    pub fn login_succeeded(&self, login: &str) {
+        self.login_limiter.clear(login);
     }
 
     /// Short-lived signature for `/thumb/v1` and `/file/v1`.

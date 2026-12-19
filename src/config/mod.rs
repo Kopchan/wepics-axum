@@ -234,7 +234,7 @@ pub struct CacheConfig {
 /// Authentication and registration settings.
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
-    /// Whether `POST /api/v2/auth/signup` is open to new users.
+    /// Whether `POST /api/v1/auth/signup` is open to new users.
     pub allow_signup: bool,
     /// Lifetime of a bearer token, in days.
     pub token_days: u32,

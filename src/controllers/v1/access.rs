@@ -109,6 +109,19 @@ pub async fn set_album_access(
     .execute(&state.db)
     .await?;
 
+    crate::audit::record(
+        &state.db,
+        viewer.user_id(),
+        "album.access.set",
+        &hash,
+        serde_json::json!({
+            "userId": request.user_id,
+            "allow": request.allow,
+            "recursive": request.recursive,
+        }),
+    )
+    .await;
+
     Ok(Json(AccessItem {
         user_id: request.user_id,
         login,
@@ -141,6 +154,15 @@ pub async fn delete_album_access(
         .bind(user_id)
         .execute(&state.db)
         .await?;
+
+    crate::audit::record(
+        &state.db,
+        viewer.user_id(),
+        "album.access.delete",
+        &hash,
+        serde_json::json!({"userId": user_id}),
+    )
+    .await;
 
     Ok(StatusCode::NO_CONTENT)
 }

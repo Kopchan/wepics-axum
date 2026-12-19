@@ -32,6 +32,7 @@ pub struct TagItem {
     pub category: String,
     pub state: String,
     pub owner_id: Option<i64>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
     pub parents: Vec<i64>,
     pub children: Vec<i64>,
 }
@@ -144,6 +145,7 @@ async fn tag_item(pool: &SqlitePool, tag: Tag) -> Result<TagItem, AppError> {
         category: tag.category,
         state: tag.state,
         owner_id: tag.owner_id,
+        created_at: tag.created_at,
         parents,
         children,
     })
@@ -449,6 +451,14 @@ pub async fn reject_tag(
         .bind(id)
         .execute(&state.db)
         .await?;
+    crate::audit::record(
+        &state.db,
+        viewer.user_id(),
+        "tag.reject",
+        &tag.name,
+        serde_json::json!({"id": tag.id}),
+    )
+    .await;
     let tag = visible_tag(&state.db, &viewer, id).await?;
     Ok(Json(tag_item(&state.db, tag).await?))
 }
