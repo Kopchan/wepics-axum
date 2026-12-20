@@ -143,7 +143,9 @@ wepics stop|restart
 wepics status|open|logs [-f]
 wepics config          show paths, values and server defaults
 wepics cli ...         pass arguments to wepics-server
-wepics tray|menu       force one of the default modes
+wepics tray            start the tray in the background
+wepics tray --foreground  keep the tray in this terminal (debugging)
+wepics menu            force the interactive menu
 ```
 
 `wepics install` downloads the portable archive for the current platform from

@@ -125,51 +125,61 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
         .with_context(|| format!("cannot open {}", layout.console_log.display()))?;
     let log_err = log.try_clone().context("cannot duplicate the log handle")?;
 
-    let mut command = Command::new(&layout.server_binary);
-    command
-        .current_dir(&layout.install_dir)
-        .arg("--path-data")
-        .arg(&layout.data_dir)
-        .arg("--path-public")
-        .arg(&layout.public_dir)
-        .arg("--path-media")
-        .arg(&layout.media_dir)
-        .arg("--serve-http-port")
-        .arg(cfg.server.http_port.to_string())
-        .arg("--serve-https-port")
-        .arg(cfg.server.https_port.to_string());
+    let build = |breakaway: bool| -> Result<Command> {
+        let mut command = Command::new(&layout.server_binary);
+        command
+            .current_dir(&layout.install_dir)
+            .arg("--path-data")
+            .arg(&layout.data_dir)
+            .arg("--path-public")
+            .arg(&layout.public_dir)
+            .arg("--path-media")
+            .arg(&layout.media_dir)
+            .arg("--serve-http-port")
+            .arg(cfg.server.http_port.to_string())
+            .arg("--serve-https-port")
+            .arg(cfg.server.https_port.to_string());
 
-    let vips = layout.tools_dir.join("vips");
-    if vips.is_dir() {
-        command.arg("--tools-vips-home").arg(&vips);
-    }
-    let ffmpeg_dir = layout.tools_dir.join("ffmpeg");
-    let ffmpeg = ffmpeg_dir.join(if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    });
-    let ffprobe = ffmpeg_dir.join(if cfg!(windows) {
-        "ffprobe.exe"
-    } else {
-        "ffprobe"
-    });
-    if ffmpeg.is_file() {
-        command.arg("--tools-ffmpeg").arg(&ffmpeg);
-    }
-    if ffprobe.is_file() {
-        command.arg("--tools-ffprobe").arg(&ffprobe);
-    }
+        let vips = layout.tools_dir.join("vips");
+        if vips.is_dir() {
+            command.arg("--tools-vips-home").arg(&vips);
+        }
+        let ffmpeg_dir = layout.tools_dir.join("ffmpeg");
+        let ffmpeg = ffmpeg_dir.join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
+        let ffprobe = ffmpeg_dir.join(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        });
+        if ffmpeg.is_file() {
+            command.arg("--tools-ffmpeg").arg(&ffmpeg);
+        }
+        if ffprobe.is_file() {
+            command.arg("--tools-ffprobe").arg(&ffprobe);
+        }
 
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err));
-    platform::detach_command(&mut command);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log_err.try_clone()?));
+        if breakaway {
+            platform::detach_command(&mut command);
+        } else {
+            platform::detach_command_with(&mut command, false);
+        }
+        Ok(command)
+    };
 
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot start {}", layout.server_binary.display()))?;
+    let mut child = match build(true)?.spawn() {
+        Ok(child) => child,
+        Err(_) => build(false)?
+            .spawn()
+            .with_context(|| format!("cannot start {}", layout.server_binary.display()))?,
+    };
     let pid = child.id();
     write_pid(layout, pid)?;
 

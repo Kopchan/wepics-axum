@@ -59,17 +59,30 @@ pub fn prepare_process() -> bool {
 
 /// Configure a child so it keeps running after the launcher exits.
 pub fn detach_command(command: &mut Command) {
+    detach_command_with(command, true);
+}
+
+/// Like [`detach_command`], optionally avoiding `CREATE_BREAKAWAY_FROM_JOB`.
+/// Jobs that do not allow breakaway make the spawn fail; callers can retry
+/// without it.
+pub fn detach_command_with(command: &mut Command, breakaway: bool) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let mut flags = DETACHED_PROCESS | CREATE_NO_WINDOW;
+        if breakaway {
+            flags |= CREATE_BREAKAWAY_FROM_JOB;
+        }
+        command.creation_flags(flags);
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        let _ = breakaway;
         // `process_group(0)` only changes the process group. A new session is
         // what keeps the server alive when the terminal that started it exits
         // (the kernel would otherwise send SIGHUP to the session).
@@ -81,6 +94,11 @@ pub fn detach_command(command: &mut Command) {
                 Ok(())
             });
         }
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = breakaway;
     }
 }
 
@@ -103,6 +121,42 @@ pub fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         hidden("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Generic PID liveness check. Unlike [`process_alive`], this does not require
+/// the process to be a server; it is used for the tray lock.
+pub fn process_exists(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let output = hidden("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .output();
+        match output {
+            Ok(output) => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.trim_start().starts_with('"')),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        Command::new("kill")
             .args(["-0", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

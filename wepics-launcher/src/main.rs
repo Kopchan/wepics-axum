@@ -98,7 +98,13 @@ fn run(has_console: bool) -> Result<()> {
             let layout = Layout::new(&cfg);
             run_server_cli(&cfg, &layout, &args)
         }
-        CliCommand::Tray => tray::run(cfg),
+        CliCommand::Tray { foreground } => {
+            if foreground {
+                tray::run(cfg)
+            } else {
+                tray::spawn_detached(&cfg)
+            }
+        }
         CliCommand::Menu => menu::run(&mut cfg),
     }
 }

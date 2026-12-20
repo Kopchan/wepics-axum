@@ -266,6 +266,7 @@ pub struct Layout {
     pub media_dir: PathBuf,
     pub compose_file: PathBuf,
     pub pid_file: PathBuf,
+    pub tray_pid_file: PathBuf,
     pub console_log: PathBuf,
 }
 
@@ -300,6 +301,7 @@ impl Layout {
             media_dir,
             compose_file,
             pid_file: data_dir.join("run").join("wepics.pid"),
+            tray_pid_file: data_dir.join("run").join("tray.pid"),
             console_log: data_dir.join("logs").join("launcher-console.log"),
         }
     }
@@ -323,6 +325,7 @@ impl Layout {
             &self.data_dir,
             &self.media_dir,
             self.pid_file.parent().unwrap_or(&self.data_dir),
+            self.tray_pid_file.parent().unwrap_or(&self.data_dir),
             self.console_log.parent().unwrap_or(&self.data_dir),
         ] {
             fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;

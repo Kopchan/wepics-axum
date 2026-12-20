@@ -1,8 +1,12 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -13,6 +17,106 @@ use crate::setup;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/circle32.png");
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
+
+struct TrayLock {
+    path: PathBuf,
+}
+
+impl TrayLock {
+    fn acquire(layout: &Layout) -> Result<Self> {
+        if let Some(parent) = layout.tray_pid_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        for attempt in 0..2 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&layout.tray_pid_file)
+            {
+                Ok(mut file) => {
+                    writeln!(file, "{}", std::process::id())?;
+                    return Ok(Self {
+                        path: layout.tray_pid_file.clone(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                    if let Some(pid) = live_pid(&layout.tray_pid_file) {
+                        bail!("tray is already running (PID {pid})");
+                    }
+                    let _ = fs::remove_file(&layout.tray_pid_file);
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("cannot create {}", layout.tray_pid_file.display())
+                    });
+                }
+            }
+        }
+        bail!("cannot acquire the tray lock")
+    }
+}
+
+impl Drop for TrayLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn live_pid(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    let pid: u32 = text.trim().parse().ok()?;
+    if platform::process_exists(pid) {
+        Some(pid)
+    } else {
+        let _ = fs::remove_file(path);
+        None
+    }
+}
+
+pub fn running_pid(cfg: &LauncherConfig) -> Option<u32> {
+    live_pid(&Layout::new(cfg).tray_pid_file)
+}
+
+/// Start the tray in a detached process so the terminal prompt returns.
+pub fn spawn_detached(cfg: &LauncherConfig) -> Result<()> {
+    if let Some(pid) = running_pid(cfg) {
+        println!("Tray is already running (PID {pid})");
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().context("cannot locate the launcher executable")?;
+    let mut command = {
+        let mut command = Command::new(&exe);
+        command
+            .arg("tray")
+            .arg("--foreground")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        platform::detach_command(&mut command);
+        command
+    };
+
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            // Some hosts put children in a job that forbids breakaway. The
+            // plain detached flag still works there, it just stays in the job.
+            let mut fallback = Command::new(&exe);
+            fallback
+                .arg("tray")
+                .arg("--foreground")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            platform::detach_command_with(&mut fallback, false);
+            fallback.spawn().context("cannot start the tray process")?
+        }
+    };
+    println!("Tray started (PID {})", child.id());
+    Ok(())
+}
 
 struct TrayUi {
     cfg: LauncherConfig,
@@ -245,6 +349,8 @@ impl winit::application::ApplicationHandler<UserEvent> for TrayUi {
 }
 
 pub fn run(cfg: LauncherConfig) -> Result<()> {
+    let layout = Layout::new(&cfg);
+    let _lock = TrayLock::acquire(&layout)?;
     let mut ui = TrayUi::new(cfg)?;
 
     #[cfg(any(windows, target_os = "macos"))]

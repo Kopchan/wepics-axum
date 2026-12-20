@@ -74,8 +74,12 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Run only the tray icon
-    Tray,
+    /// Start the tray icon in the background
+    Tray {
+        /// Keep the tray in this process and block until it exits
+        #[arg(long)]
+        foreground: bool,
+    },
     /// Force the interactive console menu
     Menu,
 }
