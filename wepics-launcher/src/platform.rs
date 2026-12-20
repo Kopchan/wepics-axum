@@ -27,14 +27,33 @@ fn hidden(program: &str) -> Command {
 
 /// Prepare the process before any output is written.
 ///
-/// Release Windows builds use the GUI subsystem so a double-click opens the
-/// tray instead of a console window. When the launcher is started from a
-/// terminal, attach to that console so normal CLI output still works.
-pub fn prepare_process() {
+/// The launcher is a console executable so terminals and `just` wait for it
+/// and receive its output. A double-click (or autostart entry) has no shell in
+/// its console; in that case hide the console window and let `main` choose the
+/// tray. Returns true when a real terminal/console parent is present.
+pub fn prepare_process() -> bool {
     #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    {
+        use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+        let mut pids = [0_u32; 2];
+        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+        if count <= 1 {
+            let window = unsafe { GetConsoleWindow() };
+            if !window.is_null() {
+                unsafe {
+                    ShowWindow(window, SW_HIDE);
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    #[cfg(not(windows))]
+    {
+        true
     }
 }
 

@@ -1,5 +1,3 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-
 mod cli;
 mod config;
 mod engine;
@@ -23,19 +21,19 @@ use crate::config::{LauncherConfig, Layout};
 use crate::install::InstallOptions;
 
 fn main() {
-    platform::prepare_process();
-    if let Err(err) = run() {
+    let has_console = platform::prepare_process();
+    if let Err(err) = run(has_console) {
         report_error(&err);
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<()> {
+fn run(has_console: bool) -> Result<()> {
     let cli = Cli::parse();
     let mut cfg = LauncherConfig::load()?;
 
     let Some(command) = cli.command else {
-        return default_mode(&mut cfg);
+        return default_mode(&mut cfg, has_console);
     };
 
     match command {
@@ -105,8 +103,8 @@ fn run() -> Result<()> {
     }
 }
 
-fn default_mode(cfg: &mut LauncherConfig) -> Result<()> {
-    if ui::interactive() {
+fn default_mode(cfg: &mut LauncherConfig, has_console: bool) -> Result<()> {
+    if has_console && ui::interactive() {
         return menu::run(cfg);
     }
 
