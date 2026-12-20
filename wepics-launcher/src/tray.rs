@@ -11,7 +11,7 @@ use crate::engine;
 use crate::platform;
 use crate::setup;
 
-const ICON_PNG: &[u8] = include_bytes!("../../public/assets/icon/circle32.png");
+const ICON_PNG: &[u8] = include_bytes!("../assets/circle32.png");
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 
 struct TrayUi {
