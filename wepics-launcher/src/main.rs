@@ -106,10 +106,14 @@ fn run(has_console: bool) -> Result<()> {
                 (MediaLocation::External, None) => {
                     bail!("--media-dir is required when --media external is selected")
                 }
-                (MediaLocation::Internal, _) => None,
+                (MediaLocation::Internal | MediaLocation::Library, _) => None,
             };
             let paths = storage::apply(&mut cfg, media, media_dir, database)?;
-            println!("Media:    {}", paths.media.display());
+            if media == MediaLocation::Library {
+                println!("Media:    Virtual Library");
+            } else {
+                println!("Media:    {}", paths.media.display());
+            }
             println!("Database: {}", paths.database.display());
             println!("Restart the server to apply the new locations.");
             Ok(())

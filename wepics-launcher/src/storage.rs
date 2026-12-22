@@ -119,7 +119,7 @@ pub fn select(
     let install_dir = before.install_dir.clone();
 
     let chosen_media = match media {
-        MediaLocation::Internal => {
+        MediaLocation::Internal | MediaLocation::Library => {
             if cfg.storage.media == MediaLocation::External {
                 if cfg.native.data == Path::new("data") {
                     PathBuf::from("media")
@@ -171,6 +171,10 @@ pub fn apply(
 
     cfg.save_to(&layout.config_path)?;
     write_server_storage(cfg, &layout)?;
+    if media == MediaLocation::Library {
+        let defaults = crate::library::default_media_dirs();
+        crate::library::initialize_library(cfg, &defaults)?;
+    }
     if layout.compose_file.is_file() {
         crate::engine::write_compose(cfg, &layout)?;
     }
@@ -181,20 +185,60 @@ pub fn apply(
     })
 }
 
-/// Writes `path.media` and `path.database` into the server config, creating it
-/// with the documented defaults when it does not exist yet.
+/// Writes `path.media` and `path.database` (and the library mode flag) into
+/// the server config, creating it with the documented defaults when missing.
 pub fn write_server_storage(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     let path = layout.server_config();
-    if path.is_file() {
-        let text =
-            fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        let updated = set_toml_path_keys(&text, &layout.media_dir, &layout.database_path);
-        if updated != text {
-            fs::write(&path, updated)
-                .with_context(|| format!("cannot write {}", path.display()))?;
-        }
-    } else {
+    if !path.is_file() {
         crate::setup::write_server_config(cfg, layout)?;
+    }
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut updated = set_toml_path_keys(&text, &layout.media_dir, &layout.database_path);
+    if cfg.storage.media == MediaLocation::Library {
+        let root_name = toml::from_str::<toml::Table>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("media")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|media| media.get("root_name"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string)
+            })
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "Library".to_string());
+        updated = set_toml_section_keys(
+            &updated,
+            "media",
+            &[
+                ("mode", toml_quote("library")),
+                ("root_name", toml_quote(root_name.trim())),
+            ],
+        );
+    } else {
+        let library_mode = toml::from_str::<toml::Table>(&text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("media")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|media| media.get("mode"))
+                    .and_then(toml::Value::as_str)
+                    .map(|mode| {
+                        matches!(
+                            mode.trim().to_ascii_lowercase().as_str(),
+                            "library" | "virtual"
+                        )
+                    })
+            })
+            .unwrap_or(false);
+        if library_mode {
+            updated = set_toml_section_keys(&updated, "media", &[("mode", toml_quote("legacy"))]);
+        }
+    }
+    if updated != text {
+        fs::write(&path, updated).with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(())
 }
@@ -218,12 +262,13 @@ pub fn prompt_media(
     let options = [
         format!("Internal ({})", internal.display()),
         format!("External folder ({})", external.display()),
+        "Virtual Library (Pictures, Videos, Music; edited with `wepics library`)".to_string(),
     ];
     let options_ref: Vec<&str> = options.iter().map(String::as_str).collect();
-    let default = if cfg.storage.media == MediaLocation::External {
-        1
-    } else {
-        0
+    let default = match cfg.storage.media {
+        MediaLocation::Internal => 0,
+        MediaLocation::External => 1,
+        MediaLocation::Library => 2,
     };
     let choice = ui::choose(
         "Where should the media library live?",
@@ -232,6 +277,9 @@ pub fn prompt_media(
     );
     if choice == 0 {
         return Ok((MediaLocation::Internal, None));
+    }
+    if choice == 2 {
+        return Ok((MediaLocation::Library, None));
     }
 
     let raw = ui::ask("Media folder", &external.display().to_string());
@@ -473,6 +521,23 @@ mod tests {
         assert!(after.contains("[path]"));
         assert!(after.contains("media = \"/m\""));
         assert!(after.contains("database = \"/d\""));
+    }
+
+    #[test]
+    fn library_choice_updates_media_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        cfg.storage.media = MediaLocation::Library;
+        let layout = Layout::new(&cfg);
+        write_server_storage(&cfg, &layout).unwrap();
+        let path = layout.server_config();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("mode = \"library\""), "{text}");
+        cfg.storage.media = MediaLocation::Internal;
+        write_server_storage(&cfg, &layout).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("mode = \"legacy\""), "{text}");
     }
 
     #[test]

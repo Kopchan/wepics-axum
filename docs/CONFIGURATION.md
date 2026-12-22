@@ -122,6 +122,10 @@ enabled = true
 virtual_parent = ""       # optional virtual album path under the root
 ```
 
+- `wepics-get`, the NSIS installer and `wepics setup` offer the virtual
+  `Library` as a third media choice (`wepics storage --media library`); it
+  switches `[media] mode` to `library` and offers the existing default media
+  folders as sources.
 - `mode = "legacy"` (or no `[media]` section and no sources) keeps using
   `path.media` with `albums.path` mapping directly to directories.
 - `mode = "library"` creates the virtual root album `root_name` and stores real

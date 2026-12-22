@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
-use crate::config::{LauncherConfig, Layout};
+use crate::config::{LauncherConfig, Layout, MediaLocation};
 use crate::storage;
 use crate::ui;
 
@@ -982,7 +982,8 @@ async fn reconcile(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-fn default_user_media_dirs() -> Vec<PathBuf> {
+/// Existing default user media folders for the current platform.
+pub fn default_media_dirs() -> Vec<PathBuf> {
     let home = storage::user_home();
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -1345,14 +1346,31 @@ fn render_tui(
     Ok(())
 }
 
+/// Creates or opens the library database, switches the server config to
+/// library mode and adds the supplied source folders (if not present yet).
+pub fn initialize_library(cfg: &LauncherConfig, sources: &[PathBuf]) -> Result<()> {
+    let mut store = Store::open(cfg)?;
+    for source in sources {
+        if !store.has_source_path(source)? {
+            store.add_source(store.root_id(), source)?;
+        }
+    }
+    Ok(())
+}
+
 /// Entry point for `wepics library`.
 pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
     if !ui::interactive() {
         bail!("`wepics library` is interactive; run it from a terminal");
     }
+    if cfg.storage.media != MediaLocation::Library {
+        cfg.storage.media = MediaLocation::Library;
+        let layout = Layout::new(cfg);
+        let _ = cfg.save_to(&layout.config_path);
+    }
     let mut store = Store::open(cfg)?;
     if store.external_source_count()? == 0 {
-        let defaults: Vec<PathBuf> = default_user_media_dirs()
+        let defaults: Vec<PathBuf> = default_media_dirs()
             .into_iter()
             .filter(|path| !store.has_source_path(path).unwrap_or(false))
             .collect();
@@ -1525,7 +1543,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                         continue;
                     };
                     let target = album.id;
-                    let default = default_user_media_dirs()
+                    let default = default_media_dirs()
                         .into_iter()
                         .next()
                         .map(|path| path.display().to_string())

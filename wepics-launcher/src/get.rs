@@ -8,6 +8,7 @@ use crate::config::{
 };
 use crate::engine;
 use crate::install::{self, InstallOptions};
+use crate::library;
 use crate::platform;
 use crate::storage;
 use crate::tray;
@@ -126,14 +127,18 @@ pub fn run(opts: &GetOptions) -> Result<()> {
         cfg.native.data = data;
         cfg.native.media = media;
     }
-    choose_storage(opts, &mut cfg)?;
+    let library_dirs = choose_storage(opts, &mut cfg)?;
     let preview = Layout::new(&cfg);
 
     println!();
     println!("  Scope:     {}", scope_label(scope));
     println!("  Engine:    {engine}");
     println!("  Directory: {}", install_dir.display());
-    println!("  Media:     {}", preview.media_dir.display());
+    if cfg.storage.media == MediaLocation::Library {
+        println!("  Media:     Virtual Library");
+    } else {
+        println!("  Media:     {}", preview.media_dir.display());
+    }
     println!("  Database:  {}", preview.database_path.display());
     println!(
         "  Version:   {}",
@@ -180,6 +185,9 @@ pub fn run(opts: &GetOptions) -> Result<()> {
     // the media/database choice the user just made.
     let layout = Layout::new(&cfg);
     storage::write_server_storage(&cfg, &layout)?;
+    if cfg.storage.media == MediaLocation::Library {
+        library::initialize_library(&cfg, &library_dirs)?;
+    }
 
     if scope == InstallScope::System {
         platform::prepare_system_dirs(&cfg.native.data, &cfg.native.media)?;
@@ -271,7 +279,7 @@ pub fn run(opts: &GetOptions) -> Result<()> {
     Ok(())
 }
 
-fn choose_storage(opts: &GetOptions, cfg: &mut LauncherConfig) -> Result<()> {
+fn choose_storage(opts: &GetOptions, cfg: &mut LauncherConfig) -> Result<Vec<PathBuf>> {
     let requested_media = if opts.media_dir.is_some() {
         Some(MediaLocation::External)
     } else {
@@ -280,7 +288,7 @@ fn choose_storage(opts: &GetOptions, cfg: &mut LauncherConfig) -> Result<()> {
     let (media, media_dir) = match requested_media {
         Some(media) => {
             let media_dir = match media {
-                MediaLocation::Internal => None,
+                MediaLocation::Internal | MediaLocation::Library => None,
                 MediaLocation::External => Some(match opts.media_dir.clone() {
                     Some(dir) => dir,
                     None => {
@@ -309,7 +317,24 @@ fn choose_storage(opts: &GetOptions, cfg: &mut LauncherConfig) -> Result<()> {
         None => storage::prompt_database(&preview, &preview.media_dir, cfg.storage.database),
     };
     storage::select(cfg, media, media_dir, database)?;
-    Ok(())
+
+    let mut library_dirs = Vec::new();
+    if media == MediaLocation::Library && ui::interactive() {
+        let defaults = library::default_media_dirs();
+        if !defaults.is_empty() {
+            let names: Vec<String> = defaults
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            if ui::confirm(
+                &format!("Add your media folders ({})?", names.join(", ")),
+                true,
+            ) {
+                library_dirs = defaults;
+            }
+        }
+    }
+    Ok(library_dirs)
 }
 
 fn scope_label(scope: InstallScope) -> &'static str {

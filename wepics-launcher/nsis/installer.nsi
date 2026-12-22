@@ -60,6 +60,7 @@ Var TrustCertCheckbox
 Var InstallTrustCert
 Var MediaInternalRadio
 Var MediaExternalRadio
+Var MediaLibraryRadio
 Var MediaFolderEdit
 Var MediaBrowseButton
 Var DatabaseInternalRadio
@@ -503,22 +504,27 @@ Function PageStorage
   Pop $MediaFolderEdit
   ${NSD_CreateButton} 220u 24u 45u 14u "Browse..."
   Pop $MediaBrowseButton
+  ${NSD_CreateRadioButton} 10u 40u 100% 12u "Virtual Library (Pictures, Videos, Music; edit with wepics library)"
+  Pop $MediaLibraryRadio
   ${NSD_OnClick} $MediaBrowseButton BrowseMediaClick
   ${NSD_OnClick} $MediaInternalRadio MediaInternalClick
   ${NSD_OnClick} $MediaExternalRadio MediaExternalClick
+  ${NSD_OnClick} $MediaLibraryRadio MediaInternalClick
 
-  ${NSD_CreateLabel} 0 48u 100% 10u "Where should the database (metadata) live?"
+  ${NSD_CreateLabel} 0 58u 100% 10u "Where should the database (metadata) live?"
   Pop $0
-  ${NSD_CreateRadioButton} 10u 60u 100% 12u "Internal ($R1\database\wepics.db)"
+  ${NSD_CreateRadioButton} 10u 70u 100% 12u "Internal ($R1\database\wepics.db)"
   Pop $DatabaseInternalRadio
-  ${NSD_CreateRadioButton} 10u 74u 100% 12u "Inside the media folder (<media>\.wepics\wepics.db)"
+  ${NSD_CreateRadioButton} 10u 84u 100% 12u "Inside the media folder (<media>\.wepics\wepics.db)"
   Pop $DatabaseInsideRadio
-  ${NSD_CreateRadioButton} 10u 88u 100% 12u "Beside the media folder (<parent>\<media>.wepics\wepics.db)"
+  ${NSD_CreateRadioButton} 10u 98u 100% 12u "Beside the media folder (<parent>\<media>.wepics\wepics.db)"
   Pop $DatabaseBesideRadio
 
   ${If} $StoragePageVisited == "1"
     ${If} $InstallMediaMode == "external"
       SendMessage $MediaExternalRadio ${BM_SETCHECK} ${BST_CHECKED} 0
+    ${ElseIf} $InstallMediaMode == "library"
+      SendMessage $MediaLibraryRadio ${BM_SETCHECK} ${BST_CHECKED} 0
     ${Else}
       SendMessage $MediaInternalRadio ${BM_SETCHECK} ${BST_CHECKED} 0
     ${EndIf}
@@ -554,7 +560,12 @@ Function PageStorageLeave
   ${If} $0 == ${BST_CHECKED}
     StrCpy $InstallMediaMode "external"
   ${Else}
-    StrCpy $InstallMediaMode "internal"
+    ${NSD_GetState} $MediaLibraryRadio $0
+    ${If} $0 == ${BST_CHECKED}
+      StrCpy $InstallMediaMode "library"
+    ${Else}
+      StrCpy $InstallMediaMode "internal"
+    ${EndIf}
   ${EndIf}
   ${NSD_GetState} $DatabaseInsideRadio $0
   ${If} $0 == ${BST_CHECKED}
@@ -797,6 +808,8 @@ Function WriteLauncherConfig
   ; and into the server's config.toml.
   ${If} $InstallMediaMode == "external"
     StrCpy $R0 '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" storage --media external --media-dir $\"$InstallMediaDir$\" --database $InstallDatabaseMode'
+  ${ElseIf} $InstallMediaMode == "library"
+    StrCpy $R0 '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" storage --media library --database $InstallDatabaseMode'
   ${Else}
     StrCpy $R0 '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" storage --media internal --database $InstallDatabaseMode'
   ${EndIf}

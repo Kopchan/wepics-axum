@@ -216,9 +216,11 @@ wepics menu            force the interactive menu
 `wepics-get` asks whether to install for the current user or for all users,
 then for the engine and directory. A system install can add a boot task/service
 that starts before login and stores shared data in `ProgramData` / `/var/lib`.
-For the media library it offers either the internal folder next to the install
-(`<install>/media`, or `ProgramData\Wepics\media` for system installs) or an
-external folder, `~/Pictures/Wepics` by default. The database can stay internal
+For the media library it offers the internal folder next to the install
+(`<install>/media`, or `ProgramData\Wepics\media` for system installs), an
+external folder (`~/Pictures/Wepics` by default), or the virtual `Library`
+(with existing `~/Pictures`, `~/Videos` and `~/Music` folders offered as
+sources; edit later with `wepics library`). The database can stay internal
 (`<data>/database/wepics.db`), be placed inside the media folder
 (`<media>/.wepics/wepics.db`), or beside it
 (`<parent>/<media-name>.wepics/wepics.db`).

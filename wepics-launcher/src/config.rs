@@ -22,6 +22,8 @@ pub enum MediaLocation {
     #[default]
     Internal,
     External,
+    /// Virtual Library backed by `media_sources` / `album_sources`.
+    Library,
 }
 
 impl fmt::Display for MediaLocation {
@@ -29,6 +31,7 @@ impl fmt::Display for MediaLocation {
         match self {
             Self::Internal => f.write_str("internal"),
             Self::External => f.write_str("external"),
+            Self::Library => f.write_str("library"),
         }
     }
 }
