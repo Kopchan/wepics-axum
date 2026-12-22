@@ -19,7 +19,8 @@ use super::{
     AppConfig, AuthConfig, BootstrapAdmin, CacheConfig, DEFAULT_BIND_ATTEMPTS, DEFAULT_CONFIG_FILE,
     DEFAULT_DATA_DIR, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_PREVIEW_SIZES,
     DEFAULT_PUBLIC_DIR, DEFAULT_STATIC_RECHECK_MS, DEFAULT_TRANSCODE_SECONDS, IndexerConfig,
-    PathConfig, PreviewConfig, ServeConfig, ToolsConfig, TranscodeConfig,
+    LibraryMode, MediaConfig, MediaSourceConfig, PathConfig, PreviewConfig, ServeConfig,
+    ToolsConfig, TranscodeConfig,
 };
 
 /// Partial values from one layer. `None` means "not set here".
@@ -28,6 +29,7 @@ use super::{
 struct Overrides {
     serve: ServeOverrides,
     path: PathOverrides,
+    media: MediaOverrides,
     indexer: IndexerOverrides,
     preview: PreviewOverrides,
     tools: ToolsOverrides,
@@ -58,6 +60,35 @@ struct PathOverrides {
     public: Option<PathBuf>,
     database: Option<PathBuf>,
     database_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct MediaOverrides {
+    mode: Option<String>,
+    root_name: Option<String>,
+    sources_root: Option<PathBuf>,
+    sources: Option<Vec<MediaSourceOverrides>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MediaSourceOverrides {
+    id: String,
+    path: PathBuf,
+    #[serde(rename = "type", default = "default_source_type")]
+    kind: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    virtual_parent: String,
+}
+
+fn default_source_type() -> String {
+    "folder".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -118,6 +149,7 @@ impl Overrides {
     fn overlay(&mut self, higher: Self) {
         self.serve.overlay(higher.serve);
         self.path.overlay(higher.path);
+        self.media.overlay(higher.media);
         self.indexer.overlay(higher.indexer);
         self.preview.overlay(higher.preview);
         self.tools.overlay(higher.tools);
@@ -199,6 +231,7 @@ impl Overrides {
 
         let log = self.log.resolve(base, &data)?;
         let auth = self.auth.resolve()?;
+        let media_config = self.media.resolve(base)?;
 
         Ok(AppConfig {
             serve: ServeConfig {
@@ -239,6 +272,7 @@ impl Overrides {
                     .map(|url| url.trim().to_string())
                     .filter(|url| !url.is_empty()),
             },
+            media: media_config,
             indexer: IndexerConfig { support },
             preview: PreviewConfig {
                 sizes: size_setting(self.preview.sizes)?,
@@ -278,6 +312,86 @@ impl Overrides {
             },
             auth,
             log,
+        })
+    }
+}
+
+impl MediaOverrides {
+    fn overlay(&mut self, higher: Self) {
+        overlay(&mut self.mode, higher.mode);
+        overlay(&mut self.root_name, higher.root_name);
+        overlay(&mut self.sources_root, higher.sources_root);
+        overlay(&mut self.sources, higher.sources);
+    }
+
+    fn resolve(self, base: &Path) -> Result<MediaConfig, Box<dyn Error>> {
+        let root_name = self
+            .root_name
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "Library".to_string());
+        let mut sources = Vec::new();
+        for source in self.sources.unwrap_or_default() {
+            let id = source.id.trim().to_string();
+            if id.is_empty()
+                || id == "."
+                || id == ".."
+                || id
+                    .chars()
+                    .any(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')))
+            {
+                return Err(format!(
+                    "media.sources id `{}` must be a safe identifier (letters, digits, '.', '-', '_')",
+                    source.id
+                )
+                .into());
+            }
+            let kind = source.kind.trim().to_ascii_lowercase();
+            if kind != "folder" && kind != "file" {
+                return Err(format!(
+                    "media source `{id}` has unsupported type `{}` (expected folder or file)",
+                    source.kind
+                )
+                .into());
+            }
+            let path = expand_tilde(&source.path);
+            sources.push(MediaSourceConfig {
+                id,
+                path: resolve_path(base, path),
+                kind,
+                enabled: source.enabled,
+                virtual_parent: source.virtual_parent.trim().trim_matches('/').to_string(),
+            });
+        }
+        let mode = match self
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None => {
+                if sources.is_empty() {
+                    LibraryMode::Legacy
+                } else {
+                    LibraryMode::Library
+                }
+            }
+            Some("legacy" | "path" | "filesystem") => LibraryMode::Legacy,
+            Some("library" | "virtual") => LibraryMode::Library,
+            Some(other) => {
+                return Err(format!(
+                    "media.mode `{other}` is invalid (expected legacy or library)"
+                )
+                .into());
+            }
+        };
+        Ok(MediaConfig {
+            mode,
+            root_name,
+            sources_root: optional_path(self.sources_root).map(|path| resolve_path(base, path)),
+            sources,
         })
     }
 }
@@ -500,6 +614,18 @@ public = {public}
 # database = "data/database/wepics.db"
 # database_url = "sqlite://data/database/wepics.db"
 
+# [media]
+# mode = "library"          # legacy | library (default: library when sources are listed)
+# root_name = "Library"     # name of the virtual root album
+# sources_root = "/sources" # Docker remap: source id -> <sources_root>/<id>
+#
+# [[media.sources]]
+# id = "pictures"
+# path = "~/Pictures"
+# type = "folder"           # folder | file
+# enabled = true
+# virtual_parent = ""       # optional virtual album path under the root
+
 [indexer]
 # "..." expands to the built-in defaults for that list.
 # "*" accepts any value and makes the server attempt it.
@@ -639,6 +765,12 @@ fn env_overrides() -> Result<Overrides, Box<dyn Error>> {
             database: env_path("PATH_DATABASE"),
             database_url: env_string("PATH_DATABASE_URL"),
         },
+        media: MediaOverrides {
+            mode: env_string("MEDIA_MODE"),
+            root_name: env_string("MEDIA_ROOT_NAME"),
+            sources_root: env_path("MEDIA_SOURCES_ROOT"),
+            sources: None,
+        },
         indexer: IndexerOverrides {
             image_extensions: env_list("INDEXER_IMAGE_EXTENSIONS"),
             animation_extensions: env_list("INDEXER_ANIMATION_EXTENSIONS"),
@@ -767,6 +899,16 @@ fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
             }
             "--path-database-url" => {
                 overrides.path.database_url = Some(cli_string(&mut index, &args, flag, inline)?)
+            }
+            "--media-mode" => {
+                overrides.media.mode = Some(cli_string(&mut index, &args, flag, inline)?)
+            }
+            "--media-root-name" => {
+                overrides.media.root_name = Some(cli_string(&mut index, &args, flag, inline)?)
+            }
+            "--media-sources-root" => {
+                overrides.media.sources_root =
+                    Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?))
             }
             "--indexer-image-extensions" => {
                 overrides.indexer.image_extensions =
@@ -908,6 +1050,10 @@ Options:
   --path-public <PATH>             Built frontend (PATH_PUBLIC), default public
   --path-database <PATH>           SQLite file (PATH_DATABASE)
   --path-database-url <URL>        SQLite URL (PATH_DATABASE_URL)
+
+  --media-mode <MODE>              legacy | library (MEDIA_MODE)
+  --media-root-name <NAME>         Virtual library root name (MEDIA_ROOT_NAME)
+  --media-sources-root <PATH>      Remap sources under this folder (MEDIA_SOURCES_ROOT)
 
   --indexer-image-extensions <LIST>      INDEXER_IMAGE_EXTENSIONS
   --indexer-animation-extensions <LIST>  INDEXER_ANIMATION_EXTENSIONS
@@ -1350,6 +1496,27 @@ fn base_dir() -> PathBuf {
     PathBuf::new()
 }
 
+pub(super) fn expand_tilde(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if text == "~" {
+        return user_home();
+    }
+    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+        return user_home().join(rest);
+    }
+    path.to_path_buf()
+}
+
+fn user_home() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(value) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(value);
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub(super) fn resolve_path(base: &Path, path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
@@ -1415,6 +1582,31 @@ mod tests {
         assert_eq!(config.serve.host, "127.0.0.1");
         assert_eq!(config.preview.sizes, vec![100]);
         assert_eq!(config.preview.transcode.seconds, 20);
+    }
+
+    #[test]
+    fn media_sources_enable_library_mode() {
+        let text = r#"
+[media]
+root_name = "My Library"
+
+[[media.sources]]
+id = "pictures"
+path = "/tmp/pictures"
+type = "folder"
+enabled = true
+virtual_parent = "Albums"
+"#;
+        let overrides: Overrides = toml::from_str(text).unwrap();
+        let config = overrides
+            .resolve(Path::new(""), PathBuf::from("config.toml"))
+            .unwrap();
+        assert_eq!(config.media.mode, LibraryMode::Library);
+        assert_eq!(config.media.root_name, "My Library");
+        assert_eq!(config.media.sources.len(), 1);
+        assert_eq!(config.media.sources[0].id, "pictures");
+        assert_eq!(config.media.sources[0].virtual_parent, "Albums");
+        assert!(config.media.sources[0].enabled);
     }
 
     #[test]

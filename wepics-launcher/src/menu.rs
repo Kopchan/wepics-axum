@@ -24,6 +24,7 @@ pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
         println!("9) Show configuration");
         println!("10) Edit launcher configuration");
         println!("11) Open the install folder");
+        println!("12) Edit the virtual Library tree");
         println!("0) Quit");
 
         let choice = ui::ask("Choose", "0");
@@ -45,6 +46,7 @@ pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
                 Ok(())
             }),
             "11" => platform::open_path(&layout.install_dir),
+            "12" => crate::library::run(cfg),
             "0" | "q" | "quit" | "exit" => return Ok(()),
             other => {
                 ui::warn(format!("unknown option `{other}`"));

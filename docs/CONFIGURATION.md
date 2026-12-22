@@ -100,7 +100,50 @@ The launcher passes `--path-media` / `--path-database` only when `config.toml`
 does not explicitly define those keys, so manual edits to `config.toml` take
 effect on the next start. A Docker compose file is regenerated on the next
 change and mounts the media folder at `/media`; an inside database lives at
-`/media/.wepics/wepics.db` and a beside database is mounted at `/db`.
+`/media/.wepics/wepics.db`, a beside database is mounted at `/db`, and an
+internal database folder is bind-mounted at `/data/database`.
+
+## Virtual Library
+
+`[media]` switches between the original single media root and the virtual
+`Library` tree:
+
+```toml
+[media]
+mode = "library"          # legacy | library (default: library if sources exist)
+root_name = "Library"     # virtual root album name
+sources_root = "/sources" # optional Docker remap: source id -> <sources_root>/<id>
+
+[[media.sources]]
+id = "pictures"
+path = "~/Pictures"
+type = "folder"           # folder | file
+enabled = true
+virtual_parent = ""       # optional virtual album path under the root
+```
+
+- `mode = "legacy"` (or no `[media]` section and no sources) keeps using
+  `path.media` with `albums.path` mapping directly to directories.
+- `mode = "library"` creates the virtual root album `root_name` and stores real
+  folders in `media_sources` (`id`, `real_path`, `type`, `enabled`) and their
+  bindings in `album_sources` (`album_id`, `source_id`, `rel_path`, `mode =
+  inherit|on|off`, `include_children`, `position`). `rel_path` is relative to
+  the source root so Docker can remap paths with `MEDIA_SOURCES_ROOT`.
+- With library mode and no configured sources, `path.media` is registered as
+  the `internal` source so the library is never empty by default.
+- `mode = "inherit"` follows the nearest ancestor bound to the same source (or
+  the source's `enabled` flag); `on`/`off` are explicit. Disabled albums are
+  hidden and their indexed media is removed until they are enabled again.
+- `albums.path` is virtual: moving a folder or creating a virtual album changes
+  `parent_id`, `path` and `order_level` only. Files on disk are never moved.
+- `wepics library` is the interactive tree editor: `Up`/`Down` select,
+  `Left`/`Right` collapse/expand, `Space` toggles, `c` enables all nested
+  folders, `Ctrl+Up`/`Ctrl+Down` (or `j`/`k`) changes order, `m` moves an album
+  to another virtual parent, `a` adds a source folder and `n` creates a virtual
+  album.
+- In Docker compose every enabled source is mounted at `/sources/<id>` and the
+  container gets `MEDIA_MODE=library`, `MEDIA_ROOT_NAME` and
+  `MEDIA_SOURCES_ROOT=/sources`.
 
 ## Paths and storage
 

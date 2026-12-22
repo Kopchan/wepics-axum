@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
-use crate::config::AppConfig;
 use crate::config::tools::Capabilities;
+use crate::config::{AppConfig, LibraryMode};
 use crate::helpers::secure_link;
 use crate::hubs::sync_tracker::{SyncGuard, SyncTracker};
 use crate::hubs::{IndexHub, ThumbHub, TranscodeHub};
@@ -169,6 +169,7 @@ impl AppState {
         .execute(&self.db)
         .await?;
 
+        crate::library::initialize(self).await?;
         crate::auth::bootstrap_admin(&self.db, &self.config.auth).await?;
 
         // Reference data and its links to the level-only rows imported from
@@ -221,33 +222,33 @@ impl AppState {
         )
     }
 
-    /// Directory that holds an album's files, relative to the storage root.
+    /// Directory that holds an album's files.
     ///
-    /// The root album has an empty [`Album::path`]; every other album maps to a
-    /// subdirectory. Returns `None` if any path segment is unsafe.
-    pub fn album_dir(&self, album: &Album) -> Option<PathBuf> {
-        let mut dir = self.config.path.media.clone();
+    /// In library mode this is the real folder bound through `album_sources`;
+    /// pure virtual containers have no folder of their own. In legacy mode the
+    /// root album is empty and every other album maps to `path.media` +
+    /// `albums.path`.
+    pub async fn album_dir(&self, album: &Album) -> Option<PathBuf> {
+        if self.config.media.mode == LibraryMode::Library {
+            return crate::library::album_dir(&self.db, &self.config, album.id).await;
+        }
 
+        let mut dir = self.config.path.media.clone();
         for segment in album.path.split('/').filter(|segment| !segment.is_empty()) {
             if !is_safe_segment(segment) {
                 return None;
             }
             dir.push(segment);
         }
-
         Some(dir)
     }
 
-    /// Path of a stored file: `<media>/<name>` for the root album,
-    /// `<media>/<albumPath>/<name>` otherwise.
-    ///
-    /// Returns `None` if any path segment is unsafe.
-    pub fn media_path(&self, album: &Album, media: &Media) -> Option<PathBuf> {
+    /// Path of a stored file inside its album folder.
+    pub async fn media_path(&self, album: &Album, media: &Media) -> Option<PathBuf> {
         if !is_safe_segment(&media.name) {
             return None;
         }
-        let dir = self.album_dir(album)?;
-
+        let dir = self.album_dir(album).await?;
         Some(dir.join(&media.name))
     }
 

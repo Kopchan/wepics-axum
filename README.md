@@ -199,6 +199,7 @@ stored in `launcher.toml`.
 wepics-get             interactive installer (native or Docker)
 wepics                 interactive menu, or the tray when started without a console
 wepics setup           add to PATH, configure login startup, storage and config files
+wepics library         edit the virtual Library tree (sources, folders, order)
 wepics storage         show or change where media and the database live
 wepics install         download and install or update the server
 wepics start --tray    start the server and show the tray icon
@@ -235,7 +236,50 @@ wepics storage --media internal --database internal
 
 With Docker the chosen media folder is mounted into `/media`; an inside
 database uses `/media/.wepics/wepics.db`, a beside database is mounted at `/db`,
-and an internal database stays in the `/data` volume.
+and an internal database uses the host database folder mounted at
+`/data/database`.
+
+### Virtual Library
+
+`wepics library` (also available from the launcher menu) manages the virtual
+library stored in SQLite. It enables `[media] mode = "library"` in
+`config.toml` and edits `media_sources` / `album_sources`:
+
+- **Folder sources** - each source is a real folder on disk (`media_sources`);
+  its contents become virtual albums without symlinks or copying. On first use
+  the wizard offers existing `~/Pictures`, `~/Videos` and `~/Music` folders
+  (`~/Movies` on macOS, XDG folders on Linux), and any other folder can be
+  added.
+- **Virtual albums** - create container albums and move source folders into
+  them; only `parent_id`, `albums.path` and ordering change in the database.
+- **Tree keys** - `Up`/`Down` select, `Left`/`Right` collapse/expand, `Space`
+  toggles the selected folder (`on`/`off`, with nested folders inheriting the
+  parent), `c` enables every nested folder explicitly, `Ctrl+Up`/`Ctrl+Down`
+  (or `j`/`k`) change order, `m` moves the album to another virtual parent,
+  `a` adds a folder source, `n` creates a virtual album, `q` quits.
+- **Off folders** stay visible only to admins and their media is removed from
+  the index until they are switched back on.
+- **Docker** - compose mounts every enabled source at `/sources/<id>` and sets
+  `MEDIA_MODE=library`, `MEDIA_ROOT_NAME` and `MEDIA_SOURCES_ROOT=/sources`, so
+  the container uses the same virtual tree with container-side paths.
+
+The server `[media]` settings:
+
+```toml
+[media]
+mode = "library"          # legacy (path.media only) | library
+root_name = "Library"     # virtual root album name
+
+[[media.sources]]
+id = "pictures"
+path = "~/Pictures"
+type = "folder"
+enabled = true
+virtual_parent = ""       # optional virtual album path under the root
+```
+
+Legacy mode stays the default when `[media]` and `[[media.sources]]` are not
+configured, so existing `path.media` setups continue to work unchanged.
 
 `wepics install` downloads the portable archive for the current platform from
 GitHub Releases, keeps an existing `data/` directory, and runs

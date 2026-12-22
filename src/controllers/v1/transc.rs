@@ -85,7 +85,10 @@ pub async fn get_transcode(
         ));
     }
 
-    let source = state.media_path(&album, &media).ok_or(AppError::NotFound)?;
+    let source = state
+        .media_path(&album, &media)
+        .await
+        .ok_or(AppError::NotFound)?;
     if !tokio::fs::metadata(&source).await?.is_file() {
         return Err(AppError::NotFound);
     }

@@ -71,6 +71,8 @@ pub enum Command {
         #[arg(long)]
         write: bool,
     },
+    /// Edit the virtual Library tree (sources, folders and enabled state)
+    Library,
     /// Configure where the media library and the database live
     Storage {
         /// Media storage: internal (inside the install folder) or external

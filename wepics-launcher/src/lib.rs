@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod get;
 pub mod install;
+pub mod library;
 pub mod menu;
 pub mod platform;
 pub mod setup;

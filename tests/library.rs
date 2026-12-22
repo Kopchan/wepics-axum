@@ -1,0 +1,287 @@
+//! Virtual media library: config sources, virtual tree, indexing and serving.
+
+mod common;
+
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use chrono::Utc;
+use wepics_server::config::{AppConfig, LibraryMode, MediaSourceConfig};
+use wepics_server::indexer::{self, IndexOptions};
+use wepics_server::library;
+use wepics_server::models::Album;
+use wepics_server::state::AppState;
+
+use crate::common::{
+    app, link, parse_v1, send, set_indexed_at, wait_for_indexed, wait_for_media_count,
+};
+
+fn sample_png() -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("public")
+        .join("assets")
+        .join("icon")
+        .join("app24.png");
+    std::fs::read(path).expect("sample png")
+}
+
+async fn library_state(
+    sources: Vec<MediaSourceConfig>,
+    root_name: &str,
+) -> (tempfile::TempDir, AppState) {
+    let dir = common::workspace_tempdir();
+    let pool = common::test_pool().await;
+    let mut config = AppConfig::defaults();
+    config.path.media = dir.path().join("media");
+    config.path.cache = dir.path().join("cache");
+    config.media.mode = LibraryMode::Library;
+    config.media.root_name = root_name.to_string();
+    config.media.sources = sources;
+    let state = AppState::new(pool, Arc::new(config));
+    state.initialize().await.unwrap();
+    (dir, state)
+}
+
+#[tokio::test]
+async fn config_sources_seed_the_library_and_index_through_real_paths() {
+    let dir = common::workspace_tempdir();
+    let pictures = dir.path().join("Pictures");
+    let sub = pictures.join("Sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(pictures.join("root.png"), sample_png()).unwrap();
+    std::fs::write(sub.join("nested.png"), sample_png()).unwrap();
+
+    let pool = common::test_pool().await;
+    let mut config = AppConfig::defaults();
+    config.path.media = dir.path().join("media");
+    config.path.cache = dir.path().join("cache");
+    config.media.mode = LibraryMode::Library;
+    config.media.root_name = "My Library".to_string();
+    config.media.sources = vec![MediaSourceConfig {
+        id: "pictures".to_string(),
+        path: pictures.clone(),
+        kind: "folder".to_string(),
+        enabled: true,
+        virtual_parent: "Collections".to_string(),
+    }];
+    let state = AppState::new(pool, Arc::new(config));
+    state.initialize().await.unwrap();
+
+    // Root name and virtual parent chain were created from config.
+    let root_name: String = sqlx::query_scalar("SELECT path_name FROM albums WHERE hash = 'root'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(root_name, "My Library");
+    let parent_path: String =
+        sqlx::query_scalar("SELECT path FROM albums WHERE path_name = 'Collections'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    let picture_album: Album = sqlx::query_as(
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, \
+                order_level, access, hidden, title, description, indexed_at, sort_name, \
+                created_at, updated_at FROM albums WHERE path_name = 'Pictures'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(picture_album.path, "Collections/Pictures");
+    assert!(parent_path == "Collections");
+
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    assert_eq!(
+        indexer::start(
+            &state,
+            &picture_album,
+            IndexOptions {
+                force: true,
+                nested: true,
+            },
+        ),
+        indexer::SyncStart::Started
+    );
+    wait_for_indexed(&state, picture_album.id, since).await;
+    wait_for_media_count(&state, "Collections/Pictures", 2).await;
+
+    let nested_album: Album = sqlx::query_as(
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, \
+                order_level, access, hidden, title, description, indexed_at, sort_name, \
+                created_at, updated_at FROM albums WHERE path = 'Collections/Pictures/Sub'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let source_path: String =
+        sqlx::query_scalar("SELECT real_path FROM media_sources WHERE id = 'pictures'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(source_path, pictures.to_string_lossy());
+    let rel_path: String =
+        sqlx::query_scalar("SELECT rel_path FROM album_sources WHERE album_id = ?1")
+            .bind(nested_album.id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(rel_path, "Sub");
+
+    // Serving resolves the real source folder, not a symlink under data/media.
+    let (media_hash, media_name): (String, String) =
+        sqlx::query_as("SELECT hash, name FROM media WHERE album_id = ?1 LIMIT 1")
+            .bind(nested_album.id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    let media: wepics_server::models::Media = sqlx::query_as(
+        "SELECT id, name, hash, \"type\", album_id, width, height, duration_sec, framerate, \
+                frame_count, date, size, rating_level, sort_name, created_at, updated_at \
+         FROM media WHERE album_id = ?1 AND hash = ?2",
+    )
+    .bind(nested_album.id)
+    .bind(&media_hash)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let real_path = state.media_path(&nested_album, &media).await.unwrap();
+    assert!(real_path.starts_with(&sub));
+    assert_eq!(real_path.file_name().unwrap().to_string_lossy(), media_name);
+
+    let app = app(state.clone());
+    let query = link(&state, &nested_album.hash, &media_hash);
+    let (status, _, body) = send(
+        &app,
+        &format!("/file/v1/{}/{media_hash}?{query}", nested_album.hash),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, sample_png());
+
+    let (status, _, body) = send(&app, "/api/v1/album/root").await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = parse_v1(&body);
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn disabling_a_folder_hides_it_and_removes_its_media() {
+    let dir = common::workspace_tempdir();
+    let pictures = dir.path().join("Pictures");
+    let sub = pictures.join("Off");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(pictures.join("on.png"), sample_png()).unwrap();
+    std::fs::write(sub.join("off.png"), sample_png()).unwrap();
+    let (dir2, state) = library_state(
+        vec![MediaSourceConfig {
+            id: "pictures".to_string(),
+            path: pictures,
+            kind: "folder".to_string(),
+            enabled: true,
+            virtual_parent: String::new(),
+        }],
+        "Library",
+    )
+    .await;
+    let album: Album = sqlx::query_as(
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, \
+                order_level, access, hidden, title, description, indexed_at, sort_name, \
+                created_at, updated_at FROM albums WHERE path = 'Pictures'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: true,
+        },
+    );
+    wait_for_indexed(&state, album.id, since).await;
+    wait_for_media_count(&state, "Pictures", 2).await;
+
+    // Explicit off on the nested folder: the parent stays on, the child media
+    // is removed and the album becomes hidden.
+    let off_id: i64 = sqlx::query_scalar("SELECT id FROM albums WHERE path = 'Pictures/Off'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE album_sources SET mode = 'off' WHERE album_id = ?1")
+        .bind(off_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE albums SET indexed_at = NULL WHERE id = ?1")
+        .bind(off_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    library::reconcile_pool(&state.db).await.unwrap();
+    wait_for_media_count(&state, "Pictures", 1).await;
+    let hidden: bool = sqlx::query_scalar("SELECT hidden FROM albums WHERE id = ?1")
+        .bind(off_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert!(hidden);
+    let active = library::active_album_ids(&state.db).await.unwrap();
+    assert!(!active.contains(&off_id));
+
+    // Turning it back on restores visibility and a fresh nested index brings
+    // the media back.
+    sqlx::query("UPDATE album_sources SET mode = 'on' WHERE album_id = ?1")
+        .bind(off_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    set_indexed_at(&state, album.id, None).await;
+    library::reconcile_pool(&state.db).await.unwrap();
+    let album: Album = sqlx::query_as(
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, \
+                order_level, access, hidden, title, description, indexed_at, sort_name, \
+                created_at, updated_at FROM albums WHERE id = ?1",
+    )
+    .bind(album.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: true,
+        },
+    );
+    wait_for_indexed(&state, album.id, since).await;
+    wait_for_media_count(&state, "Pictures", 2).await;
+    let hidden: bool = sqlx::query_scalar("SELECT hidden FROM albums WHERE id = ?1")
+        .bind(off_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert!(!hidden);
+    drop((dir, dir2));
+}
+
+#[tokio::test]
+async fn library_mode_without_sources_uses_path_media_as_internal_source() {
+    let (dir, state) = library_state(Vec::new(), "Library").await;
+    let sources = library::enabled_sources(&state.db).await.unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].id, "internal");
+    assert_eq!(
+        std::path::PathBuf::from(&sources[0].real_path),
+        state.config.path.media
+    );
+    let binding_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM album_sources")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(binding_count, 1);
+    drop(dir);
+}

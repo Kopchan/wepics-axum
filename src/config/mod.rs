@@ -180,6 +180,52 @@ pub struct PathConfig {
     pub database_url: Option<String>,
 }
 
+/// Whether the library uses the single `path.media` root or the virtual tree
+/// defined by `media_sources` / `album_sources`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LibraryMode {
+    /// One filesystem root at `path.media` (the original behaviour).
+    #[default]
+    Legacy,
+    /// Virtual `Library` tree backed by rows in `media_sources` and
+    /// `album_sources`.
+    Library,
+}
+
+/// A source declared in `[[media.sources]]`.
+#[derive(Debug, Clone)]
+pub struct MediaSourceConfig {
+    pub id: String,
+    pub path: PathBuf,
+    /// `folder` or `file`.
+    pub kind: String,
+    pub enabled: bool,
+    /// Optional virtual parent album path (for example `Photos/Trips`).
+    pub virtual_parent: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaConfig {
+    pub mode: LibraryMode,
+    /// Name of the virtual root album; defaults to `Library`.
+    pub root_name: String,
+    /// Optional remapping root for Docker (`/sources`): when set, a media
+    /// source is resolved as `<sources_root>/<id>` instead of its host path.
+    pub sources_root: Option<PathBuf>,
+    pub sources: Vec<MediaSourceConfig>,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            mode: LibraryMode::Legacy,
+            root_name: "Library".to_string(),
+            sources_root: None,
+            sources: Vec::new(),
+        }
+    }
+}
+
 /// Which media formats the indexer accepts.
 #[derive(Debug, Clone)]
 pub struct IndexerConfig {
@@ -255,6 +301,7 @@ pub struct BootstrapAdmin {
 pub struct AppConfig {
     pub serve: ServeConfig,
     pub path: PathConfig,
+    pub media: MediaConfig,
     pub indexer: IndexerConfig,
     pub preview: PreviewConfig,
     pub tools: ToolsConfig,
@@ -288,6 +335,7 @@ impl AppConfig {
                 database_url: None,
                 data,
             },
+            media: MediaConfig::default(),
             indexer: IndexerConfig {
                 support: MediaSupport::default(),
             },

@@ -10,7 +10,7 @@ use wepics_launcher::cert;
 use wepics_launcher::cli::{Cli, Command as CliCommand};
 use wepics_launcher::config::{self, LauncherConfig, Layout, MediaLocation};
 use wepics_launcher::install::{self, InstallOptions};
-use wepics_launcher::{engine, menu, platform, setup, storage, tray, ui};
+use wepics_launcher::{engine, library, menu, platform, setup, storage, tray, ui};
 
 fn main() {
     let has_console = platform::prepare_process();
@@ -90,6 +90,7 @@ fn run(has_console: bool) -> Result<()> {
             }
             setup::print_config(&cfg, &layout)
         }
+        CliCommand::Library => library::run(&mut cfg),
         CliCommand::Storage {
             media,
             media_dir,

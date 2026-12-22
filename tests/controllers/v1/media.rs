@@ -358,7 +358,7 @@ async fn media_links_are_signed_for_the_requested_album_identifier() {
     .await
     .unwrap();
 
-    let source = state.media_path(&album, &media).unwrap();
+    let source = state.media_path(&album, &media).await.unwrap();
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(&source, b"jpegdata").unwrap();
     // Seed the preview cache so the thumbnail request verifies the link and

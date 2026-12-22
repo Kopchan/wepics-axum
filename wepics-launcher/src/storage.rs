@@ -309,88 +309,132 @@ fn section_header(line: &str) -> Option<&str> {
 /// Updates only `path.media` and `path.database`, preserving comments and all
 /// other keys in an existing server config.
 pub fn set_toml_path_keys(text: &str, media: &Path, database: &Path) -> String {
+    set_toml_section_keys(
+        text,
+        "path",
+        &[
+            ("media", toml_quote(&media.to_string_lossy())),
+            ("database", toml_quote(&database.to_string_lossy())),
+        ],
+    )
+}
+
+/// Updates or inserts keys in one `[section]` of a TOML document while
+/// preserving comments and unrelated settings.
+pub fn set_toml_section_keys(text: &str, section: &str, updates: &[(&str, String)]) -> String {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let had_trailing_newline = text.ends_with('\n');
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let media_line = format!("media = {}", toml_quote(&media.to_string_lossy()));
-    let database_line = format!("database = {}", toml_quote(&database.to_string_lossy()));
-
-    let path_section = lines
-        .iter()
-        .position(|line| section_header(line) == Some("path"));
-
-    let Some(start) = path_section else {
-        if !lines.is_empty()
-            && !lines
-                .last()
-                .map(|line| line.trim().is_empty())
-                .unwrap_or(false)
-        {
-            lines.push(String::new());
-        }
-        lines.push("[path]".to_string());
-        lines.push(media_line);
-        lines.push(database_line);
-        let mut out = lines.join(newline);
-        out.push_str(newline);
-        return out;
-    };
-
-    let end = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, line)| section_header(line).is_some())
-        .map(|(index, _)| index)
-        .unwrap_or(lines.len());
-
     let indent_of = |line: &str| line[..line.len() - line.trim_start().len()].to_string();
 
-    let media_index = lines
+    let section_pos = lines
         .iter()
-        .enumerate()
-        .take(end)
-        .skip(start + 1)
-        .find(|(_, line)| key_line(line, "media"))
-        .map(|(index, _)| index);
-    match media_index {
-        Some(index) => {
-            lines[index] = format!("{}{}", indent_of(&lines[index]), media_line);
-        }
+        .position(|line| section_header(line) == Some(section));
+    let start = match section_pos {
+        Some(index) => index,
         None => {
-            lines.insert(end, media_line);
+            if !lines.is_empty()
+                && !lines
+                    .last()
+                    .map(|line| line.trim().is_empty())
+                    .unwrap_or(false)
+            {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{section}]"));
+            lines.len() - 1
         }
-    }
+    };
 
-    // The section end and indexes may have shifted after inserting media.
-    let end = lines
-        .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, line)| section_header(line).is_some())
-        .map(|(index, _)| index)
-        .unwrap_or(lines.len());
-    let database_index = lines
-        .iter()
-        .enumerate()
-        .take(end)
-        .skip(start + 1)
-        .find(|(_, line)| key_line(line, "database"))
-        .map(|(index, _)| index);
-    match database_index {
-        Some(index) => {
-            lines[index] = format!("{}{}", indent_of(&lines[index]), database_line);
-        }
-        None => {
-            lines.insert(end, database_line);
+    for (key, value) in updates {
+        let end = lines
+            .iter()
+            .enumerate()
+            .skip(start + 1)
+            .find(|(_, line)| section_header(line).is_some())
+            .map(|(index, _)| index)
+            .unwrap_or(lines.len());
+        let found = lines
+            .iter()
+            .enumerate()
+            .take(end)
+            .skip(start + 1)
+            .find(|(_, line)| key_line(line, key))
+            .map(|(index, _)| index);
+        let replacement = format!("{key} = {value}");
+        match found {
+            Some(index) => {
+                let indent = indent_of(&lines[index]);
+                lines[index] = format!("{indent}{replacement}");
+            }
+            None => lines.insert(end, replacement),
         }
     }
 
     let mut out = lines.join(newline);
-    if had_trailing_newline {
+    if had_trailing_newline || section_pos.is_none() {
         out.push_str(newline);
     }
     out
+}
+
+/// Returns the existing server `[media] root_name` and makes sure the config
+/// exists in library mode.
+pub fn ensure_library_config(cfg: &LauncherConfig, layout: &Layout) -> Result<String> {
+    let path = layout.server_config();
+    if !path.is_file() {
+        crate::setup::write_server_config(cfg, layout)?;
+    }
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let existing = toml::from_str::<toml::Table>(&text).ok();
+    let root_name = existing
+        .as_ref()
+        .and_then(|value| value.get("media"))
+        .and_then(toml::Value::as_table)
+        .and_then(|media| media.get("root_name"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Library")
+        .to_string();
+    let updated = set_toml_section_keys(
+        &text,
+        "media",
+        &[
+            ("mode", toml_quote("library")),
+            ("root_name", toml_quote(&root_name)),
+        ],
+    );
+    if updated != text {
+        fs::write(&path, updated).with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    Ok(root_name)
+}
+
+/// Reads `[media] mode` / `root_name` from the server config without changing
+/// it. Used by Docker compose generation.
+pub fn server_library_settings(layout: &Layout) -> Option<(String, String)> {
+    let text = fs::read_to_string(layout.server_config()).ok()?;
+    let parsed = toml::from_str::<toml::Table>(&text).ok()?;
+    let media = parsed.get("media")?.as_table()?;
+    let mode = media
+        .get("mode")
+        .and_then(toml::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if mode != "library" && mode != "virtual" {
+        return None;
+    }
+    let root_name = media
+        .get("root_name")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Library")
+        .to_string();
+    Some((mode, root_name))
 }
 
 #[cfg(test)]

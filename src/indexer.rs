@@ -16,10 +16,11 @@ use lofty::file::{AudioFile, TaggedFileExt};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use crate::config::AppConfig;
 use crate::config::support::MediaSupport;
+use crate::config::{AppConfig, LibraryMode};
 use crate::helpers::hashes;
 use crate::hubs::indexer::{IndexEvent, IndexHub, IndexPhase};
+use crate::library;
 use crate::models::{Album, MediaType, natural_sort_key};
 use crate::state::{AppState, is_safe_segment};
 
@@ -295,7 +296,36 @@ async fn sync_one(
     progress: &mut Progress,
     count_totals: bool,
 ) -> IndexResult<AlbumSyncStats> {
-    let Some(dir) = state.album_dir(album) else {
+    let library_mode = state.config.media.mode == LibraryMode::Library;
+    let source_info = if library_mode {
+        library::album_source(&state.db, album.id).await
+    } else {
+        None
+    };
+
+    if library_mode {
+        if source_info.is_none() {
+            // A pure virtual album has no folder of its own. Clear any stale
+            // direct media and walk its child albums instead.
+            clear_album_media(state, album.id, progress).await?;
+            let children: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM albums WHERE parent_id = ?1 ORDER BY order_level, sort_name, id",
+            )
+            .bind(album.id)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|err| step("select child albums", err))?;
+            return Ok(AlbumSyncStats { children });
+        }
+        if !library::album_active(&state.db, album.id).await {
+            clear_album_media(state, album.id, progress).await?;
+            return Ok(AlbumSyncStats {
+                children: Vec::new(),
+            });
+        }
+    }
+
+    let Some(dir) = state.album_dir(album).await else {
         return Err(format!("album `{}` has an unsafe path", album.hash).into());
     };
 
@@ -543,10 +573,34 @@ async fn sync_one(
         // Subdirectories are child albums. They are created here and indexed
         // lazily when their own info is requested, or as part of a nested job.
         let mut new_albums = 0_u64;
-        for child in &dirs {
+        for (index, child) in dirs.iter().enumerate() {
+            let rel_path = source_info
+                .as_ref()
+                .map(|src| library::join_rel_path(&src.rel_path, &child.name));
+            if let (Some(src), Some(rel_path)) = (&source_info, &rel_path) {
+                // A physically nested folder may have been moved elsewhere in
+                // the virtual tree. Its real folder is already bound there, so
+                // do not recreate a second virtual copy under this parent.
+                let already_bound: Option<i64> =
+                    sqlx::query_scalar("SELECT album_id FROM album_sources WHERE source_id = ?1 AND rel_path = ?2 LIMIT 1")
+                        .bind(&src.source_id)
+                        .bind(rel_path)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|err| step("check child source binding", err))?;
+                if already_bound.is_some() {
+                    continue;
+                }
+            }
+            let max_order: Option<i64> =
+                sqlx::query_scalar("SELECT MAX(order_level) FROM albums WHERE parent_id = ?1")
+                    .bind(album.id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|err| step("read child order", err))?;
             let inserted = sqlx::query(
-                "INSERT INTO albums (path_name, hash, sort_name, parent_id, path)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO albums (path_name, hash, sort_name, parent_id, path, order_level)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(path) DO NOTHING",
             )
             .bind(&child.name)
@@ -554,10 +608,43 @@ async fn sync_one(
             .bind(natural_sort_key(&child.name))
             .bind(album.id)
             .bind(&child.path)
+            .bind(max_order.unwrap_or(0) + 10)
             .execute(&mut *tx)
             .await
             .map_err(|err| step(&format!("insert child album `{}`", child.name), err))?;
             new_albums += inserted.rows_affected();
+
+            if let (Some(src), Some(rel_path)) = (&source_info, &rel_path) {
+                let child_id: Option<i64> =
+                    sqlx::query_scalar("SELECT id FROM albums WHERE path = ?1")
+                        .bind(&child.path)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|err| step("select child album", err))?;
+                if let Some(child_id) = child_id {
+                    let bindings: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM album_sources WHERE album_id = ?1",
+                    )
+                    .bind(child_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|err| step("count child sources", err))?;
+                    if bindings == 0 {
+                        sqlx::query(
+                            "INSERT OR IGNORE INTO album_sources \
+                                (album_id, source_id, rel_path, mode, include_children, position) \
+                             VALUES (?1, ?2, ?3, 'inherit', 1, ?4)",
+                        )
+                        .bind(child_id)
+                        .bind(&src.source_id)
+                        .bind(rel_path)
+                        .bind(index as i64)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|err| step("bind child album source", err))?;
+                    }
+                }
+            }
         }
 
         let children: Vec<i64> =
@@ -589,6 +676,43 @@ async fn sync_one(
     progress.publish(album, IndexPhase::Indexing, false, None);
 
     Ok(AlbumSyncStats { children })
+}
+
+async fn clear_album_media(
+    state: &AppState,
+    album_id: i64,
+    progress: &mut Progress,
+) -> IndexResult<()> {
+    let _write_guard = state.lock_writes().await;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|err| step("begin clear album", err))?;
+    let removed = sqlx::query("DELETE FROM media WHERE album_id = ?1")
+        .bind(album_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| step("clear album media", err))?
+        .rows_affected();
+    sqlx::query("DELETE FROM duplica WHERE album_id = ?1")
+        .bind(album_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| step("clear album duplicates", err))?;
+    sqlx::query("UPDATE albums SET indexed_at = ?1 WHERE id = ?2")
+        .bind(Utc::now())
+        .bind(album_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| step("update clear indexed_at", err))?;
+    tx.commit()
+        .await
+        .map_err(|err| step("commit clear album", err))?;
+    if removed > 0 {
+        progress.mark_changed();
+    }
+    Ok(())
 }
 
 /// Writes one scanned batch, deciding which files become `media` rows and
@@ -725,21 +849,31 @@ async fn write_scanned_batch(
 }
 
 async fn sync_tree(state: &AppState, album: &Album, progress: &mut Progress) -> IndexResult<()> {
-    let Some(dir) = state.album_dir(album) else {
-        return Err(format!("album `{}` has an unsafe path", album.hash).into());
-    };
-
-    let canonical = tokio::fs::canonicalize(&dir).await?;
-    let (files_total, dirs_total) =
-        count_tree(&dir, album, progress, &state.config.indexer.support).await?;
-    progress.files_total = files_total;
-    progress.dirs_total = dirs_total;
-    progress.publish(album, IndexPhase::Scanning, false, None);
+    let library_mode = state.config.media.mode == LibraryMode::Library;
+    let virtual_container =
+        library_mode && library::album_source(&state.db, album.id).await.is_none();
 
     let mut visited_albums = HashSet::new();
     visited_albums.insert(album.id);
     let mut visited_dirs = HashSet::new();
-    visited_dirs.insert(canonical);
+
+    if virtual_container {
+        progress.files_total = 0;
+        progress.dirs_total = 0;
+        progress.publish(album, IndexPhase::Scanning, false, None);
+    } else {
+        let Some(dir) = state.album_dir(album).await else {
+            return Err(format!("album `{}` has an unsafe path", album.hash).into());
+        };
+        let canonical = tokio::fs::canonicalize(&dir).await?;
+        let (files_total, dirs_total) =
+            count_tree(&dir, album, progress, &state.config.indexer.support).await?;
+        progress.files_total = files_total;
+        progress.dirs_total = dirs_total;
+        progress.publish(album, IndexPhase::Scanning, false, None);
+        visited_dirs.insert(canonical);
+    }
+
     sync_subtree(
         state,
         album,
@@ -769,19 +903,21 @@ async fn sync_subtree(
             continue;
         };
 
-        let child_dir = match state.album_dir(&child) {
-            Some(dir) => dir,
-            None => continue,
-        };
-        let canonical = match tokio::fs::canonicalize(&child_dir).await {
-            Ok(path) => path,
-            Err(err) => {
-                tracing::warn!("skipping child `{}`: {err}", child_dir.display());
+        if let Some(child_dir) = state.album_dir(&child).await {
+            let canonical = match tokio::fs::canonicalize(&child_dir).await {
+                Ok(path) => path,
+                Err(err) => {
+                    tracing::warn!("skipping child `{}`: {err}", child_dir.display());
+                    continue;
+                }
+            };
+            // A symlink can point at an ancestor (or itself); do not walk in circles.
+            if !visited_dirs.insert(canonical) {
                 continue;
             }
-        };
-        // A symlink can point at an ancestor (or itself); do not walk in circles.
-        if !visited_dirs.insert(canonical) {
+        } else if state.config.media.mode != LibraryMode::Library
+            || library::album_source(&state.db, child.id).await.is_some()
+        {
             continue;
         }
 

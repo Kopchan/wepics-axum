@@ -53,7 +53,10 @@ pub async fn get_file(
     }
     let media = resolve_media(&state, &album, &media_hash).await?;
 
-    let path = state.media_path(&album, &media).ok_or(AppError::NotFound)?;
+    let path = state
+        .media_path(&album, &media)
+        .await
+        .ok_or(AppError::NotFound)?;
     if !tokio::fs::metadata(&path).await?.is_file() {
         return Err(AppError::NotFound);
     }
