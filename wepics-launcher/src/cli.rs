@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::config::EngineMode;
+use crate::config::{DatabaseLocation, EngineMode, MediaLocation};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,6 +43,9 @@ pub enum Command {
         /// Also open the tray icon
         #[arg(long)]
         tray: bool,
+        /// Keep this process alive while the server runs (for task/service managers)
+        #[arg(long)]
+        wait: bool,
     },
     /// Stop the server
     Stop,
@@ -67,6 +70,24 @@ pub enum Command {
         /// Write a server config.toml when it does not exist
         #[arg(long)]
         write: bool,
+    },
+    /// Configure where the media library and the database live
+    Storage {
+        /// Media storage: internal (inside the install folder) or external
+        #[arg(long, value_enum)]
+        media: Option<MediaLocation>,
+        /// Folder for external media (defaults to the current folder)
+        #[arg(long)]
+        media_dir: Option<PathBuf>,
+        /// Database location: internal, inside or beside the media folder
+        #[arg(long, value_enum)]
+        database: Option<DatabaseLocation>,
+    },
+    /// Trust the local HTTPS certificate in the browser certificate store
+    TrustCert {
+        /// Add to the machine-wide trust store instead of the current user
+        #[arg(long)]
+        system: bool,
     },
     /// Pass arguments to wepics-server (admin create, --help, ...)
     #[command(disable_help_flag = true, disable_help_subcommand = true)]

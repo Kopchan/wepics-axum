@@ -1,13 +1,3 @@
-mod cli;
-mod config;
-mod engine;
-mod install;
-mod menu;
-mod platform;
-mod setup;
-mod tray;
-mod ui;
-
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -16,9 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
-use crate::cli::{Cli, Command as CliCommand};
-use crate::config::{LauncherConfig, Layout};
-use crate::install::InstallOptions;
+use wepics_launcher::cert;
+use wepics_launcher::cli::{Cli, Command as CliCommand};
+use wepics_launcher::config::{self, LauncherConfig, Layout, MediaLocation};
+use wepics_launcher::install::{self, InstallOptions};
+use wepics_launcher::{engine, menu, platform, setup, storage, tray, ui};
 
 fn main() {
     let has_console = platform::prepare_process();
@@ -52,13 +44,17 @@ fn run(has_console: bool) -> Result<()> {
                 version,
                 force,
                 no_start,
+                skip_confirm: false,
             },
         ),
-        CliCommand::Start { tray } => {
+        CliCommand::Start { tray, wait } => {
             let layout = Layout::new(&cfg);
             engine::start(&cfg, &layout)?;
             if tray {
                 return tray::run(cfg);
+            }
+            if wait {
+                return engine::wait_until_stopped(&cfg, &layout);
             }
             Ok(())
         }
@@ -93,6 +89,35 @@ fn run(has_console: bool) -> Result<()> {
                 setup::write_server_config(&cfg, &layout)?;
             }
             setup::print_config(&cfg, &layout)
+        }
+        CliCommand::Storage {
+            media,
+            media_dir,
+            database,
+        } => {
+            let media = media.unwrap_or(cfg.storage.media);
+            let database = database.unwrap_or(cfg.storage.database);
+            let media_dir = match (media, media_dir) {
+                (MediaLocation::External, Some(dir)) => Some(dir),
+                (MediaLocation::External, None) if cfg.storage.media == MediaLocation::External => {
+                    Some(cfg.native.media.clone())
+                }
+                (MediaLocation::External, None) => {
+                    bail!("--media-dir is required when --media external is selected")
+                }
+                (MediaLocation::Internal, _) => None,
+            };
+            let paths = storage::apply(&mut cfg, media, media_dir, database)?;
+            println!("Media:    {}", paths.media.display());
+            println!("Database: {}", paths.database.display());
+            println!("Restart the server to apply the new locations.");
+            Ok(())
+        }
+        CliCommand::TrustCert { system } => {
+            let layout = Layout::new(&cfg);
+            let cert = cert::trust_certificate(&layout, system)?;
+            println!("Trusted {}", cert.display());
+            Ok(())
         }
         CliCommand::Cli { args } => {
             let layout = Layout::new(&cfg);
@@ -196,8 +221,9 @@ fn status(mut command: Command, label: &str) -> Result<()> {
 }
 
 fn report_error(err: &anyhow::Error) {
-    // GUI builds have no stderr, so keep a small log next to the launcher config.
-    let path = config::home_dir().join("launcher-error.log");
+    // Keep a small log next to the launcher without creating an AppData tree on
+    // every run; the file is only touched when an error actually happens.
+    let path = config::error_log_path();
     let line = format!(
         "[{}] {err:#}\n",
         SystemTime::now()

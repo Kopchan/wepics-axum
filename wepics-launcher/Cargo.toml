@@ -4,15 +4,24 @@ version = "0.2.1"
 edition = "2024"
 description = "Install, run and manage a Wepics Server"
 
+[lib]
+name = "wepics_launcher"
+path = "src/lib.rs"
+
 [[bin]]
 name = "wepics"
 path = "src/main.rs"
+
+[[bin]]
+name = "wepics-get"
+path = "src/bin/wepics-get.rs"
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+rcgen = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tar = "0.4"

@@ -23,8 +23,13 @@ GITHUB_REPOSITORY="$repo" bash "${script_dir}/release-table.sh" \
 
 latest_compose="docker/compose.wepics-server.yaml"
 
-awk '/^<table>/{ printing = 1 } printing { print } /^<\/table>/{ printing = 0 }' "$tmp" \
-  | sed -E "s#https://github\.com/${repo}/releases/download/v${version}/compose\.[^\"]+#${latest_compose}#g" \
+awk '
+  $0 == "## Install" { body = 1; next }
+  body { print }
+' "$tmp" \
+  | sed -E \
+    -e "s#https://github\.com/${repo}/releases/download/v${version}/wepics-get\.(ps1|sh)#https://github\.com/${repo}/releases/latest/download/wepics-get.\1#g" \
+    -e "s#https://github\.com/${repo}/releases/download/v${version}/compose\.[^\"]+#${latest_compose}#g" \
   > "$out"
 
 if [[ ! -s "$out" ]]; then

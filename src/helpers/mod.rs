@@ -4,6 +4,7 @@ pub mod animation;
 pub mod flags;
 pub mod hashes;
 pub mod pagination;
+pub mod process;
 pub mod secure_link;
 pub mod thumb;
 pub mod video;

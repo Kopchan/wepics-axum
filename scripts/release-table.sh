@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the release download matrix.
+# Build the release install section and download tables.
 #
 #   scripts/release-table.sh <version> <artifacts-dir> <output-file>
 #
@@ -28,121 +28,132 @@ badge() {
     dmg)               printf '%s' "https://img.shields.io/badge/-dmg-000000?style=flat&amp;logo=apple&amp;logoColor=white" ;;
     setup.exe)         printf '%s' "https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=${win_logo}&amp;logoColor=white" ;;
     msi)               printf '%s' "https://img.shields.io/badge/-msi-005A9E?style=flat&amp;logo=${win_logo}&amp;logoColor=white" ;;
+    ps1)               printf '%s' "https://img.shields.io/badge/-wepics--get.ps1-5391FE?style=flat&amp;logo=powershell&amp;logoColor=white" ;;
+    sh)                printf '%s' "https://img.shields.io/badge/-wepics--get.sh-4EAA25?style=flat&amp;logo=gnu-bash&amp;logoColor=white" ;;
     *)                 printf '%s' "" ;;
   esac
 }
 
-rank() {
-  case "$1/$2" in
-    linux/AppImage)          echo 1 ;;
-    linux/deb)               echo 2 ;;
-    linux/"portable tar.gz") echo 3 ;;
-    macos/dmg)               echo 1 ;;
-    macos/"portable tar.gz") echo 2 ;;
-    windows/setup.exe)       echo 1 ;;
-    windows/msi)             echo 2 ;;
-    windows/"portable zip")  echo 3 ;;
-    *)                       echo 99 ;;
-  esac
-}
-
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-
-compose_file=""
-unknown=()
+declare -A setup=()
+declare -A portable=()
+other=()
+scripts=()
 
 for f in "$artifacts"/*; do
   [[ -f "$f" ]] || continue
   name="$(basename "$f")"
 
-  if [[ "$name" == compose.* ]]; then
-    compose_file="$f"
-    continue
-  fi
-
   case "$name" in
-    *linux*)   platform=linux ;;
-    *windows*) platform=windows ;;
-    *macos*)   platform=macos ;;
-    *)         unknown+=("$f"); continue ;;
+    wepics-get.ps1|wepics-get.sh)
+      scripts+=("$name")
+      continue
+      ;;
+    wepics-setup.exe)
+      setup[x64]="$name"
+      continue
+      ;;
+    wepics-setup-arm64.exe)
+      setup[arm64]="$name"
+      continue
+      ;;
   esac
 
   case "$name" in
-    *x86_64*|*x64*|*amd64*) arch=x64 ;;
-    *aarch64*|*arm64*)      arch=arm64 ;;
-    *)                      unknown+=("$f"); continue ;;
+    *portable_linux*x64*.tar.gz|*portable_linux*x86_64*.tar.gz)  portable[x64_linux]="$name" ;;
+    *portable_linux*arm64*.tar.gz|*portable_linux*aarch64*.tar.gz) portable[arm64_linux]="$name" ;;
+    *portable_macos*arm64*.tar.gz) portable[arm64_macos]="$name" ;;
+    *portable_windows*x64*.zip|*portable_windows*amd64*.zip) portable[x64_windows]="$name" ;;
+    *portable_windows*arm64*.zip) portable[arm64_windows]="$name" ;;
+    *) other+=("$name") ;;
   esac
-
-  case "$name" in
-    *.AppImage)  format=AppImage ;;
-    *.deb)       format=deb ;;
-    *.dmg)       format=dmg ;;
-    *.msi)       format=msi ;;
-    *-setup.exe) format=setup.exe ;;
-    *.zip)       format="portable zip" ;;
-    *.tar.gz)    format="portable tar.gz" ;;
-    *)           unknown+=("$f"); continue ;;
-  esac
-
-  html="<a href=\"${base}/${name}\"><img src=\"$(badge "$format")\" alt=\"${format}\"></a>"
-  printf '%s|%s\n' "$(rank "$platform" "$format")" "$html" >> "$tmp/${arch}_${platform}"
 done
 
-cell() {
-  local file="$tmp/$1"
-  if [[ ! -s "$file" ]]; then
-    # macOS is Apple Silicon only; show an explicit gap in the x64 row.
+link() {
+  local name="$1" label="$2"
+  [[ -n "${name:-}" ]] || return 0
+  printf '<a href="%s/%s"><img src="%s" alt="%s"></a>' "$base" "$name" "$(badge "$label")" "$label"
+}
+
+portable_cell() {
+  local name="${portable[$1]:-}"
+  if [[ -z "$name" ]]; then
     [[ "$1" == "x64_macos" ]] && printf '&mdash;'
     return 0
   fi
-  sort -n -t'|' -k1 "$file" | cut -d'|' -f2- | awk 'NR > 1 { printf "<br>" } { printf "%s", $0 }'
+  local label="portable tar.gz"
+  [[ "$name" == *.zip ]] && label="portable zip"
+  link "$name" "$label"
 }
 
-compose_cell=""
-if [[ -n "$compose_file" ]]; then
-  compose_name="$(basename "$compose_file")"
-  compose_cell="<a href=\"${base}/${compose_name}\"><img src=\"$(badge compose)\" alt=\"compose.yaml\"></a>"
-fi
-
 {
-  echo "## Download"
+  echo "## Install"
+  echo
+  echo "**Windows**"
+  echo '```powershell'
+  echo "irm ${base}/wepics-get.ps1 | iex"
+  echo '```'
+  echo
+  echo "**Linux / macOS**"
+  echo '```bash'
+  echo "curl -fsSL ${base}/wepics-get.sh | bash"
+  echo '```'
+  echo
+  echo "<details>"
+  echo "<summary>Interactive installer (Windows)</summary>"
+  echo
+  echo "<table>"
+  echo "  <thead><tr><th>Windows x64</th><th>Windows arm64</th></tr></thead>"
+  echo "  <tbody><tr>"
+  echo "    <td>$(link "${setup[x64]:-}" setup.exe)</td>"
+  echo "    <td>$(link "${setup[arm64]:-}" setup.exe)</td>"
+  echo "  </tr></tbody>"
+  echo "</table>"
+  echo
+  echo "</details>"
+  echo
+  echo "<details>"
+  echo "<summary>Easy install scripts</summary>"
+  echo
+  echo "<table>"
+  echo "  <thead><tr><th>Windows</th><th>Linux / macOS</th></tr></thead>"
+  echo "  <tbody><tr>"
+  echo "    <td>$(link "wepics-get.ps1" ps1)</td>"
+  echo "    <td>$(link "wepics-get.sh" sh)</td>"
+  echo "  </tr></tbody>"
+  echo "</table>"
+  echo
+  echo "</details>"
+  echo
+  echo "<details>"
+  echo "<summary>Portable archives</summary>"
   echo
   echo "<table>"
   echo "  <thead>"
   echo "    <tr>"
   echo "      <th></th>"
-  echo "      <th><img src=\"${devicon}/docker/docker-original.svg\" height=\"22\" alt=\"Docker\"><br>Docker</th>"
   echo "      <th><img src=\"${devicon}/linux/linux-original.svg\" height=\"22\" alt=\"Linux\"><br>Linux</th>"
   echo "      <th><img src=\"${devicon}/windows8/windows8-original.svg\" height=\"22\" alt=\"Windows\"><br>Windows</th>"
   echo "      <th><img src=\"${apple}\" height=\"22\" alt=\"macOS\"><br>macOS</th>"
   echo "    </tr>"
   echo "  </thead>"
   echo "  <tbody>"
-  echo "    <tr>"
-  echo "      <th>x64</th>"
-  echo "      <td rowspan=\"2\">${compose_cell}</td>"
-  echo "      <td>$(cell x64_linux)</td>"
-  echo "      <td>$(cell x64_windows)</td>"
-  echo "      <td>$(cell x64_macos)</td>"
-  echo "    </tr>"
-  echo "    <tr>"
-  echo "      <th>arm64</th>"
-  echo "      <td>$(cell arm64_linux)</td>"
-  echo "      <td>$(cell arm64_windows)</td>"
-  echo "      <td>$(cell arm64_macos)</td>"
-  echo "    </tr>"
+  echo "    <tr><th>x64</th><td>$(portable_cell x64_linux)</td><td>$(portable_cell x64_windows)</td><td>$(portable_cell x64_macos)</td></tr>"
+  echo "    <tr><th>arm64</th><td>$(portable_cell arm64_linux)</td><td>$(portable_cell arm64_windows)</td><td>$(portable_cell arm64_macos)</td></tr>"
   echo "  </tbody>"
   echo "</table>"
+  echo
+  echo "</details>"
 
-  if [[ ${#unknown[@]} -gt 0 ]]; then
+  if [[ ${#other[@]} -gt 0 ]]; then
     echo
-    echo "**Other assets**"
+    echo "<details>"
+    echo "<summary>Other downloads</summary>"
     echo
-    for f in "${unknown[@]}"; do
-      name="$(basename "$f")"
+    for name in "${other[@]}"; do
       echo "- [${name}](${base}/${name})"
     done
+    echo
+    echo "</details>"
   fi
 
   owner="${repo%%/*}"

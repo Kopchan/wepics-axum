@@ -38,8 +38,14 @@ pub struct Palette {
 
 impl Palette {
     fn detect() -> Self {
+        let force = ["WEPICS_FORCE_COLOR", "CLICOLOR_FORCE"].iter().any(|name| {
+            std::env::var_os(name)
+                .map(|value| !value.is_empty() && value != "0")
+                .unwrap_or(false)
+        });
         Self {
-            enabled: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+            enabled: (std::io::stdout().is_terminal() || force)
+                && std::env::var_os("NO_COLOR").is_none(),
         }
     }
 
@@ -668,6 +674,12 @@ impl Report<'_> {
             &display_path(&cfg.path.media),
             None,
         ));
+        lines.push(path_line(
+            palette,
+            "PID",
+            &std::process::id().to_string(),
+            None,
+        ));
 
         match &cfg.serve.public_url {
             Some(url) => lines.push(path_line(palette, "BaseURL", url, None)),
@@ -969,6 +981,7 @@ mod tests {
             "Cache:",
             "Static:",
             "Media:",
+            "PID:",
             "BaseURL:",
             "HTTP:",
             "HTTPS:",
@@ -989,6 +1002,7 @@ mod tests {
         assert!(text.contains("webp[Q90]"));
         assert!(text.contains("first 10 sec, 30 fps"));
         assert!(text.contains("[OK]"));
+        assert!(text.contains("PID:"));
         assert!(text.contains("BaseURL:  (request host)"));
         assert!(!text.contains("\u{1b}["));
     }

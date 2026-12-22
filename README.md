@@ -84,42 +84,103 @@ described below.
 
 ## Download
 
-The native buttons point to the exact assets of the
-[latest GitHub release](https://github.com/Kopchan/wepics-axum/releases/latest);
-the release workflow refreshes these links after every publish. The compose
-button opens [`docker/compose.wepics-server.yaml`](docker/compose.wepics-server.yaml)
-on GitHub; use **Download raw file** to save it under that name. The file
-always pulls `ghcr.io/kopchan/wepics-server:latest`. The release body also
-contains a version-pinned `compose.wepics-server_<version>.yaml` and build
-provenance attestations.
+The commands below use the bootstrap script: it downloads `wepics-get` and
+asks for the install directory and options before writing anything to the
+system. Windows also has an interactive NSIS installer; portable archives and
+the older packages are under the spoiler. All links point to the
+[latest GitHub release](https://github.com/Kopchan/wepics-axum/releases/latest).
+
+[`docker/compose.wepics-server.yaml`](docker/compose.wepics-server.yaml) always
+pulls `ghcr.io/kopchan/wepics-server:latest`; use **Download raw file** to save
+it. The release body also contains a version-pinned
+`compose.wepics-server_<version>.yaml` and build provenance attestations.
 
 <!-- downloads:start -->
+
+**Windows**
+```powershell
+irm https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.ps1 | iex
+```
+
+**Linux / macOS**
+```bash
+curl -fsSL https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.sh | bash
+```
+
+<details>
+<summary>Interactive installer (Windows)</summary>
+
+<table>
+  <thead><tr><th>Windows x64</th><th>Windows arm64</th></tr></thead>
+  <tbody><tr>
+    <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-setup.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-setup-arm64.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
+  </tr></tbody>
+</table>
+
+</details>
+
+<details>
+<summary>Easy install scripts</summary>
+
+<table>
+  <thead><tr><th>Windows</th><th>Linux / macOS</th></tr></thead>
+  <tbody><tr>
+    <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.ps1"><img src="https://img.shields.io/badge/-wepics--get.ps1-5391FE?style=flat&amp;logo=powershell&amp;logoColor=white" alt="ps1"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.sh"><img src="https://img.shields.io/badge/-wepics--get.sh-4EAA25?style=flat&amp;logo=gnu-bash&amp;logoColor=white" alt="sh"></a></td>
+  </tr></tbody>
+</table>
+
+</details>
+
+<details>
+<summary>Portable archives</summary>
+
 <table>
   <thead>
     <tr>
       <th></th>
-      <th><img src="https://cdn.jsdelivr.net/gh/devicons/devicon@2.16.0/icons/docker/docker-original.svg" height="22" alt="Docker"><br>Docker</th>
       <th><img src="https://cdn.jsdelivr.net/gh/devicons/devicon@2.16.0/icons/linux/linux-original.svg" height="22" alt="Linux"><br>Linux</th>
       <th><img src="https://cdn.jsdelivr.net/gh/devicons/devicon@2.16.0/icons/windows8/windows8-original.svg" height="22" alt="Windows"><br>Windows</th>
       <th><img src="https://cdn.simpleicons.org/apple/ffffff" height="22" alt="macOS"><br>macOS</th>
     </tr>
   </thead>
   <tbody>
-    <tr>
-      <th>x64</th>
-      <td rowspan="2"><a href="docker/compose.wepics-server.yaml"><img src="https://img.shields.io/badge/-compose.yaml-2496ED?style=flat&amp;logo=docker&amp;logoColor=white" alt="compose.yaml"></a></td>
-      <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_linux_x86_64.AppImage"><img src="https://img.shields.io/badge/-AppImage-4E9A06?style=flat&amp;logo=appimage&amp;logoColor=white" alt="AppImage"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_linux_amd64.deb"><img src="https://img.shields.io/badge/-deb-A80030?style=flat&amp;logo=debian&amp;logoColor=white" alt="deb"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td>
-      <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_windows_x64-setup.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_windows_x64_en-US.msi"><img src="https://img.shields.io/badge/-msi-005A9E?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="msi"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td>
-      <td>&mdash;</td>
-    </tr>
-    <tr>
-      <th>arm64</th>
-      <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_linux_aarch64.AppImage"><img src="https://img.shields.io/badge/-AppImage-4E9A06?style=flat&amp;logo=appimage&amp;logoColor=white" alt="AppImage"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_linux_arm64.deb"><img src="https://img.shields.io/badge/-deb-A80030?style=flat&amp;logo=debian&amp;logoColor=white" alt="deb"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td>
-      <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_windows_arm64-setup.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td>
-      <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_macos_aarch64.dmg"><img src="https://img.shields.io/badge/-dmg-000000?style=flat&amp;logo=apple&amp;logoColor=white" alt="dmg"></a><br><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td>
-    </tr>
+    <tr><th>x64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td>&mdash;</td></tr>
+    <tr><th>arm64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td></tr>
   </tbody>
 </table>
+
+</details>
+
+<details>
+<summary>Other downloads</summary>
+
+- [compose.wepics-server_0.2.1.yaml](docker/compose.wepics-server.yaml
+- [wepics-get_linux_arm64](https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-get_linux_arm64)
+- [wepics-get_linux_x64](https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-get_linux_x64)
+- [wepics-get_macos_arm64](https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-get_macos_arm64)
+- [wepics-get_windows_arm64.exe](https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-get_windows_arm64.exe)
+- [wepics-get_windows_x64.exe](https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-get_windows_x64.exe)
+- [wepics-server_0.2.1_linux_amd64.deb](https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_linux_amd64.deb)
+- [wepics-server_0.2.1_linux_x86_64.AppImage](https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_linux_x86_64.AppImage)
+- [wepics-server_0.2.1_macos_aarch64.dmg](https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_macos_aarch64.dmg)
+- [wepics-server_0.2.1_windows_x64_en-US.msi](https://github.com/Kopchan/wepics-axum/releases/download/v0.2.1/wepics-server_0.2.1_windows_x64_en-US.msi)
+
+</details>
+
+<details>
+<summary>Verify downloads</summary>
+
+Every download and the container image carry a GitHub build provenance
+attestation. Verify them with the [GitHub CLI](https://cli.github.com):
+
+```bash
+gh attestation verify <file> --repo Kopchan/wepics-axum
+gh attestation verify oci://ghcr.io/kopchan/wepics-server:0.2.1 --repo Kopchan/wepics-axum
+```
+
+</details>
 <!-- downloads:end -->
 
 macOS builds are Apple Silicon only; there is no Intel macOS asset. The compose
@@ -135,37 +196,68 @@ works with either a native binary or the Docker image; the active engine is
 stored in `launcher.toml`.
 
 ```text
+wepics-get             interactive installer (native or Docker)
 wepics                 interactive menu, or the tray when started without a console
-wepics setup           add to PATH, configure login startup, write config files
+wepics setup           add to PATH, configure login startup, storage and config files
+wepics storage         show or change where media and the database live
 wepics install         download and install or update the server
 wepics start --tray    start the server and show the tray icon
 wepics stop|restart
 wepics status|open|logs [-f]
 wepics config          show paths, values and server defaults
+wepics trust-cert      trust the local HTTPS certificate in the OS store
 wepics cli ...         pass arguments to wepics-server
 wepics tray            start the tray in the background
 wepics tray --foreground  keep the tray in this terminal (debugging)
 wepics menu            force the interactive menu
 ```
 
+`wepics-get` asks whether to install for the current user or for all users,
+then for the engine and directory. A system install can add a boot task/service
+that starts before login and stores shared data in `ProgramData` / `/var/lib`.
+For the media library it offers either the internal folder next to the install
+(`<install>/media`, or `ProgramData\Wepics\media` for system installs) or an
+external folder, `~/Pictures/Wepics` by default. The database can stay internal
+(`<data>/database/wepics.db`), be placed inside the media folder
+(`<media>/.wepics/wepics.db`), or beside it
+(`<parent>/<media-name>.wepics/wepics.db`).
+If an installation already exists, it offers to update and restart it or to
+stop and remove the installed version while keeping `data/` and `media/`.
+
+The selected paths are written to the server's `config.toml` (`path.media` and
+`path.database`), which is the source of truth; the launcher no longer overrides
+them on start. `wepics storage` (or `wepics setup`) changes the locations later:
+
+```text
+wepics storage --media external --media-dir ~/Pictures/Wepics --database inside
+wepics storage --media internal --database internal
+```
+
+With Docker the chosen media folder is mounted into `/media`; an inside
+database uses `/media/.wepics/wepics.db`, a beside database is mounted at `/db`,
+and an internal database stays in the `/data` volume.
+
 `wepics install` downloads the portable archive for the current platform from
 GitHub Releases, keeps an existing `data/` directory, and runs
 `wepics-server --version` afterwards. Use `--engine docker` to generate a
 compose file and run the published image instead; both engines use the same
-ports and cannot run at the same time.
+ports and cannot run at the same time. `wepics start` prints the server's
+colored startup report, and `wepics status` shows the actual bound port even
+when the configured one was busy.
 
-Launcher settings live in `launcher.toml` (Windows:
-`%APPDATA%\Wepics\launcher.toml`; Linux: `$XDG_CONFIG_HOME/wepics/launcher.toml`
-or `~/.config/wepics/launcher.toml`; macOS:
-`~/Library/Application Support/Wepics/launcher.toml`). The important keys are
+Launcher settings live in `launcher.toml` next to the executable. The default
+install folder is `%LOCALAPPDATA%\Wepics\Server` on Windows,
+`~/.local/share/wepics/Server` on Linux and
+`~/Library/Application Support/Wepics/Server` on macOS. The important keys are
 `engine.mode`, `server.http_port`, `server.https_port`, `native.install_dir`
 and `startup.with_tray`. The tray menu can start and stop the active engine and
 switch between native and Docker once both are installed.
 
 ## Configuration
 
-On first start the server creates `data/config/config.toml` with documented
-defaults. Values are layered, from lowest to highest priority:
+The server creates `data/config/config.toml` with documented defaults on first
+start; the installer also writes it with the selected media and database paths.
+Values are layered, from lowest to highest priority:
 
 1. `config.toml`
 2. environment variables (`SERVE_HTTP_PORT`, `PATH_DATA`, ...)
@@ -193,14 +285,19 @@ media = "data/media"
 Defaults worth knowing:
 
 - HTTP `33680`, HTTPS `33643`; a self-signed certificate and key are generated
-  under `data/cert` when missing.
-- Media root `data/media`; SQLite database `data/database/wepics.db`.
+  under `data/cert` when missing. The launcher opens `https://` by default; the
+  installer can add the certificate to the trust store, or run `wepics
+  trust-cert` later.
+- Server defaults: media root `data/media`, SQLite database
+  `data/database/wepics.db`. Installer-managed layouts may point these elsewhere
+  (see the launcher section above).
 - Logs `data/logs/wepics.<date>.log` and `data/logs/access.<date>.log`; the
   access log uses the nginx-like `tabbed` format by default.
 - `--help` lists every command-line flag.
 
-After starting the server, open `http://localhost:33680` (or
-`https://localhost:33643`; accept the generated self-signed certificate once).
+After starting the server, open `https://localhost:33643` (accept the generated
+self-signed certificate once or trust it via `wepics trust-cert` / the installer
+option).
 
 The full reference — every key, list tokens, TLS, media tools, logging sinks
 and modules, environment/CLI mapping and examples — is in
@@ -210,7 +307,7 @@ licensing are in [docs/MEDIA_TOOLS.md](docs/MEDIA_TOOLS.md).
 ## API
 
 Interactive Swagger UI is served by the binary at
-`http://localhost:33680/api/docs/` (the bare `/api/docs` redirects there). The
+`https://localhost:33643/api/docs/` (the bare `/api/docs` redirects there). The
 machine-readable OpenAPI 3.1 document is at `/api/openapi.json`; it is generated
 from the handlers and schemas at build time, so it cannot drift from the code.
 Use it for client generation or any other OpenAPI tool. The meta-filter syntax
@@ -315,7 +412,8 @@ installation.
 | `just cli [args]` | Run the release CLI; no arguments prints `--help`. |
 | `just cli-dev [args]` | Run the debug CLI; no arguments prints `--help`. |
 | `just wepics [args]` | Run the built launcher; arguments are passed through. |
-| `just launcher` | Build only the launcher and copy the wrappers next to it. |
+| `just wepics-get [args]` | Run the built interactive installer. |
+| `just launcher` | Build only the launcher and installer binaries. |
 | `just build [--data-dir=<path>]` | Build the release workspace (server and launcher). |
 | `just check` | Type-check the main code. |
 | `just check-all` | Type-check all targets (tests, examples, ...). |

@@ -112,21 +112,22 @@ binaries = [
 resources = [
     { src = "public", target = "public" },
     { src = "runtime/tools", target = "tools" },
-    { src = "wepics-launcher/wepics.cmd", target = "wepics.cmd" },
-    { src = "wepics-launcher/wepics.sh", target = "wepics.sh" },
 ]
 icons = [
-    "public/assets/icon/app.ico",
-    "public/assets/icon/app24.png",
-    "public/assets/icon/app32.png",
-    "public/assets/icon/app48.png",
-    "public/assets/icon/app64.png",
-    "public/assets/icon/app96.png",
-    "public/assets/icon/app128.png",
-    "public/assets/icon/app192.png",
-    "public/assets/icon/app256.png",
-    "public/assets/icon/app512.png"
+    "wepics-launcher/assets/app.ico",
+    "wepics-launcher/assets/app24.png",
+    "wepics-launcher/assets/app32.png",
+    "wepics-launcher/assets/app48.png",
+    "wepics-launcher/assets/app64.png",
+    "wepics-launcher/assets/app96.png",
+    "wepics-launcher/assets/app128.png",
+    "wepics-launcher/assets/app192.png",
+    "wepics-launcher/assets/app256.png",
+    "wepics-launcher/assets/app512.png"
 ]
 
 [package.metadata.packager.nsis]
-installer-icon = "public/assets/icon/app.ico"
+installer-icon = "wepics-launcher/assets/app.ico"
+template = "wepics-launcher/nsis/installer.nsi"
+installMode = "both"
+languages = ["English"]

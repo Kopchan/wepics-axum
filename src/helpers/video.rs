@@ -15,6 +15,8 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::helpers::process::{hide_console, hide_tokio_console};
+
 use matroska::Settings as MatroskaSettings;
 use mp4parse::{CodecType, SampleEntry};
 
@@ -189,6 +191,7 @@ impl VideoEncoder {
     /// 640x360 because NVENC rejects very small inputs.
     fn probe(self, ffmpeg: &Path) -> bool {
         let mut command = Command::new(ffmpeg);
+        hide_console(&mut command);
         command.args([
             "-hide_banner",
             "-loglevel",
@@ -643,7 +646,9 @@ fn matroska_codec(codec_id: &str) -> Option<String> {
 /// animation. A missing or unusable `ffprobe` is not an error: the file is
 /// simply indexed without video metadata.
 pub fn probe(ffprobe: &Path, source: &Path) -> Option<VideoMeta> {
-    let output = Command::new(ffprobe)
+    let mut command = Command::new(ffprobe);
+    hide_console(&mut command);
+    let output = command
         .args([
             "-v",
             "error",
@@ -793,6 +798,7 @@ fn run_png(
     filter: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let mut command = Command::new(ffmpeg);
+    hide_console(&mut command);
     command
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         .arg("-ss")
@@ -915,7 +921,9 @@ pub fn spawn_transcode(
     );
     let bitrate = request.encoder.target_bitrate_kbps(out_width, out_height);
 
-    tokio::process::Command::new(ffmpeg)
+    let mut command = tokio::process::Command::new(ffmpeg);
+    hide_tokio_console(&mut command);
+    command
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         .arg("-i")
         .arg(request.source)

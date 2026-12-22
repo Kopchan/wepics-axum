@@ -14,6 +14,55 @@ pub enum EngineMode {
     Docker,
 }
 
+/// Where the media library lives: inside the install data layout or in a
+/// folder chosen by the user (for example `~/Pictures/Wepics`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaLocation {
+    #[default]
+    Internal,
+    External,
+}
+
+impl fmt::Display for MediaLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Internal => f.write_str("internal"),
+            Self::External => f.write_str("external"),
+        }
+    }
+}
+
+/// Where the SQLite metadata database lives.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseLocation {
+    /// Inside the server data directory, as before.
+    #[default]
+    Internal,
+    /// `<media>/.wepics/wepics.db`.
+    Inside,
+    /// `<parent>/<media-name>.wepics/wepics.db`.
+    Beside,
+}
+
+impl fmt::Display for DatabaseLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Internal => f.write_str("internal"),
+            Self::Inside => f.write_str("inside"),
+            Self::Beside => f.write_str("beside"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StorageConfig {
+    pub media: MediaLocation,
+    pub database: DatabaseLocation,
+}
+
 impl fmt::Display for EngineMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -31,6 +80,7 @@ pub struct LauncherConfig {
     pub native: NativeConfig,
     pub docker: DockerConfig,
     pub startup: StartupConfig,
+    pub storage: StorageConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,7 +181,8 @@ impl Default for StartupConfig {
     }
 }
 
-/// Directory that holds the launcher's own configuration.
+/// Base application directory, used only as a fallback when the executable
+/// directory is unavailable and for standalone helpers.
 pub fn home_dir() -> PathBuf {
     if let Some(value) = std::env::var_os("WEPICS_LAUNCHER_HOME") {
         return PathBuf::from(value);
@@ -139,7 +190,7 @@ pub fn home_dir() -> PathBuf {
 
     #[cfg(windows)]
     {
-        if let Some(value) = std::env::var_os("APPDATA") {
+        if let Some(value) = std::env::var_os("LOCALAPPDATA") {
             return PathBuf::from(value).join("Wepics");
         }
     }
@@ -156,45 +207,6 @@ pub fn home_dir() -> PathBuf {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(value) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(value).join("wepics");
-        }
-        if let Some(value) = std::env::var_os("HOME") {
-            return PathBuf::from(value).join(".config").join("wepics");
-        }
-    }
-
-    PathBuf::from(".wepics")
-}
-
-pub fn config_path() -> PathBuf {
-    if let Some(value) = std::env::var_os("WEPICS_LAUNCHER_CONFIG") {
-        return PathBuf::from(value);
-    }
-    home_dir().join("launcher.toml")
-}
-
-/// Default install root for `wepics install`.
-pub fn default_install_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(value) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(value).join("Wepics Server");
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(value) = std::env::var_os("HOME") {
-            return PathBuf::from(value)
-                .join("Library")
-                .join("Application Support")
-                .join("Wepics Server");
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
         if let Some(value) = std::env::var_os("XDG_DATA_HOME") {
             return PathBuf::from(value).join("wepics");
         }
@@ -206,7 +218,37 @@ pub fn default_install_dir() -> PathBuf {
         }
     }
 
-    PathBuf::from("wepics-server")
+    PathBuf::from(".wepics")
+}
+
+/// Launcher configuration lives next to the executable, in the same folder as
+/// the installed server. A `launcher.toml` in that folder is created only by
+/// an explicit install/setup step.
+pub fn config_path() -> PathBuf {
+    if let Some(value) = std::env::var_os("WEPICS_LAUNCHER_CONFIG") {
+        return PathBuf::from(value);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        return parent.join("launcher.toml");
+    }
+    home_dir().join("launcher.toml")
+}
+
+pub fn error_log_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        return parent.join("launcher-error.log");
+    }
+    home_dir().join("launcher-error.log")
+}
+
+/// Default install root: `<LocalAppData>/Wepics/Server` on Windows,
+/// `~/.local/share/wepics/Server` on Linux and Application Support on macOS.
+pub fn default_install_dir() -> PathBuf {
+    home_dir().join("Server")
 }
 
 pub fn binary_name() -> &'static str {
@@ -227,26 +269,32 @@ pub fn launcher_name() -> &'static str {
 
 impl LauncherConfig {
     pub fn load() -> Result<Self> {
-        let path = config_path();
+        Self::load_from(&config_path())
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
         if !path.is_file() {
             return Ok(Self::default());
         }
-        let text = fs::read_to_string(&path)
+        let text = fs::read_to_string(path)
             .with_context(|| format!("cannot read launcher config {}", path.display()))?;
         toml::from_str(&text)
             .with_context(|| format!("cannot parse launcher config {}", path.display()))
     }
 
     pub fn save(&self) -> Result<PathBuf> {
-        let path = config_path();
+        self.save_to(&config_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<PathBuf> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
         let text = toml::to_string_pretty(self).context("cannot serialize launcher config")?;
-        fs::write(&path, text)
+        fs::write(path, text)
             .with_context(|| format!("cannot write launcher config {}", path.display()))?;
-        Ok(path)
+        Ok(path.to_path_buf())
     }
 
     pub fn to_toml(&self) -> Result<String> {
@@ -264,6 +312,7 @@ pub struct Layout {
     pub public_dir: PathBuf,
     pub tools_dir: PathBuf,
     pub media_dir: PathBuf,
+    pub database_path: PathBuf,
     pub compose_file: PathBuf,
     pub pid_file: PathBuf,
     pub tray_pid_file: PathBuf,
@@ -289,16 +338,26 @@ impl Layout {
         let public_dir = resolve_resource(&install_dir, &cfg.native.public);
         let tools_dir = resolve_resource(&install_dir, Path::new("tools"));
         let media_dir = resolve_writable(&install_dir, &storage_root, &cfg.native.media);
+        let database_path = database_path_for(&data_dir, &media_dir, cfg.storage.database);
         let compose_file = resolve_writable(&install_dir, &storage_root, &cfg.docker.compose_file);
 
+        let config_path = if std::env::var_os("WEPICS_LAUNCHER_CONFIG").is_some() {
+            config_path()
+        } else if !cfg.native.install_dir.as_os_str().is_empty() {
+            install_dir.join("launcher.toml")
+        } else {
+            config_path()
+        };
+
         Self {
-            config_path: config_path(),
+            config_path,
             install_dir,
             server_binary,
             data_dir: data_dir.clone(),
             public_dir,
             tools_dir,
             media_dir,
+            database_path,
             compose_file,
             pid_file: data_dir.join("run").join("wepics.pid"),
             tray_pid_file: data_dir.join("run").join("tray.pid"),
@@ -321,17 +380,56 @@ impl Layout {
     }
 
     pub fn ensure_runtime_dirs(&self) -> Result<()> {
-        for dir in [
+        let mut dirs: Vec<&Path> = vec![
             &self.data_dir,
             &self.media_dir,
             self.pid_file.parent().unwrap_or(&self.data_dir),
             self.tray_pid_file.parent().unwrap_or(&self.data_dir),
             self.console_log.parent().unwrap_or(&self.data_dir),
-        ] {
+        ];
+        if let Some(parent) = self.database_path.parent() {
+            dirs.push(parent);
+        }
+        for dir in dirs {
             fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
         Ok(())
     }
+}
+
+/// Resolved database file path for a data root, media root and storage choice.
+pub fn database_path_for(data: &Path, media: &Path, location: DatabaseLocation) -> PathBuf {
+    match location {
+        DatabaseLocation::Internal => data.join("database").join("wepics.db"),
+        DatabaseLocation::Inside => media.join(".wepics").join("wepics.db"),
+        DatabaseLocation::Beside => {
+            let parent = media.parent().unwrap_or_else(|| Path::new(""));
+            let name = media
+                .file_name()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.is_empty())
+                .unwrap_or("media");
+            parent.join(format!("{name}.wepics")).join("wepics.db")
+        }
+    }
+}
+
+/// The default internal media folder for an install. It is the `media` sibling
+/// of the data folder (`<install>/media` for user installs,
+/// `<ProgramData>/Wepics/media` for system installs).
+pub fn internal_media_dir(cfg: &LauncherConfig) -> PathBuf {
+    let install_dir = resolve_install_dir(cfg);
+    let storage_root = if is_macos_app_bundle(&install_dir) {
+        default_install_dir()
+    } else {
+        install_dir.clone()
+    };
+    let data_dir = resolve_writable(&install_dir, &storage_root, &cfg.native.data);
+    data_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| data_dir.clone())
+        .join("media")
 }
 
 fn resolve_install_dir(cfg: &LauncherConfig) -> PathBuf {
@@ -341,14 +439,21 @@ fn resolve_install_dir(cfg: &LauncherConfig) -> PathBuf {
 
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
-        && parent.join(binary_name()).is_file()
-        && (parent.join("public").is_dir()
-            || parent
-                .parent()
-                .map(|bundle| bundle.join("Resources").join("public").is_dir())
-                .unwrap_or(false))
     {
-        return parent.to_path_buf();
+        // A launcher.toml next to the executable marks an installed folder even
+        // for Docker-only installs, where `public`/`wepics-server` are absent.
+        if parent.join("launcher.toml").is_file() {
+            return parent.to_path_buf();
+        }
+        if parent.join(binary_name()).is_file()
+            && (parent.join("public").is_dir()
+                || parent
+                    .parent()
+                    .map(|bundle| bundle.join("Resources").join("public").is_dir())
+                    .unwrap_or(false))
+        {
+            return parent.to_path_buf();
+        }
     }
 
     default_install_dir()
@@ -450,6 +555,44 @@ mod tests {
         let parsed: LauncherConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed.engine.mode, EngineMode::Docker);
         assert!(parsed.startup.with_tray);
+    }
+
+    #[test]
+    fn storage_defaults_to_internal_and_round_trips() {
+        let mut cfg = LauncherConfig::default();
+        assert_eq!(cfg.storage.media, MediaLocation::Internal);
+        assert_eq!(cfg.storage.database, DatabaseLocation::Internal);
+        cfg.storage.media = MediaLocation::External;
+        cfg.storage.database = DatabaseLocation::Inside;
+        let text = cfg.to_toml().unwrap();
+        let parsed: LauncherConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.storage.media, MediaLocation::External);
+        assert_eq!(parsed.storage.database, DatabaseLocation::Inside);
+    }
+
+    #[test]
+    fn database_path_follows_the_storage_choice() {
+        let data = Path::new("/srv/wepics/data");
+        let media = Path::new("/home/me/Pictures/Wepics");
+        assert_eq!(
+            database_path_for(data, media, DatabaseLocation::Internal),
+            PathBuf::from("/srv/wepics/data/database/wepics.db")
+        );
+        assert_eq!(
+            database_path_for(data, media, DatabaseLocation::Inside),
+            PathBuf::from("/home/me/Pictures/Wepics/.wepics/wepics.db")
+        );
+        assert_eq!(
+            database_path_for(data, media, DatabaseLocation::Beside),
+            PathBuf::from("/home/me/Pictures/Wepics.wepics/wepics.db")
+        );
+    }
+
+    #[test]
+    fn old_configs_without_storage_stay_internal() {
+        let parsed: LauncherConfig = toml::from_str("[engine]\nmode = \"native\"\n").unwrap();
+        assert_eq!(parsed.storage.media, MediaLocation::Internal);
+        assert_eq!(parsed.storage.database, DatabaseLocation::Internal);
     }
 
     #[test]

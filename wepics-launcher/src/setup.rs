@@ -3,9 +3,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::config::{EngineMode, LauncherConfig, Layout};
+use crate::config::{EngineMode, LauncherConfig, Layout, MediaLocation, internal_media_dir};
 use crate::engine;
 use crate::platform;
+use crate::storage;
 use crate::ui;
 
 pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
@@ -29,6 +30,9 @@ pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
     setup_path(&layout)?;
     println!();
     setup_startup(cfg, &layout)?;
+    println!();
+    setup_storage(cfg, &layout)?;
+    let layout = Layout::new(cfg);
     println!();
     setup_server_config(cfg, &layout)?;
     println!();
@@ -115,13 +119,47 @@ fn setup_startup(cfg: &mut LauncherConfig, layout: &Layout) -> Result<()> {
     Ok(())
 }
 
+fn setup_storage(cfg: &mut LauncherConfig, layout: &Layout) -> Result<()> {
+    println!("[Storage] Media and database");
+    println!("          media:    {}", layout.media_dir.display());
+    println!("          database: {}", layout.database_path.display());
+    if !ui::confirm("Change where media or the database is stored?", false) {
+        return Ok(());
+    }
+    let (media, media_dir) = storage::prompt_media(cfg, layout)?;
+    let target_media = match (&media, &media_dir) {
+        (MediaLocation::External, Some(dir)) => {
+            let expanded = storage::expand_user_path(&dir.to_string_lossy());
+            if expanded.is_absolute() {
+                expanded
+            } else {
+                layout.install_dir.join(expanded)
+            }
+        }
+        _ => {
+            if cfg.storage.media == MediaLocation::Internal {
+                layout.media_dir.clone()
+            } else {
+                internal_media_dir(cfg)
+            }
+        }
+    };
+    let database = storage::prompt_database(layout, &target_media, cfg.storage.database);
+    let paths = storage::apply(cfg, media, media_dir, database)?;
+    println!("          media:    {}", paths.media.display());
+    println!("          database: {}", paths.database.display());
+    println!("          Restart the server to apply the new locations.");
+    Ok(())
+}
+
 fn setup_server_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     println!("[Server] Configuration");
-    println!("         file:  {}", layout.server_config().display());
-    println!("         http:  {}", cfg.server.http_port);
-    println!("         https: {}", cfg.server.https_port);
-    println!("         data:  {}", layout.data_dir.display());
-    println!("         media: {}", layout.media_dir.display());
+    println!("         file:     {}", layout.server_config().display());
+    println!("         http:     {}", cfg.server.http_port);
+    println!("         https:    {}", cfg.server.https_port);
+    println!("         data:     {}", layout.data_dir.display());
+    println!("         media:    {}", layout.media_dir.display());
+    println!("         database: {}", layout.database_path.display());
 
     if layout.server_config().is_file() {
         println!("         The server configuration already exists; leaving it untouched.");
@@ -160,9 +198,10 @@ bind_attempts = 100
 # public_url = "https://gallery.example.com"
 
 [path]
-data = "data"
-public = "public"
-media = "media"
+data = {data}
+public = {public}
+media = {media}
+database = {database}
 
 [auth]
 # Open registration for ordinary users.
@@ -180,8 +219,29 @@ time = 10
 "#,
         http = cfg.server.http_port,
         https = cfg.server.https_port,
+        data = toml_quote(&layout.data_dir.to_string_lossy()),
+        public = toml_quote(&layout.public_dir.to_string_lossy()),
+        media = toml_quote(&layout.media_dir.to_string_lossy()),
+        database = toml_quote(&layout.database_path.to_string_lossy()),
     );
     fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn toml_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
@@ -195,11 +255,12 @@ pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
 
     println!();
     println!("Resolved paths (native)");
-    println!("  install: {}", layout.install_dir.display());
-    println!("  server:  {}", layout.server_binary.display());
-    println!("  data:    {}", layout.data_dir.display());
-    println!("  media:   {}", layout.media_dir.display());
-    println!("  public:  {}", layout.public_dir.display());
+    println!("  install:  {}", layout.install_dir.display());
+    println!("  server:   {}", layout.server_binary.display());
+    println!("  data:     {}", layout.data_dir.display());
+    println!("  media:    {}", layout.media_dir.display());
+    println!("  database: {}", layout.database_path.display());
+    println!("  public:   {}", layout.public_dir.display());
     println!("  tools:   {}", layout.tools_dir.display());
     println!("  config:  {}", layout.server_config().display());
 
@@ -230,6 +291,7 @@ pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     println!("  serve.bind_attempts   100");
     println!("  path.data             {}", layout.data_dir.display());
     println!("  path.media            {}", layout.media_dir.display());
+    println!("  path.database         {}", layout.database_path.display());
     println!("  path.public           {}", layout.public_dir.display());
     println!("  auth.allow_signup     true");
     println!("  auth.token_days       30");

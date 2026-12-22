@@ -23,6 +23,7 @@ pub struct InstallOptions {
     pub version: Option<String>,
     pub force: bool,
     pub no_start: bool,
+    pub skip_confirm: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +46,19 @@ pub fn run(cfg: &mut LauncherConfig, opts: &InstallOptions) -> Result<()> {
     cfg.startup.engine = engine;
 
     let install_dir = choose_install_dir(cfg, opts.dir.clone())?;
+    if !opts.skip_confirm
+        && !ui::confirm(
+            &format!(
+                "Install Wepics Server ({engine}) into {}?",
+                install_dir.display()
+            ),
+            true,
+        )
+    {
+        println!("Cancelled. Nothing was changed.");
+        return Ok(());
+    }
+
     cfg.native.install_dir = install_dir.clone();
     let layout = Layout::new(cfg);
 
@@ -53,17 +67,27 @@ pub fn run(cfg: &mut LauncherConfig, opts: &InstallOptions) -> Result<()> {
         EngineMode::Docker => install_docker(cfg, &layout, opts)?,
     }
 
-    let saved = cfg.save()?;
+    fs::create_dir_all(&layout.media_dir)
+        .with_context(|| format!("cannot create {}", layout.media_dir.display()))?;
+    if let Some(parent) = layout.database_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    crate::setup::write_server_config(cfg, &layout)?;
+
+    let saved = cfg.save_to(&layout.config_path)?;
     println!("Launcher configuration: {}", saved.display());
 
     if !opts.no_start && ui::confirm("Start Wepics Server now?", true) {
         engine::start(cfg, &layout)?;
     }
 
-    println!();
-    println!("Next steps:");
-    println!("  wepics setup    add it to PATH and configure login startup");
-    println!("  wepics status   show the current state");
+    if !opts.skip_confirm {
+        println!();
+        println!("Next steps:");
+        println!("  wepics setup    add it to PATH and configure login startup");
+        println!("  wepics status   show the current state");
+    }
     Ok(())
 }
 
@@ -157,10 +181,18 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
         }
     }
 
-    if matches!(engine::status(cfg, layout), engine::Status::Running { .. }) {
+    if matches!(
+        engine::status(cfg, layout),
+        engine::Status::Running { pid: Some(_), .. }
+    ) {
         println!("Stopping the running server before replacing its files...");
         engine::stop(cfg, layout)?;
     }
+    if crate::tray::running_pid(cfg).is_some() {
+        println!("Stopping the running tray before replacing its files...");
+        crate::tray::stop_if_running(layout)?;
+    }
+    platform::stop_installation_processes(&layout.install_dir)?;
 
     let temp = temp_dir()?;
     let result = (|| -> Result<()> {
@@ -179,7 +211,6 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
         let root = find_server_root(&unpack)
             .with_context(|| format!("{} does not contain wepics-server", asset.name))?;
         copy_tree(&root, &layout.install_dir)?;
-        ensure_wrappers(layout)?;
         fs::create_dir_all(&layout.media_dir)?;
         fs::create_dir_all(layout.data_dir.join("logs"))?;
         Ok(())
@@ -242,6 +273,10 @@ fn install_docker(cfg: &LauncherConfig, layout: &Layout, _opts: &InstallOptions)
         }
     }
     Ok(())
+}
+
+pub fn docker_ready() -> bool {
+    platform::command_exists("docker") && docker_compose_available()
 }
 
 fn docker_compose_available() -> bool {
@@ -468,33 +503,7 @@ fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn ensure_wrappers(layout: &Layout) -> Result<()> {
-    #[cfg(windows)]
-    {
-        let path = layout.install_dir.join("wepics.cmd");
-        if !path.is_file() {
-            fs::write(
-                &path,
-                "@echo off\n\"%~dp0wepics.exe\" %*\nexit /b %ERRORLEVEL%\n",
-            )?;
-        }
-    }
-    #[cfg(unix)]
-    {
-        let path = layout.install_dir.join("wepics.sh");
-        if !path.is_file() {
-            fs::write(
-                &path,
-                "#!/usr/bin/env sh\ndir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nexec \"$dir/wepics\" \"$@\"\n",
-            )?;
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
-        }
-    }
-    Ok(())
-}
-
-fn server_version(path: &Path) -> Option<String> {
+pub fn server_version(path: &Path) -> Option<String> {
     let mut command = Command::new(path);
     command.arg("--version").stdin(Stdio::null());
     #[cfg(windows)]
@@ -531,6 +540,56 @@ fn server_version(path: &Path) -> Option<String> {
         .next()
         .map(|line| line.trim().to_string())
         .filter(|line| !line.is_empty())
+}
+
+/// Remove installed program files but keep `data/` and `media/` untouched.
+pub fn remove_installed_files(layout: &Layout) -> Result<()> {
+    platform::stop_installation_processes(&layout.install_dir)?;
+    let uninstaller = layout.install_dir.join("uninstall.exe");
+    if uninstaller.is_file()
+        && let Ok(status) = Command::new(&uninstaller)
+            .arg("/S")
+            .current_dir(&layout.install_dir)
+            .status()
+        && status.success()
+    {
+        return Ok(());
+    }
+
+    let files = [
+        "wepics",
+        "wepics.exe",
+        "wepics-server",
+        "wepics-server.exe",
+        "wepics-get",
+        "wepics-get.exe",
+        "wepics.cmd",
+        "wepics.sh",
+        "launcher.toml",
+        "compose.yaml",
+        "uninstall.exe",
+    ];
+    for name in files {
+        let _ = fs::remove_file(layout.install_dir.join(name));
+    }
+    for dir in ["public", "tools"] {
+        let path = layout.install_dir.join(dir);
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    let stuck: Vec<String> = ["wepics.exe", "wepics-server.exe", "wepics", "wepics-server"]
+        .into_iter()
+        .filter(|name| layout.install_dir.join(name).exists())
+        .map(str::to_string)
+        .collect();
+    if !stuck.is_empty() {
+        bail!(
+            "some installed files are still locked: {}. Close running Wepics programs and try again.",
+            stuck.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn temp_dir() -> Result<PathBuf> {

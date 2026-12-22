@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::config::AppConfig;
 use crate::config::support::canonical_codec;
@@ -259,7 +259,7 @@ fn vips_binary(config: &AppConfig) -> Option<PathBuf> {
 }
 
 fn command(binary: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new(binary)
+    let output = crate::helpers::process::hidden_command(binary)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())

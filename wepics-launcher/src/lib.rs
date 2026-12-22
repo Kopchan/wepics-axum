@@ -1,0 +1,14 @@
+//! Shared library for the Wepics launcher and the `wepics-get` installer.
+
+pub mod cert;
+pub mod cli;
+pub mod config;
+pub mod engine;
+pub mod get;
+pub mod install;
+pub mod menu;
+pub mod platform;
+pub mod setup;
+pub mod storage;
+pub mod tray;
+pub mod ui;

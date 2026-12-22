@@ -4509,6 +4509,7 @@ dependencies = [
  "flate2",
  "image",
  "libc",
+ "rcgen",
  "serde",
  "serde_json",
  "tar",

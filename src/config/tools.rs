@@ -6,7 +6,7 @@
 //! are detected once at startup and reported.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::Serialize;
 
@@ -77,7 +77,7 @@ impl Default for Capabilities {
 /// Runs `<binary> -version`. Any successful exit means the tool works, even if
 /// the wrapper prints to stderr.
 fn binary_available(binary: &Path) -> bool {
-    Command::new(binary)
+    crate::helpers::process::hidden_command(binary)
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -91,7 +91,7 @@ fn binary_available(binary: &Path) -> bool {
 /// `None` means the binary runs but does not print a version, so the report
 /// falls back to showing only the path.
 pub(crate) fn binary_version(binary: &Path) -> Option<String> {
-    let output = Command::new(binary)
+    let output = crate::helpers::process::hidden_command(binary)
         .arg("-version")
         .stdin(Stdio::null())
         .stderr(Stdio::null())

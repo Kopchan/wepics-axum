@@ -1,8 +1,9 @@
 # Configuration
 
 Wepics Server reads `data/config/config.toml` on startup and creates it with
-documented defaults when it is missing. Configuration is layered, from lowest
-to highest priority:
+documented defaults when it is missing; the installer writes it with the
+selected `path.media` and `path.database`. Configuration is layered, from
+lowest to highest priority:
 
 1. `config.toml`
 2. environment variables (`SERVE_HTTP_PORT`, `PATH_DATA`, ...)
@@ -25,17 +26,20 @@ Changing `path.config` inside the file does not move the already-loaded file.
 
 ## Launcher configuration
 
-The optional `wepics` launcher stores its own settings in `launcher.toml`; this
-file is separate from the server's `config.toml`. Locations:
+The optional `wepics` launcher stores its own settings in `launcher.toml` next
+to the executable; this file is separate from the server's `config.toml`. By
+default the installer creates it in the chosen install folder:
 
 ```text
-Windows  %APPDATA%\Wepics\launcher.toml
-Linux    $XDG_CONFIG_HOME/wepics/launcher.toml  (or ~/.config/wepics/launcher.toml)
-macOS    ~/Library/Application Support/Wepics/launcher.toml
+Windows  %LOCALAPPDATA%\Wepics\Server\launcher.toml   (or Program Files when installed system-wide)
+Linux    ~/.local/share/wepics/Server/launcher.toml
+macOS    ~/Library/Application Support/Wepics/Server/launcher.toml
 ```
 
-Set `WEPICS_LAUNCHER_CONFIG` to use a different path. A fresh configuration
-looks like this:
+Set `WEPICS_LAUNCHER_CONFIG` to use a different path. Nothing creates
+`launcher.toml` during a normal launcher start; it is written by `wepics-get`,
+`wepics install` or an explicit `wepics setup`. A fresh configuration looks
+like this:
 
 ```toml
 [engine]
@@ -64,6 +68,10 @@ media = "media"
 enabled = false
 with_tray = true
 engine = "native"               # native | docker
+
+[storage]
+media = "internal"              # internal | external
+database = "internal"           # internal | inside | beside
 ```
 
 `wepics install` fills `native.install_dir` and switches `engine.mode`.
@@ -71,6 +79,28 @@ engine = "native"               # native | docker
 runs at a time; both use `server.http_port` and `server.https_port`.
 `wepics config` prints the resolved paths and server defaults, and `wepics
 config --write` creates the server's `config.toml` when it is missing.
+`wepics trust-cert [--system]` adds the generated localhost certificate to the
+user or machine trust store. The launcher opens the UI over HTTPS; the
+installer can optionally trust the certificate as well.
+
+Storage choices are written to the server's `config.toml` (`path.media` and
+`path.database`) and mirrored in `launcher.toml`:
+
+```text
+[storage]
+media = "internal"      # internal: <install>/media; external: native.media path
+database = "internal"   # <data>/database/wepics.db
+           "inside"     # <media>/.wepics/wepics.db
+           "beside"     # <parent>/<media-name>.wepics/wepics.db
+```
+
+`wepics storage --media external --media-dir <path> --database <internal|inside|beside>`
+switches the locations non-interactively; `wepics setup` asks interactively.
+The launcher passes `--path-media` / `--path-database` only when `config.toml`
+does not explicitly define those keys, so manual edits to `config.toml` take
+effect on the next start. A Docker compose file is regenerated on the next
+change and mounts the media folder at `/media`; an inside database lives at
+`/media/.wepics/wepics.db` and a beside database is mounted at `/db`.
 
 ## Paths and storage
 
@@ -105,7 +135,10 @@ data/logs/                                   file logs (app_file, access_file)
 | `database_url` | unset | Explicit SQLite connection string; overrides `database`. |
 
 `media` and `cache` default to subdirectories of `data`; moving `PATH_DATA` moves
-all of them together unless they are overridden separately.
+all of them together unless they are overridden separately. When an installer
+writes `path.media`/`path.database`, absolute paths are stored so the server and
+Docker share the same resolved locations. Hidden folders such as `.wepics` are
+ignored by the indexer, so a database inside the media folder is not indexed.
 
 ## `[serve]`
 

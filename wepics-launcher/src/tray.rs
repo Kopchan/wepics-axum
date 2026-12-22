@@ -78,6 +78,15 @@ pub fn running_pid(cfg: &LauncherConfig) -> Option<u32> {
     live_pid(&Layout::new(cfg).tray_pid_file)
 }
 
+/// Stop a previously started tray process before updating/removing the files.
+pub fn stop_if_running(layout: &Layout) -> Result<()> {
+    if let Some(pid) = live_pid(&layout.tray_pid_file) {
+        platform::terminate(pid)?;
+        let _ = fs::remove_file(&layout.tray_pid_file);
+    }
+    Ok(())
+}
+
 /// Start the tray in a detached process so the terminal prompt returns.
 pub fn spawn_detached(cfg: &LauncherConfig) -> Result<()> {
     if let Some(pid) = running_pid(cfg) {
@@ -166,6 +175,10 @@ impl TrayUi {
             .with_menu(Box::new(menu))
             .with_tooltip("Wepics Server")
             .with_icon(load_icon()?)
+            // macOS has a single mouse button, so the menu opens on click.
+            // Windows/Linux: left opens the browser, right opens the menu.
+            .with_menu_on_left_click(cfg!(target_os = "macos"))
+            .with_menu_on_right_click(true)
             .build()
             .context("cannot create the tray icon (no system tray available?)")?;
 
@@ -276,10 +289,16 @@ impl TrayUi {
         self.refresh();
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     fn handle_click(&mut self, button: tray_icon::MouseButton, state: tray_icon::MouseButtonState) {
-        if button == tray_icon::MouseButton::Left && state == tray_icon::MouseButtonState::Up {
-            let _ = engine::open(&self.cfg, &self.layout);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (button, state);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if button == tray_icon::MouseButton::Left && state == tray_icon::MouseButtonState::Up {
+                let _ = engine::open(&self.cfg, &self.layout);
+            }
         }
     }
 
@@ -381,6 +400,16 @@ pub fn run(cfg: LauncherConfig) -> Result<()> {
                 if ui.handle_menu(event.id.0.as_str()) {
                     quit = true;
                     break;
+                }
+            }
+            while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+                if let tray_icon::TrayIconEvent::Click {
+                    button,
+                    button_state,
+                    ..
+                } = event
+                {
+                    ui.handle_click(button, button_state);
                 }
             }
             if ui.due() {

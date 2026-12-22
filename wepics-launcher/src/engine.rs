@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,8 +41,9 @@ fn native_status(cfg: &LauncherConfig, layout: &Layout) -> Status {
 
     if let Some(pid) = read_pid(layout) {
         if platform::process_alive(pid) {
+            let (_, https_port) = running_ports(cfg, layout);
             return Status::Running {
-                url: http_url_for(cfg.server.http_port),
+                url: https_url_for(https_port),
                 pid: Some(pid),
             };
         }
@@ -51,7 +52,7 @@ fn native_status(cfg: &LauncherConfig, layout: &Layout) -> Status {
 
     if health_ok(cfg.server.http_port) {
         return Status::Running {
-            url: http_url_for(cfg.server.http_port),
+            url: https_url_for(cfg.server.https_port),
             pid: None,
         };
     }
@@ -84,7 +85,7 @@ fn docker_status(cfg: &LauncherConfig, layout: &Layout) -> Status {
         Ok(output) if output.status.success() => {
             if String::from_utf8_lossy(&output.stdout).trim() == "true" {
                 Status::Running {
-                    url: http_url_for(cfg.server.http_port),
+                    url: https_url_for(cfg.server.https_port),
                     pid: None,
                 }
             } else {
@@ -104,11 +105,8 @@ pub fn start(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
 
 fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     match native_status(cfg, layout) {
-        Status::Running { .. } => {
-            println!(
-                "Wepics Server is already running at {}",
-                http_url_for(cfg.server.http_port)
-            );
+        Status::Running { url, .. } => {
+            println!("Wepics Server is already running at {url}");
             return Ok(());
         }
         Status::NotInstalled(reason) => {
@@ -118,6 +116,9 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     }
 
     layout.ensure_runtime_dirs()?;
+    let log_offset = fs::metadata(&layout.console_log)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -126,6 +127,7 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     let log_err = log.try_clone().context("cannot duplicate the log handle")?;
 
     let build = |breakaway: bool| -> Result<Command> {
+        let explicit = crate::storage::explicit_server_paths(layout);
         let mut command = Command::new(&layout.server_binary);
         command
             .current_dir(&layout.install_dir)
@@ -133,12 +135,19 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
             .arg(&layout.data_dir)
             .arg("--path-public")
             .arg(&layout.public_dir)
-            .arg("--path-media")
-            .arg(&layout.media_dir)
             .arg("--serve-http-port")
             .arg(cfg.server.http_port.to_string())
             .arg("--serve-https-port")
             .arg(cfg.server.https_port.to_string());
+        // `config.toml` is the source of truth when it sets path.media or
+        // path.database. Only fall back to the launcher paths for older
+        // installs that have not written those keys yet.
+        if !explicit.media {
+            command.arg("--path-media").arg(&layout.media_dir);
+        }
+        if !explicit.database && cfg.storage.database != crate::config::DatabaseLocation::Internal {
+            command.arg("--path-database").arg(&layout.database_path);
+        }
 
         let vips = layout.tools_dir.join("vips");
         if vips.is_dir() {
@@ -162,6 +171,10 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
             command.arg("--tools-ffprobe").arg(&ffprobe);
         }
 
+        if std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+            command.env("WEPICS_FORCE_COLOR", "1");
+        }
+
         command
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
@@ -183,24 +196,34 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     let pid = child.id();
     write_pid(layout, pid)?;
 
-    let started = wait_for_http(cfg, Some(&mut child), Duration::from_secs(30));
+    let started = wait_for_start(
+        cfg,
+        layout,
+        Some(&mut child),
+        log_offset,
+        Duration::from_secs(30),
+    );
+    let startup_log = read_log_from(&layout.console_log, log_offset).unwrap_or_default();
     match started {
         Wait::Ready => {
-            println!("Wepics Server started (native, PID {pid})");
-            println!("  {}", http_url_for(cfg.server.http_port));
+            print_startup_log(&startup_log);
             Ok(())
         }
         Wait::Exited => {
             let _ = fs::remove_file(&layout.pid_file);
-            let tail = tail_text(&layout.console_log, 30);
+            let tail = if startup_log.trim().is_empty() {
+                tail_text(&layout.console_log, 30)
+            } else {
+                startup_log
+            };
             bail!(
                 "server exited during startup. Last log lines:\n{tail}\nLog: {}",
                 layout.console_log.display()
             );
         }
         Wait::Timeout => {
-            println!("Wepics Server started (native, PID {pid})");
-            println!("  startup is still in progress; check `wepics logs` if it does not respond");
+            print_startup_log(&startup_log);
+            println!("startup is still in progress; check `wepics logs` if it does not respond");
             Ok(())
         }
     }
@@ -208,11 +231,8 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
 
 fn start_docker(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     match docker_status(cfg, layout) {
-        Status::Running { .. } => {
-            println!(
-                "Wepics Server is already running at {}",
-                http_url_for(cfg.server.http_port)
-            );
+        Status::Running { url, .. } => {
+            println!("Wepics Server is already running at {url}");
             return Ok(());
         }
         Status::NotInstalled(reason) => {
@@ -221,6 +241,7 @@ fn start_docker(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
         Status::Stopped => {}
     }
 
+    crate::cert::ensure_local_certificate(layout)?;
     if !layout.compose_file.is_file() {
         write_compose(cfg, layout)?;
     }
@@ -228,7 +249,7 @@ fn start_docker(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
 
     run_docker_compose(cfg, layout, &["up", "-d"])?;
     println!("Wepics Server started (docker)");
-    println!("  {}", http_url_for(cfg.server.http_port));
+    println!("  {}", https_url_for(cfg.server.https_port));
     Ok(())
 }
 
@@ -272,6 +293,15 @@ fn stop_docker(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     Ok(())
 }
 
+/// Stay alive while the server is running. Used by boot tasks/services so the
+/// manager keeps the server in its process tree.
+pub fn wait_until_stopped(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
+    while status(cfg, layout).is_running() {
+        thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
+}
+
 pub fn restart(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     let _ = stop(cfg, layout);
     thread::sleep(Duration::from_millis(500));
@@ -280,8 +310,7 @@ pub fn restart(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
 
 pub fn open(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     match status(cfg, layout) {
-        Status::Running { .. } => {
-            let url = http_url_for(cfg.server.http_port);
+        Status::Running { url, .. } => {
             platform::open_url(&url)?;
             println!("Opened {url}");
         }
@@ -297,6 +326,8 @@ pub fn print_status(cfg: &LauncherConfig, layout: &Layout) {
     println!("  engine:  {}", cfg.engine.mode);
     println!("  install: {}", layout.install_dir.display());
     println!("  data:    {}", layout.data_dir.display());
+    println!("  media:   {}", layout.media_dir.display());
+    println!("  database: {}", layout.database_path.display());
     println!("  config:  {}", layout.config_path.display());
 
     match status(cfg, layout) {
@@ -331,28 +362,38 @@ pub fn print_status(cfg: &LauncherConfig, layout: &Layout) {
 /// Short status line used by the tray menu.
 pub fn status_line(cfg: &LauncherConfig, layout: &Layout) -> String {
     match status(cfg, layout) {
-        Status::Running { .. } => format!(
-            "Running ({}) - {}",
-            cfg.engine.mode,
-            http_url_for(cfg.server.http_port)
-        ),
+        Status::Running { url, .. } => {
+            format!("Running ({}) - {url}", cfg.engine.mode)
+        }
         Status::Stopped => format!("Stopped ({})", cfg.engine.mode),
         Status::NotInstalled(_) => "Not installed".to_string(),
     }
 }
 
-pub fn http_url_for(port: u16) -> String {
-    format!("http://localhost:{port}")
+pub fn https_url_for(port: u16) -> String {
+    format!("https://localhost:{port}")
 }
 
-fn wait_for_http(
+fn running_ports(cfg: &LauncherConfig, layout: &Layout) -> (u16, u16) {
+    let text = read_log_from(&layout.console_log, 0).unwrap_or_default();
+    (
+        parse_http_port(&text).unwrap_or(cfg.server.http_port),
+        parse_https_port(&text).unwrap_or(cfg.server.https_port),
+    )
+}
+
+fn wait_for_start(
     cfg: &LauncherConfig,
+    layout: &Layout,
     mut child: Option<&mut std::process::Child>,
+    log_offset: u64,
     limit: Duration,
 ) -> Wait {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
-        if health_ok(cfg.server.http_port) {
+        let text = read_log_from(&layout.console_log, log_offset).unwrap_or_default();
+        let http_port = parse_http_port(&text).unwrap_or(cfg.server.http_port);
+        if health_ok(http_port) {
             return Wait::Ready;
         }
         if let Some(child) = child.as_deref_mut()
@@ -369,6 +410,63 @@ enum Wait {
     Ready,
     Exited,
     Timeout,
+}
+
+fn read_log_from(path: &Path, offset: u64) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let start = (offset as usize).min(bytes.len());
+    Some(String::from_utf8_lossy(&bytes[start..]).into_owned())
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_bound_port(text: &str, label: &str) -> Option<u16> {
+    let plain = strip_ansi(text);
+    for line in plain.lines().rev() {
+        let Some((_, rest)) = line.split_once(label) else {
+            continue;
+        };
+        let address = rest.split_whitespace().next()?;
+        let port = address.rsplit(':').next()?;
+        if let Ok(port) = port.parse() {
+            return Some(port);
+        }
+    }
+    None
+}
+
+fn parse_http_port(text: &str) -> Option<u16> {
+    parse_bound_port(text, "HTTP:")
+}
+
+fn parse_https_port(text: &str) -> Option<u16> {
+    parse_bound_port(text, "HTTPS:")
+}
+
+fn print_startup_log(text: &str) {
+    let text = text.trim_end();
+    if !text.is_empty() {
+        println!("{text}");
+        println!();
+    }
 }
 
 pub fn port_open(port: u16) -> bool {
@@ -419,9 +517,31 @@ pub fn write_compose(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     if let Some(parent) = layout.compose_file.parent() {
         fs::create_dir_all(parent)?;
     }
+    crate::cert::ensure_local_certificate(layout)?;
     let media = layout.docker_media_dir();
     fs::create_dir_all(&media)?;
+    if let Some(parent) = layout.database_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let media_arg = serde_json::to_string(&media.to_string_lossy())?;
+    let cert_dir = layout.data_dir.join("cert");
+    let cert_arg = serde_json::to_string(&cert_dir.to_string_lossy())?;
+
+    let mut extra_volume = String::new();
+    let mut environment = String::new();
+    match cfg.storage.database {
+        crate::config::DatabaseLocation::Internal => {}
+        crate::config::DatabaseLocation::Inside => {
+            environment
+                .push_str("    environment:\n      PATH_DATABASE: \"/media/.wepics/wepics.db\"\n");
+        }
+        crate::config::DatabaseLocation::Beside => {
+            let db_dir = layout.database_path.parent().unwrap_or(&layout.data_dir);
+            let db_arg = serde_json::to_string(&db_dir.to_string_lossy())?;
+            extra_volume = format!("      - {db_arg}:/db\n");
+            environment.push_str("    environment:\n      PATH_DATABASE: \"/db/wepics.db\"\n");
+        }
+    }
 
     let text = format!(
         r#"# Generated by `wepics`. Edit launcher.toml, not this file.
@@ -438,10 +558,11 @@ services:
       - "{https}:443"
     sysctls:
       net.ipv4.ip_unprivileged_port_start: 0
-    volumes:
+{environment}    volumes:
       - {volume}:/data
+      - {cert_arg}:/data/cert
       - {media_arg}:/media
-
+{extra_volume}
 volumes:
   {volume}:
     name: {volume}
@@ -578,7 +699,7 @@ mod tests {
 
     #[test]
     fn urls_use_localhost() {
-        assert_eq!(http_url_for(33680), "http://localhost:33680");
+        assert_eq!(https_url_for(33643), "https://localhost:33643");
     }
 
     #[test]
@@ -598,6 +719,56 @@ mod tests {
             text.replace("\\\\", "\\")
                 .contains(&layout.media_dir.display().to_string())
         );
+    }
+
+    #[test]
+    fn compose_file_mounts_an_inside_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        cfg.native.media = dir.path().join("library");
+        cfg.storage.media = crate::config::MediaLocation::External;
+        cfg.storage.database = crate::config::DatabaseLocation::Inside;
+        let layout = Layout::new(&cfg);
+        write_compose(&cfg, &layout).unwrap();
+        let text = fs::read_to_string(&layout.compose_file).unwrap();
+        assert!(text.contains("PATH_DATABASE: \"/media/.wepics/wepics.db\""));
+        assert!(
+            layout
+                .database_path
+                .ends_with(Path::new("library").join(".wepics").join("wepics.db"))
+        );
+    }
+
+    #[test]
+    fn compose_file_mounts_a_beside_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        cfg.native.media = dir.path().join("library");
+        cfg.storage.media = crate::config::MediaLocation::External;
+        cfg.storage.database = crate::config::DatabaseLocation::Beside;
+        let layout = Layout::new(&cfg);
+        write_compose(&cfg, &layout).unwrap();
+        let text = fs::read_to_string(&layout.compose_file).unwrap();
+        assert!(text.contains("PATH_DATABASE: \"/db/wepics.db\""));
+        assert!(text.replace("\\\\", "\\").contains(&format!(
+            "\"{}\":/db",
+            layout.database_path.parent().unwrap().display()
+        )));
+    }
+
+    #[test]
+    fn parses_the_bound_port_from_a_colored_startup_report() {
+        let text = "\u{1b}[38;5;30mHTTP:\u{1b}[0m     http://0.0.0.0:33681\nHTTPS:    https://0.0.0.0:33644\n";
+        assert_eq!(parse_http_port(text), Some(33681));
+    }
+
+    #[test]
+    fn parses_both_http_and_https_ports() {
+        let text = "HTTP:     http://0.0.0.0:33681\nHTTPS:    https://0.0.0.0:33644\n";
+        assert_eq!(parse_http_port(text), Some(33681));
+        assert_eq!(parse_https_port(text), Some(33644));
     }
 
     #[test]

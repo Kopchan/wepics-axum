@@ -286,15 +286,23 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item "target/release/wepics-server.exe" $dir
           Copy-Item "target/release/wepics.exe" $dir
-          Copy-Item "wepics-launcher/wepics.cmd" $dir
-          Copy-Item "wepics-launcher/wepics.sh" $dir
+          Copy-Item "target/release/wepics-get.exe" $dir
           Copy-Item -Recurse "public" "$dir/public"
           Copy-Item -Recurse "runtime/tools" "$dir/tools"
 
           Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
+          Copy-Item "target/release/wepics-get.exe" "dist/wepics-get_windows_${{ matrix.arch }}.exe" -Force
+
+          $setup = Get-ChildItem "target/release" -File |
+            Where-Object { $_.Name -like "*-setup.exe" } |
+            Select-Object -First 1
+          if ($setup) {
+            $setupName = if ("${{ matrix.arch }}" -eq "x64") { "wepics-setup.exe" } else { "wepics-setup-arm64.exe" }
+            Copy-Item $setup.FullName "dist/$setupName" -Force
+          }
 
           Get-ChildItem "target/release" -File |
-            Where-Object { $_.Name -like "*-setup.exe" -or $_.Name -like "*.msi" } |
+            Where-Object { $_.Name -like "*.msi" } |
             ForEach-Object {
               $new = $_.Name -replace '^wepics-server_([0-9.]+)_', 'wepics-server_$1_windows_'
               Copy-Item $_.FullName "dist/$new" -Force
@@ -311,13 +319,14 @@ jobs:
           mkdir -p "dist/${name}"
           cp "target/release/wepics-server" "dist/${name}/"
           cp "target/release/wepics" "dist/${name}/"
-          cp "wepics-launcher/wepics.sh" "dist/${name}/"
-          cp "wepics-launcher/wepics.cmd" "dist/${name}/"
-          chmod +x "dist/${name}/wepics" "dist/${name}/wepics.sh"
+          cp "target/release/wepics-get" "dist/${name}/"
+          chmod +x "dist/${name}/wepics" "dist/${name}/wepics-get"
           cp -a "public" "dist/${name}/public"
           cp -a "runtime/tools" "dist/${name}/tools"
 
           ( cd dist && tar -czf "${name}.tar.gz" "${name}" )
+          cp "target/release/wepics-get" "dist/wepics-get_${{ matrix.platform }}_${{ matrix.arch }}"
+          chmod +x "dist/wepics-get_${{ matrix.platform }}_${{ matrix.arch }}"
 
           if [[ "${{ runner.os }}" == "macOS" ]]; then
             os="macos"
@@ -542,6 +551,14 @@ jobs:
           # per-arch digests as `docker-digest-*`; only the platform archives
           # end in `64`.
           pattern: "*-*64"
+
+      - name: Add bootstrap scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp scripts/wepics-get.ps1 artifacts/wepics-get.ps1
+          cp scripts/wepics-get.sh artifacts/wepics-get.sh
+          chmod +x artifacts/wepics-get.sh
 
       - name: Add release compose file
         shell: bash
