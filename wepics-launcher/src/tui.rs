@@ -1,9 +1,11 @@
-//! Small colored terminal wizard primitives (arrows/space/enter controls).
+//! Colored clack-style terminal wizard primitives (arrows/space/enter controls).
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+
+pub const CANCELLED: &str = "__wepics_cancelled__";
 
 pub fn enable_ansi() {
     #[cfg(windows)]
@@ -38,6 +40,9 @@ fn paint(code: &str, text: impl AsRef<str>) -> String {
 pub fn green(text: impl AsRef<str>) -> String {
     paint("32", text)
 }
+pub fn blue(text: impl AsRef<str>) -> String {
+    paint("34", text)
+}
 pub fn cyan(text: impl AsRef<str>) -> String {
     paint("36", text)
 }
@@ -56,70 +61,112 @@ pub fn red(text: impl AsRef<str>) -> String {
 pub fn cyan_bold(text: impl AsRef<str>) -> String {
     paint("1;36", text)
 }
-
-pub fn diamond() -> String {
-    green("◆")
+pub fn gold(text: impl AsRef<str>) -> String {
+    paint("38;5;178", text)
 }
-pub fn branch() -> String {
+
+/// Gray rail bar used by completed actions and info lines.
+pub fn bar() -> String {
     dim("│")
 }
-
-pub fn header(title: &str, subtitle: Option<&str>) {
-    println!("{} {}", diamond(), cyan_bold(title));
-    if let Some(subtitle) = subtitle {
-        println!("{}  {}", branch(), dim(subtitle));
-    }
-    println!("{}", branch());
+/// Blue rail bar used while an action is active.
+pub fn active_bar() -> String {
+    blue("│")
 }
 
+/// `┌  Wepics Get Installer 0.2.1`
+pub fn intro(title: &str, version: &str) {
+    println!("{}  {} {}", dim("┌"), bold(title), dim(version));
+    println!("{}", bar());
+}
+
+/// Final empty line with `└`.
+pub fn outro() {
+    println!("{}", dim("└"));
+}
+
+/// Distinct stage header with `i` in a small panel:
+/// `Stage 1/2: Installation setup ─────╮`
+pub fn stage(step: u8, total: u8, title: &str, lines: &[&str]) {
+    let plain_header = format!("Stage {step}/{total}: {title}");
+    let max_body = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = (plain_header.chars().count() + 4).max(max_body + 6).max(52);
+    let dashes = width.saturating_sub(plain_header.chars().count() + 1);
+    println!(
+        "Stage {}: {} {}{}",
+        gold(format!("{step}/{total}")),
+        cyan_bold(title),
+        dim("─".repeat(dashes)),
+        dim("╮")
+    );
+    for line in lines {
+        let pad = width.saturating_sub(3 + line.chars().count() + 1);
+        println!("{}  {}{} {}", dim("│"), line, " ".repeat(pad), dim("│"));
+    }
+    println!(
+        "{}{}{}",
+        dim("├"),
+        dim("─".repeat(width.saturating_sub(1))),
+        dim("╯")
+    );
+    println!("{}", bar());
+}
+
+/// Completed standalone action or success line: green `◇`.
 pub fn done(text: &str) {
-    println!("{} {}", diamond(), bold(text));
+    println!("{}  {}", green("◇"), text);
 }
 
 pub fn note(text: &str) {
-    println!("{}  {}", branch(), text);
+    println!("{}  {}", bar(), text);
 }
 
+/// Info callout (`i` blue).
+pub fn info(text: &str) {
+    println!("{}  {}", blue("i"), bold(text));
+}
+
+/// Non-blocking warning (`▲` yellow).
+pub fn warning(text: &str) {
+    println!("{}  {}", yellow("▲"), yellow(text));
+}
+
+/// Warning attached to an action, with the message below in yellow.
+pub fn action_warning(label: &str, message: &str) {
+    println!("{}  {}", yellow("▲"), bold(label));
+    println!("{}  {}", yellow("│"), yellow(message));
+    println!("{}", bar());
+}
+
+/// Blocking error/cancel attached to an action, with the message below in red.
+pub fn action_error(label: &str, message: &str) {
+    println!("{}  {}", red("■"), bold(label));
+    println!("{}  {}", red("│"), red(message));
+    println!("{}", bar());
+}
+
+/// Blocking error/cancel line (`■` red).
+pub fn error(text: &str) {
+    println!("{}  {}", red("■"), red(text));
+    println!("{}", bar());
+}
+
+pub fn is_cancelled(err: &anyhow::Error) -> bool {
+    err.to_string() == CANCELLED
+}
+
+/// Info block with a blue `i` and gray framed body.
 pub fn boxed(title: &str, lines: &[String]) {
-    let width = lines
-        .iter()
-        .map(|line| visible_width(line))
-        .max()
-        .unwrap_or(0)
-        .max(visible_width(title))
-        .min(80);
-    println!("{}", branch());
-    println!(
-        "{} {} {}",
-        diamond(),
-        bold(title),
-        dim("─".repeat(width.saturating_sub(visible_width(title)) + 2))
-    );
+    println!("{}", bar());
+    println!("{}  {}", blue("i"), bold(title));
     for line in lines {
-        println!("{}  {}", branch(), line);
+        println!("{}  {}", bar(), line);
     }
-    println!("{}", dim(format!("└{}", "─".repeat(width + 1))));
-}
-
-fn visible_width(text: &str) -> usize {
-    // Strip basic ANSI sequences so boxes align even with colored values.
-    let mut width = 0usize;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-        } else {
-            width += 1;
-        }
-    }
-    width
+    println!("{}", bar());
 }
 
 pub struct RawTerminal {
@@ -247,6 +294,7 @@ pub enum Key {
     Enter,
     Space,
     Escape,
+    Backspace,
     Char(char),
     CtrlC,
 }
@@ -265,6 +313,7 @@ pub fn read_key() -> Option<Key> {
         3 => Key::CtrlC,
         b'\r' | b'\n' => Key::Enter,
         b' ' => Key::Space,
+        127 | 8 => Key::Backspace,
         27 => {
             let second = read_byte()?;
             if second == b'[' || second == b'O' {
@@ -315,13 +364,31 @@ impl Drop for CursorGuard {
     }
 }
 
+fn cancelled(label: &str) -> anyhow::Error {
+    action_error(label, "Cancelled.");
+    anyhow::anyhow!(CANCELLED)
+}
+
+fn completed_block(label: &str, answer_lines: &[String]) {
+    println!("{}  {}", green("◇"), bold(label));
+    if answer_lines.is_empty() {
+        println!("{}", bar());
+    } else {
+        for line in answer_lines {
+            println!("{}  {}", bar(), line);
+        }
+        println!("{}", bar());
+    }
+}
+
 pub fn select(label: &str, options: &[String], default: usize) -> Result<usize> {
     let default = default.min(options.len().saturating_sub(1));
     if !crate::ui::interactive() {
-        println!("{} {}", diamond(), bold(label));
+        println!("{}  {}", green("◇"), bold(label));
         if let Some(option) = options.get(default) {
-            println!("{}  {}", branch(), option);
+            println!("{}  {}", bar(), option);
         }
+        println!("{}", bar());
         return Ok(default);
     }
     let raw = RawTerminal::enter()?;
@@ -331,33 +398,27 @@ pub fn select(label: &str, options: &[String], default: usize) -> Result<usize> 
     loop {
         clear_block(drawn);
         let mut block = String::new();
-        block.push_str(&format!("{} {}\r\n", diamond(), bold(label)));
+        block.push_str(&format!("{}  {}\r\n", blue("◆"), bold(label)));
         for (index, option) in options.iter().enumerate() {
-            let cursor = if index == selected {
-                cyan("❯")
+            let mark = if index == selected {
+                blue("●")
             } else {
-                dim(" ")
+                dim("○")
             };
-            let outline = if index == selected { "●" } else { "○" };
             let text = if index == selected {
-                cyan_bold(option)
+                bold(option)
             } else {
                 option.clone()
             };
-            block.push_str(&format!(
-                "{}  {} {} {}\r\n",
-                branch(),
-                cursor,
-                outline,
-                text
-            ));
+            block.push_str(&format!("{}  {} {}\r\n", active_bar(), mark, text));
         }
         block.push_str(&format!(
             "{}  {}\r\n",
-            branch(),
+            active_bar(),
             dim("↑/↓ to navigate • Enter: confirm")
         ));
-        drawn = options.len() + 2;
+        block.push_str(&format!("{}\r\n", blue("└")));
+        drawn = options.len() + 3;
         print!("{block}");
         let _ = io::stdout().flush();
         match read_key() {
@@ -368,7 +429,12 @@ pub fn select(label: &str, options: &[String], default: usize) -> Result<usize> 
                 }
             }
             Some(Key::Enter) => break,
-            Some(Key::CtrlC) => bail!("cancelled"),
+            Some(Key::CtrlC) => {
+                clear_block(drawn);
+                drop(_cursor);
+                drop(raw);
+                return Err(cancelled(label));
+            }
             _ => {}
         }
     }
@@ -376,15 +442,19 @@ pub fn select(label: &str, options: &[String], default: usize) -> Result<usize> 
     drop(_cursor);
     drop(raw);
     let chosen = options.get(selected).cloned().unwrap_or_default();
-    println!("{} {}", diamond(), bold(label));
-    println!("{}  {}", branch(), green(chosen));
+    completed_block(label, &[green(chosen)]);
     Ok(selected)
 }
 
 pub fn confirm(label: &str, default: bool) -> Result<bool> {
     if !crate::ui::interactive() {
-        println!("{} {}", diamond(), bold(label));
-        println!("{}  {}", branch(), if default { "Yes" } else { "No" });
+        println!("{}  {}", green("◇"), bold(label));
+        println!(
+            "{}  {}",
+            bar(),
+            if default { green("Yes") } else { yellow("No") }
+        );
+        println!("{}", bar());
         return Ok(default);
     }
     let raw = RawTerminal::enter()?;
@@ -394,26 +464,27 @@ pub fn confirm(label: &str, default: bool) -> Result<bool> {
     loop {
         clear_block(drawn);
         let yes = if selected == 0 {
-            format!("{} {}", cyan_bold("Yes"), dim(" "))
+            format!("{} {}", blue("●"), bold("Yes"))
         } else {
-            format!("{} ", dim("Yes"))
+            format!("{} {}", dim("○"), dim("Yes"))
         };
         let no = if selected == 1 {
-            cyan_bold("No")
+            format!("{} {}", blue("●"), bold("No"))
         } else {
-            dim("No")
+            format!("{} {}", dim("○"), dim("No"))
         };
         let block = format!(
-            "{} {}\r\n{}  [ {} ]  [ {} ]\r\n{}  {}\r\n",
-            diamond(),
+            "{}  {}\r\n{}  {}   {}\r\n{}  {}\r\n{}\r\n",
+            blue("◆"),
             bold(label),
-            branch(),
+            active_bar(),
             yes,
             no,
-            branch(),
-            dim("←/→ to choose • Enter: confirm")
+            active_bar(),
+            dim("←/→ to choose • y/n • Enter: confirm"),
+            blue("└")
         );
-        drawn = 3;
+        drawn = 4;
         print!("{block}");
         let _ = io::stdout().flush();
         match read_key() {
@@ -430,7 +501,12 @@ pub fn confirm(label: &str, default: bool) -> Result<bool> {
                 break;
             }
             Some(Key::Enter) => break,
-            Some(Key::CtrlC) => bail!("cancelled"),
+            Some(Key::CtrlC) => {
+                clear_block(drawn);
+                drop(_cursor);
+                drop(raw);
+                return Err(cancelled(label));
+            }
             _ => {}
         }
     }
@@ -438,12 +514,7 @@ pub fn confirm(label: &str, default: bool) -> Result<bool> {
     drop(_cursor);
     drop(raw);
     let value = selected == 0;
-    println!("{} {}", diamond(), bold(label));
-    println!(
-        "{}  {}",
-        branch(),
-        if value { green("Yes") } else { yellow("No") }
-    );
+    completed_block(label, &[if value { green("Yes") } else { yellow("No") }]);
     Ok(value)
 }
 
@@ -453,12 +524,18 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
         selected[index] = *value;
     }
     if !crate::ui::interactive() {
-        println!("{} {}", diamond(), bold(label));
+        println!("{}  {}", green("◇"), bold(label));
+        let mut any = false;
         for (index, option) in options.iter().enumerate() {
             if selected[index] {
-                println!("{}  {}", branch(), green(format!("• {option}")));
+                any = true;
+                println!("{}  {}", bar(), green(format!("• {option}")));
             }
         }
+        if !any {
+            println!("{}  {}", bar(), dim("(none)"));
+        }
+        println!("{}", bar());
         return Ok(selected);
     }
     let raw = RawTerminal::enter()?;
@@ -468,10 +545,10 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
     loop {
         clear_block(drawn);
         let mut block = String::new();
-        block.push_str(&format!("{} {}\r\n", diamond(), bold(label)));
+        block.push_str(&format!("{}  {}\r\n", blue("◆"), bold(label)));
         for (index, option) in options.iter().enumerate() {
             let cursor = if index == current {
-                cyan("❯")
+                blue("❯")
             } else {
                 dim(" ")
             };
@@ -481,13 +558,13 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
                 dim("□")
             };
             let text = if selected[index] {
-                option.clone()
+                bold(option)
             } else {
                 dim(option)
             };
             block.push_str(&format!(
                 "{}  {} {} {}\r\n",
-                branch(),
+                active_bar(),
                 cursor,
                 box_mark,
                 text
@@ -495,10 +572,11 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
         }
         block.push_str(&format!(
             "{}  {}\r\n",
-            branch(),
+            active_bar(),
             dim("↑/↓ to navigate • Space: select • Enter: confirm")
         ));
-        drawn = options.len() + 2;
+        block.push_str(&format!("{}\r\n", blue("└")));
+        drawn = options.len() + 3;
         print!("{block}");
         let _ = io::stdout().flush();
         match read_key() {
@@ -514,43 +592,91 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
                 }
             }
             Some(Key::Enter) => break,
-            Some(Key::CtrlC) => bail!("cancelled"),
+            Some(Key::CtrlC) => {
+                clear_block(drawn);
+                drop(_cursor);
+                drop(raw);
+                return Err(cancelled(label));
+            }
             _ => {}
         }
     }
     clear_block(drawn);
     drop(_cursor);
     drop(raw);
-    println!("{} {}", diamond(), bold(label));
-    let any = selected.iter().any(|value| *value);
-    if !any {
-        println!("{}  {}", branch(), dim("(none)"));
-    } else {
-        for (index, option) in options.iter().enumerate() {
-            if selected[index] {
-                println!("{}  {}", branch(), green(format!("• {option}")));
-            }
+    let mut lines = Vec::new();
+    for (index, option) in options.iter().enumerate() {
+        if selected[index] {
+            lines.push(green(format!("• {option}")));
         }
     }
+    if lines.is_empty() {
+        lines.push(dim("(none)"));
+    }
+    completed_block(label, &lines);
     Ok(selected)
 }
 
 pub fn input(label: &str, default: &str) -> Result<String> {
     if !crate::ui::interactive() {
-        println!("{} {}", diamond(), bold(label));
-        println!("{}  {}", branch(), green(default));
+        println!("{}  {}", green("◇"), bold(label));
+        println!("{}  {}", bar(), green(default));
+        println!("{}", bar());
         return Ok(default.to_string());
     }
-    println!("{} {}", diamond(), bold(label));
-    if default.is_empty() {
-        print!("{}  ", branch());
-    } else {
-        print!("{}  [{}]: ", branch(), dim(default));
-    }
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    let value = line.trim();
-    let value = if value.is_empty() { default } else { value };
-    Ok(value.to_string())
+    let raw = RawTerminal::enter()?;
+    let _cursor = CursorGuard::hide();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut drawn = 0usize;
+    let value = loop {
+        let text = String::from_utf8_lossy(&bytes);
+        let shown = if text.is_empty() {
+            dim(default)
+        } else {
+            bold(text.as_ref())
+        };
+        clear_block(drawn);
+        let block = format!(
+            "{}  {}\r\n{}  {}\r\n{}  {}\r\n{}\r\n",
+            blue("◆"),
+            bold(label),
+            active_bar(),
+            shown,
+            active_bar(),
+            dim("Enter: confirm • Backspace: delete • Ctrl+C: cancel"),
+            blue("└")
+        );
+        drawn = 4;
+        print!("{block}");
+        let _ = io::stdout().flush();
+        match read_key() {
+            Some(Key::Enter) => {
+                let text = String::from_utf8_lossy(&bytes).trim().to_string();
+                break if text.is_empty() {
+                    default.to_string()
+                } else {
+                    text
+                };
+            }
+            Some(Key::Backspace) => {
+                if let Some(ch) = String::from_utf8_lossy(&bytes).chars().next_back() {
+                    let len = bytes.len();
+                    bytes.truncate(len.saturating_sub(ch.len_utf8()));
+                }
+            }
+            Some(Key::CtrlC) => {
+                clear_block(drawn);
+                drop(_cursor);
+                drop(raw);
+                return Err(cancelled(label));
+            }
+            Some(Key::Char(ch)) => bytes.extend_from_slice(ch.to_string().as_bytes()),
+            _ => {}
+        }
+    };
+    clear_block(drawn);
+    drop(_cursor);
+    drop(raw);
+    completed_block(label, &[green(&value)]);
+    Ok(value)
 }

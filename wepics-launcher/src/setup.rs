@@ -12,15 +12,30 @@ pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
     if !crate::ui::interactive() {
         anyhow::bail!("`wepics setup` is interactive; run it from a terminal");
     }
+    tui::intro("Wepics Setup", env!("CARGO_PKG_VERSION"));
+    let result = run_inner(cfg);
+    tui::outro();
+    match result {
+        Err(err) if tui::is_cancelled(&err) => Ok(()),
+        other => other,
+    }
+}
+
+fn run_inner(cfg: &mut LauncherConfig) -> Result<()> {
     let layout = Layout::new(cfg);
-    tui::header(
-        "Wepics setup",
-        Some(&format!("launcher: {}", layout.launcher_binary().display())),
+    tui::stage(
+        1,
+        2,
+        "Installation setup",
+        &[
+            "current installation is kept; only server configuration changes.",
+            &format!("directory: {}", layout.install_dir.display()),
+        ],
     );
     engine::print_status(cfg, &layout);
     println!();
     if !tui::confirm("Continue with setup?", false)? {
-        println!("Cancelled. Nothing was changed.");
+        tui::error("Cancelled. Nothing was changed.");
         return Ok(());
     }
 

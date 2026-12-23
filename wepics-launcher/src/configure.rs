@@ -59,7 +59,7 @@ pub struct ConfigureAnswers {
 
 fn show_choice(label: &str, value: &str) {
     tui::done(label);
-    println!("{}  {}", tui::branch(), tui::green(value));
+    println!("{}  {}", tui::bar(), tui::green(value));
 }
 
 pub fn detect_scope(cfg: &LauncherConfig) -> InstallScope {
@@ -270,9 +270,11 @@ pub fn prompt(
     scope: InstallScope,
     overrides: &ConfigureOverrides,
 ) -> Result<ConfigureAnswers> {
-    tui::header(
+    tui::stage(
+        2,
+        2,
         "Server configuration",
-        Some("engine, media/database, PATH, autostart, certificate and start options"),
+        &["engine, media/database, PATH, autostart, certificate and start options."],
     );
     let engine = choose_engine(cfg, overrides.engine)?;
     cfg.engine.mode = engine;
@@ -419,7 +421,7 @@ pub fn apply(
         }
         println!(
             "{}  Added {} to PATH.",
-            tui::branch(),
+            tui::bar(),
             layout.install_dir.display()
         );
     }
@@ -430,14 +432,14 @@ pub fn apply(
     match (scope, answers.autostart) {
         (InstallScope::System, true) => {
             platform::enable_system_autostart(launcher)?;
-            println!("{}  Installed system startup task/unit.", tui::branch());
+            println!("{}  Installed system startup task/unit.", tui::bar());
         }
         (InstallScope::System, false) => {
             let _ = platform::disable_system_autostart();
         }
         (InstallScope::User, true) => {
             platform::enable_autostart(launcher, answers.with_tray)?;
-            println!("{}  Installed login autostart.", tui::branch());
+            println!("{}  Installed login autostart.", tui::bar());
         }
         (InstallScope::User, false) => {
             let _ = platform::disable_autostart();
@@ -445,14 +447,15 @@ pub fn apply(
     }
 
     let saved = cfg.save_to(&layout.config_path)?;
-    println!("{}  Saved {}", tui::branch(), saved.display());
+    println!("{}  Saved {}", tui::bar(), saved.display());
 
     if answers.trust_cert {
         match cert::trust_certificate(&layout, scope == InstallScope::System) {
-            Ok(path) => println!("{}  Trusted {}", tui::branch(), path.display()),
-            Err(err) => ui::warn(format!(
-                "Could not add the certificate to the trust store: {err:#}"
-            )),
+            Ok(path) => println!("{}  Trusted {}", tui::bar(), path.display()),
+            Err(err) => tui::action_warning(
+                "Trust the local self-signed HTTPS certificate?",
+                &format!("Could not add the certificate to the trust store: {err:#}"),
+            ),
         }
     }
 

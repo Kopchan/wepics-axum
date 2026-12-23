@@ -30,13 +30,21 @@ pub struct GetOptions {
 /// Interactive bootstrap installer. Installation-specific stages are followed
 /// by the same shared server configuration wizard used by `wepics setup`.
 pub fn run(opts: &GetOptions) -> Result<()> {
-    tui::header(
-        "Wepics Server setup",
-        Some(concat!("version ", env!("CARGO_PKG_VERSION"))),
-    );
-    tui::header(
+    tui::intro("Wepics Get Installer", env!("CARGO_PKG_VERSION"));
+    let result = run_inner(opts);
+    tui::outro();
+    match result {
+        Err(err) if tui::is_cancelled(&err) => Ok(()),
+        other => other,
+    }
+}
+
+fn run_inner(opts: &GetOptions) -> Result<()> {
+    tui::stage(
+        1,
+        2,
         "Installation setup",
-        Some("scope, destination and existing installation"),
+        &["scope, destination and existing installation."],
     );
 
     let scope = choose_scope(opts.scope)?;
@@ -106,7 +114,7 @@ pub fn run(opts: &GetOptions) -> Result<()> {
                 return Ok(());
             }
             _ => {
-                println!("Cancelled. Nothing was changed.");
+                tui::error("Cancelled. Nothing was changed.");
                 return Ok(());
             }
         }
@@ -158,7 +166,7 @@ pub fn run(opts: &GetOptions) -> Result<()> {
             true,
         )?
     {
-        println!("Cancelled. Nothing was changed.");
+        tui::error("Cancelled. Nothing was changed.");
         return Ok(());
     }
 
@@ -194,7 +202,7 @@ pub fn run(opts: &GetOptions) -> Result<()> {
 fn choose_scope(requested: Option<InstallScope>) -> Result<InstallScope> {
     if let Some(scope) = requested {
         tui::done("Install for whom?");
-        println!("{}  {}", tui::branch(), tui::green(scope.label()));
+        println!("{}  {}", tui::bar(), tui::green(scope.label()));
         return Ok(scope);
     }
     if !crate::ui::interactive() {
@@ -282,11 +290,7 @@ fn choose_dir(requested: Option<PathBuf>, default: &std::path::Path) -> Result<P
     let dir = match requested {
         Some(dir) => {
             tui::done("Install directory");
-            println!(
-                "{}  {}",
-                tui::branch(),
-                tui::green(dir.display().to_string())
-            );
+            println!("{}  {}", tui::bar(), tui::green(dir.display().to_string()));
             dir
         }
         None => PathBuf::from(tui::input(
@@ -305,7 +309,7 @@ fn ensure_docker() -> Result<()> {
         return Ok(());
     }
 
-    crate::ui::warn("Docker was not found (or `docker compose` is not available).");
+    tui::warning("Docker was not found (or `docker compose` is not available).");
     #[cfg(windows)]
     if tui::confirm("Install Docker Desktop with winget now?", false)? {
         use std::process::{Command, Stdio};
@@ -326,7 +330,7 @@ fn ensure_docker() -> Result<()> {
             .status()
             .map_err(|err| anyhow::anyhow!("cannot run winget: {err}"))?;
         if !status.success() {
-            crate::ui::warn("winget did not complete successfully");
+            tui::warning("winget did not complete successfully");
         } else if install::docker_ready() {
             return Ok(());
         }
