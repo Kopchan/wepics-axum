@@ -136,9 +136,8 @@ pub fn outro() {
     println!("{}", dim("└"));
 }
 
-/// Distinct stage header with `i` in a small panel:
-/// `Stage 1/2: Installation setup ─────╮`
-pub fn stage(step: u8, total: u8, title: &str, lines: &[&str]) {
+/// Builds the stage header panel without printing it.
+pub fn stage_block(step: u8, total: u8, title: &str, lines: &[&str]) -> String {
     let plain_header = format!("Stage {step}/{total}: {title}");
     let max_body = lines
         .iter()
@@ -147,24 +146,39 @@ pub fn stage(step: u8, total: u8, title: &str, lines: &[&str]) {
         .unwrap_or(0);
     let width = (plain_header.chars().count() + 4).max(max_body + 6).max(52);
     let dashes = width.saturating_sub(plain_header.chars().count() + 1);
-    println!(
-        "Stage {}: {} {}{}",
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Stage {}: {} {}{}\r\n",
         gold(format!("{step}/{total}")),
         cyan_bold(title),
         dim("─".repeat(dashes)),
         dim("╮")
-    );
+    ));
     for line in lines {
         let pad = width.saturating_sub(3 + line.chars().count() + 1);
-        println!("{}  {}{} {}", dim("│"), line, " ".repeat(pad), dim("│"));
+        out.push_str(&format!(
+            "{}  {}{} {}\r\n",
+            dim("│"),
+            line,
+            " ".repeat(pad),
+            dim("│")
+        ));
     }
-    println!(
-        "{}{}{}",
+    out.push_str(&format!(
+        "{}{}{}\r\n",
         dim("├"),
         dim("─".repeat(width.saturating_sub(1))),
         dim("╯")
-    );
-    println!("{}", bar());
+    ));
+    out.push_str(&format!("{}\r\n", bar()));
+    out
+}
+
+/// Distinct stage header with `i` in a small panel:
+/// `Stage 1/2: Installation setup ─────╮`
+pub fn stage(step: u8, total: u8, title: &str, lines: &[&str]) {
+    print!("{}", stage_block(step, total, title, lines));
+    let _ = io::stdout().flush();
 }
 
 /// Completed standalone action or success line: green `◇`.
