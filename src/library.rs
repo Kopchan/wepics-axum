@@ -46,7 +46,7 @@ pub async fn album_dir(pool: &SqlitePool, config: &AppConfig, album_id: i64) -> 
     }
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT source_id, rel_path FROM album_sources \
-         WHERE album_id = ?1 ORDER BY position, id LIMIT 1",
+         WHERE album_id = ?1 AND deleted_at IS NULL ORDER BY position, id LIMIT 1",
     )
     .bind(album_id)
     .fetch_optional(pool)
@@ -58,7 +58,7 @@ pub async fn album_dir(pool: &SqlitePool, config: &AppConfig, album_id: i64) -> 
         Some(root) => root.join(&source_id),
         None => {
             let real = sqlx::query_scalar::<_, String>(
-                "SELECT real_path FROM media_sources WHERE id = ?1",
+                "SELECT real_path FROM media_sources WHERE id = ?1 AND deleted_at IS NULL",
             )
             .bind(&source_id)
             .fetch_optional(pool)
@@ -99,7 +99,8 @@ pub fn join_rel_path(parent: &str, name: &str) -> String {
 pub async fn album_source(pool: &SqlitePool, album_id: i64) -> Option<AlbumSource> {
     sqlx::query_as(
         "SELECT id, album_id, source_id, rel_path, mode, include_children, position, flat \
-         FROM album_sources WHERE album_id = ?1 ORDER BY position, id LIMIT 1",
+         FROM album_sources WHERE album_id = ?1 AND deleted_at IS NULL \
+         ORDER BY position, id LIMIT 1",
     )
     .bind(album_id)
     .fetch_optional(pool)
@@ -112,7 +113,8 @@ pub async fn album_source(pool: &SqlitePool, album_id: i64) -> Option<AlbumSourc
 pub async fn album_sources_for_album(pool: &SqlitePool, album_id: i64) -> Vec<AlbumSource> {
     sqlx::query_as(
         "SELECT id, album_id, source_id, rel_path, mode, include_children, position, flat \
-         FROM album_sources WHERE album_id = ?1 ORDER BY position, id",
+         FROM album_sources WHERE album_id = ?1 AND deleted_at IS NULL \
+         ORDER BY position, id",
     )
     .bind(album_id)
     .fetch_all(pool)
@@ -131,7 +133,7 @@ pub async fn source_dir(
         Some(root) => root.join(source_id),
         None => {
             let real = sqlx::query_scalar::<_, String>(
-                "SELECT real_path FROM media_sources WHERE id = ?1",
+                "SELECT real_path FROM media_sources WHERE id = ?1 AND deleted_at IS NULL",
             )
             .bind(source_id)
             .fetch_optional(pool)
@@ -161,7 +163,8 @@ pub async fn album_dirs(pool: &SqlitePool, config: &AppConfig, album_id: i64) ->
 pub async fn album_source_for_source(pool: &SqlitePool, source_id: &str) -> Option<AlbumSource> {
     sqlx::query_as(
         "SELECT id, album_id, source_id, rel_path, mode, include_children, position, flat \
-         FROM album_sources WHERE source_id = ?1 ORDER BY position, id LIMIT 1",
+         FROM album_sources WHERE source_id = ?1 AND deleted_at IS NULL \
+         ORDER BY position, id LIMIT 1",
     )
     .bind(source_id)
     .fetch_optional(pool)
@@ -176,16 +179,18 @@ pub async fn album_source_for_source(pool: &SqlitePool, source_id: &str) -> Opti
 /// the source's own `enabled` flag when there is no such ancestor). Virtual
 /// containers follow their parent's state.
 pub async fn album_active_map(pool: &SqlitePool) -> Result<HashMap<i64, bool>, sqlx::Error> {
-    let albums: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT id, parent_id FROM albums")
-        .fetch_all(pool)
-        .await?;
-    let sources: Vec<(String, bool)> = sqlx::query_as("SELECT id, enabled FROM media_sources")
-        .fetch_all(pool)
-        .await?;
+    let albums: Vec<(i64, Option<i64>)> =
+        sqlx::query_as("SELECT id, parent_id FROM albums WHERE deleted_at IS NULL")
+            .fetch_all(pool)
+            .await?;
+    let sources: Vec<(String, bool)> =
+        sqlx::query_as("SELECT id, enabled FROM media_sources WHERE deleted_at IS NULL")
+            .fetch_all(pool)
+            .await?;
     let source_enabled: HashMap<String, bool> = sources.into_iter().collect();
     let rows: Vec<AlbumSource> = sqlx::query_as(
         "SELECT id, album_id, source_id, rel_path, mode, include_children, position, flat \
-         FROM album_sources ORDER BY position, id",
+         FROM album_sources WHERE deleted_at IS NULL ORDER BY position, id",
     )
     .fetch_all(pool)
     .await?;
@@ -420,12 +425,15 @@ pub async fn initialize(state: &AppState) -> Result<(), Box<dyn Error>> {
 
     let root_id = find_root_album(&state.db).await?;
     let root_name = state.config.media.root_name.clone();
-    sqlx::query("UPDATE albums SET path_name = ?1, sort_name = ?2, hidden = 0 WHERE id = ?3")
-        .bind(&root_name)
-        .bind(natural_sort_key(&root_name))
-        .bind(root_id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE albums SET path_name = ?1, sort_name = ?2, hidden = 0, deleted_at = NULL \
+         WHERE id = ?3",
+    )
+    .bind(&root_name)
+    .bind(natural_sort_key(&root_name))
+    .bind(root_id)
+    .execute(&state.db)
+    .await?;
 
     let mut seeded_any = false;
     for source in &state.config.media.sources {
@@ -499,8 +507,9 @@ pub async fn reconcile_pool(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .await?;
     let albums: Vec<(i64, Option<String>, i64)> = sqlx::query_as(
         "SELECT a.id, a.indexed_at, \
-            (SELECT COUNT(*) FROM album_sources s WHERE s.album_id = a.id) \
-         FROM albums a",
+            (SELECT COUNT(*) FROM album_sources s \
+              WHERE s.album_id = a.id AND s.deleted_at IS NULL) \
+         FROM albums a WHERE a.deleted_at IS NULL",
     )
     .fetch_all(pool)
     .await?;
@@ -525,14 +534,20 @@ pub async fn reconcile_pool(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(&mut *tx)
             .await?;
         if !is_active {
-            sqlx::query("DELETE FROM media WHERE album_id = ?1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM duplica WHERE album_id = ?1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE media SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE duplica SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
             if indexed_at.is_none() {
                 sqlx::query("UPDATE albums SET indexed_at = ?1 WHERE id = ?2")
                     .bind(now)
@@ -550,7 +565,7 @@ pub async fn reconcile_pool(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 pub async fn enabled_sources(pool: &SqlitePool) -> Result<Vec<MediaSource>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, real_path, \"type\", enabled FROM media_sources \
-         WHERE enabled = 1 ORDER BY id",
+         WHERE enabled = 1 AND deleted_at IS NULL ORDER BY id",
     )
     .fetch_all(pool)
     .await

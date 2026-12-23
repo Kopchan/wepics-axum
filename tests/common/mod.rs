@@ -321,7 +321,8 @@ pub async fn wait_for_media_count(state: &AppState, album_path: &str, expected: 
     for _ in 0..300 {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM media m JOIN albums a ON a.id = m.album_id \
-             WHERE a.path = ?1 OR a.path LIKE ?2",
+             WHERE m.deleted_at IS NULL AND a.deleted_at IS NULL \
+               AND (a.path = ?1 OR a.path LIKE ?2)",
         )
         .bind(album_path)
         .bind(&prefix)

@@ -473,3 +473,251 @@ async fn flat_folder_indexes_nested_files_into_names_without_child_albums() {
     assert!(path.is_file(), "{}", path.display());
     assert!(path.starts_with(&sub));
 }
+
+#[tokio::test]
+async fn missing_media_is_soft_deleted_and_restored_with_relations() {
+    let dir = common::workspace_tempdir();
+    let pictures = dir.path().join("Pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("public")
+        .join("assets")
+        .join("icon");
+    let file = pictures.join("a.png");
+    std::fs::write(&file, std::fs::read(icon.join("app24.png")).unwrap()).unwrap();
+    let (dir, state) = library_state(
+        vec![MediaSourceConfig {
+            id: "pictures".to_string(),
+            path: pictures.clone(),
+            kind: "folder".to_string(),
+            enabled: true,
+            virtual_parent: String::new(),
+        }],
+        "Library",
+    )
+    .await;
+    let _ = dir;
+    let album_id: i64 = sqlx::query_scalar("SELECT id FROM albums WHERE path_name = 'Pictures'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let album: Album = sqlx::query_as(
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, \
+                order_level, access, hidden, title, description, indexed_at, sort_name, \
+                created_at, updated_at FROM albums WHERE id = ?1",
+    )
+    .bind(album_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: true,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures", 1).await;
+    let (media_id, media_hash): (i64, String) =
+        sqlx::query_as("SELECT id, hash FROM media WHERE album_id = ?1")
+            .bind(album_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    let app = app(state.clone());
+    let tag_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tags (name, category, state) VALUES ('keep', 'general', 'approved') \
+         RETURNING id",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO tag_targets (tag_id, media_id, scope) VALUES (?1, ?2, 'media')")
+        .bind(tag_id)
+        .bind(media_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    std::fs::remove_file(&file).unwrap();
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    set_indexed_at(&state, album_id, None).await;
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: false,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures", 0).await;
+    let deleted_at: Option<String> =
+        sqlx::query_scalar("SELECT deleted_at FROM media WHERE id = ?1")
+            .bind(media_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(deleted_at.is_some());
+    let tag_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tag_targets WHERE media_id = ?1")
+        .bind(media_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(tag_count, 1);
+    let (_, _, body) = send(&app, "/api/v1/album/root?mlimit=100&mnest=+").await;
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        !text.contains("a.png"),
+        "deleted media leaked into nested list: {text}"
+    );
+    let query = link(&state, "root", &media_hash);
+    let (status, _, _) = send(&app, &format!("/file/v1/root/{media_hash}?{query}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    std::fs::write(&file, std::fs::read(icon.join("app24.png")).unwrap()).unwrap();
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    set_indexed_at(&state, album_id, None).await;
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: false,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures", 1).await;
+    let restored: (i64, Option<String>) =
+        sqlx::query_as("SELECT id, deleted_at FROM media WHERE album_id = ?1")
+            .bind(album_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(restored.0, media_id);
+    assert!(restored.1.is_none());
+}
+
+#[tokio::test]
+async fn missing_album_folder_soft_deletes_subtree_and_revives_it() {
+    let dir = common::workspace_tempdir();
+    let pictures = dir.path().join("Pictures");
+    let sub = pictures.join("Sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("public")
+        .join("assets")
+        .join("icon");
+    let bytes = std::fs::read(icon.join("app24.png")).unwrap();
+    std::fs::write(sub.join("a.png"), &bytes).unwrap();
+    let (dir, state) = library_state(
+        vec![MediaSourceConfig {
+            id: "pictures".to_string(),
+            path: pictures.clone(),
+            kind: "folder".to_string(),
+            enabled: true,
+            virtual_parent: String::new(),
+        }],
+        "Library",
+    )
+    .await;
+    let _ = dir;
+    let album_id: i64 = sqlx::query_scalar("SELECT id FROM albums WHERE path_name = 'Pictures'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let album: Album = sqlx::query_as(
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, \
+                order_level, access, hidden, title, description, indexed_at, sort_name, \
+                created_at, updated_at FROM albums WHERE id = ?1",
+    )
+    .bind(album_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: true,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures/Sub", 1).await;
+    let sub_id: i64 = sqlx::query_scalar("SELECT id FROM albums WHERE path = 'Pictures/Sub'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+
+    std::fs::remove_dir_all(&sub).unwrap();
+    set_indexed_at(&state, album_id, None).await;
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: true,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures/Sub", 0).await;
+    let album_deleted: Option<String> =
+        sqlx::query_scalar("SELECT deleted_at FROM albums WHERE id = ?1")
+            .bind(sub_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(album_deleted.is_some());
+    let active_media: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE album_id = ?1 AND deleted_at IS NULL")
+            .bind(sub_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(active_media, 0);
+    let kept_media: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE album_id = ?1")
+        .bind(sub_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(kept_media, 1);
+    let app = app(state.clone());
+    let (_, _, body) = send(&app, "/api/v1/album/root?alimit=*&mlimit=*&mnest=+").await;
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        !text.contains("Pictures/Sub"),
+        "deleted album leaked: {text}"
+    );
+    assert!(
+        !text.contains("a.png"),
+        "deleted album media leaked: {text}"
+    );
+
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.png"), &bytes).unwrap();
+    set_indexed_at(&state, album_id, None).await;
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: true,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures/Sub", 1).await;
+    let revived: (i64, Option<String>) =
+        sqlx::query_as("SELECT id, deleted_at FROM albums WHERE path = 'Pictures/Sub'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(revived.0, sub_id);
+    assert!(revived.1.is_none());
+}

@@ -51,7 +51,7 @@ pub fn enabled_sources_blocking(layout: &Layout) -> Vec<ComposeSource> {
             return Vec::new();
         };
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, real_path FROM media_sources WHERE enabled = 1 ORDER BY id",
+            "SELECT id, real_path FROM media_sources WHERE enabled = 1 AND deleted_at IS NULL ORDER BY id",
         )
         .fetch_all(&pool)
         .await
@@ -168,7 +168,8 @@ impl Store {
         let root_id = self.root_id;
         let child_album: Option<i64> = self.block(async {
             sqlx::query_scalar(
-                "SELECT album_id FROM album_sources WHERE source_id = 'internal' \
+                "SELECT album_id FROM album_sources \
+                 WHERE source_id = 'internal' AND deleted_at IS NULL \
                  ORDER BY position, id LIMIT 1",
             )
             .fetch_optional(&self.pool)
@@ -180,7 +181,8 @@ impl Store {
             let root_binding: i64 = self.block(async {
                 sqlx::query_scalar(
                     "SELECT COUNT(*) FROM album_sources \
-                     WHERE album_id = ?1 AND source_id = 'internal'",
+                     WHERE album_id = ?1 AND source_id = 'internal' \
+                       AND deleted_at IS NULL",
                 )
                 .bind(root_id)
                 .fetch_one(&self.pool)
@@ -193,7 +195,7 @@ impl Store {
         self.block(async {
             sqlx::query(
                 "UPDATE album_sources SET position = -1 \
-                 WHERE album_id = ?1 AND source_id = 'internal'",
+                 WHERE album_id = ?1 AND source_id = 'internal' AND deleted_at IS NULL",
             )
             .bind(root_id)
             .execute(&self.pool)
@@ -204,10 +206,12 @@ impl Store {
 
     fn external_source_count(&self) -> Result<i64> {
         self.block(async {
-            let count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM media_sources WHERE id <> 'internal'")
-                    .fetch_one(&self.pool)
-                    .await?;
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM media_sources \
+                     WHERE id <> 'internal' AND deleted_at IS NULL",
+            )
+            .fetch_one(&self.pool)
+            .await?;
             Ok::<_, sqlx::Error>(count)
         })
         .map_err(Into::into)
@@ -217,7 +221,8 @@ impl Store {
         let text = path.to_string_lossy().to_string();
         self.block(async {
             let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM media_sources WHERE lower(real_path) = lower(?1)",
+                "SELECT COUNT(*) FROM media_sources \
+                 WHERE lower(real_path) = lower(?1) AND deleted_at IS NULL",
             )
             .bind(&text)
             .fetch_one(&self.pool)
@@ -233,11 +238,13 @@ impl Store {
             let albums = load_albums(&self.pool).await?;
             let by_id: HashMap<i64, &AlbumNode> = albums.iter().map(|a| (a.id, a)).collect();
             let subtree = subtree_ids(album_id, &albums);
-            let has_row: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM album_sources WHERE album_id = ?1")
-                    .bind(album_id)
-                    .fetch_one(&self.pool)
-                    .await?;
+            let has_row: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM album_sources \
+                     WHERE album_id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(album_id)
+            .fetch_one(&self.pool)
+            .await?;
             let mut tx = self.pool.begin().await?;
             if has_row > 0 {
                 let effective = by_id
@@ -245,11 +252,14 @@ impl Store {
                     .map(|album| album.effective)
                     .unwrap_or(false);
                 let mode = if effective { "off" } else { "on" };
-                sqlx::query("UPDATE album_sources SET mode = ?1 WHERE album_id = ?2")
-                    .bind(mode)
-                    .bind(album_id)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "UPDATE album_sources SET mode = ?1 \
+                     WHERE album_id = ?2 AND deleted_at IS NULL",
+                )
+                .bind(mode)
+                .bind(album_id)
+                .execute(&mut *tx)
+                .await?;
             } else {
                 let any_active = subtree.iter().any(|id| {
                     by_id
@@ -259,11 +269,14 @@ impl Store {
                 });
                 let mode = if any_active { "off" } else { "on" };
                 for id in &subtree {
-                    sqlx::query("UPDATE album_sources SET mode = ?1 WHERE album_id = ?2")
-                        .bind(mode)
-                        .bind(id)
-                        .execute(&mut *tx)
-                        .await?;
+                    sqlx::query(
+                        "UPDATE album_sources SET mode = ?1 \
+                         WHERE album_id = ?2 AND deleted_at IS NULL",
+                    )
+                    .bind(mode)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
                 }
             }
             reset_indexed(&mut tx, &subtree).await?;
@@ -377,7 +390,7 @@ impl Store {
             .bind(binding_id)
             .fetch_optional(&self.pool)
             .await?;
-            let Some((album_id, source_id, rel_path, current)) = row else {
+            let Some((album_id, _source_id, _rel_path, current)) = row else {
                 bail!("media source not found");
             };
             let new_flat = !current;
@@ -390,28 +403,35 @@ impl Store {
             if new_flat {
                 let albums = load_albums(&self.pool).await?;
                 let subtree = subtree_ids(album_id, &albums);
-                let prefix = if rel_path.is_empty() {
-                    String::new()
-                } else {
-                    format!("{rel_path}/")
-                };
                 for album in &albums {
                     if album.id == album_id || !subtree.contains(&album.id) {
                         continue;
                     }
-                    let belongs = !album.bindings.is_empty()
-                        && album.bindings.iter().all(|binding| {
-                            binding.source_id == source_id
-                                && (rel_path.is_empty()
-                                    || binding.rel_path == rel_path
-                                    || binding.rel_path.starts_with(&prefix))
-                        });
-                    if belongs {
-                        sqlx::query("DELETE FROM albums WHERE id = ?1")
-                            .bind(album.id)
-                            .execute(&mut *tx)
-                            .await?;
-                    }
+                    sqlx::query(
+                        "UPDATE albums \
+                         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
+                             indexed_at = NULL \
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                    )
+                    .bind(album.id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE media \
+                         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                         WHERE album_id = ?1 AND deleted_at IS NULL",
+                    )
+                    .bind(album.id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE duplica \
+                         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                         WHERE album_id = ?1 AND deleted_at IS NULL",
+                    )
+                    .bind(album.id)
+                    .execute(&mut *tx)
+                    .await?;
                 }
             }
             sqlx::query("UPDATE albums SET indexed_at = NULL WHERE id = ?1")
@@ -486,6 +506,9 @@ impl Store {
         path = normalize_path(&path)?;
         if self.has_source_path(&path)? {
             bail!("{} is already added as a media source", path.display());
+        }
+        if let Some(album_id) = self.revive_source(&path)? {
+            return Ok(album_id);
         }
         let display_name = path
             .file_name()
@@ -668,9 +691,9 @@ impl Store {
         })
     }
 
-    fn unlink_virtual_album(&mut self, album_id: i64) -> Result<()> {
-        if album_id == self.root_id {
-            bail!("the root album cannot be deleted");
+    fn unlink_album(&mut self, album_id: i64, binding_id: Option<i64>) -> Result<()> {
+        if album_id == self.root_id && binding_id.is_none() {
+            bail!("the root album cannot be unlinked");
         }
         self.block(async {
             let albums = load_albums(&self.pool).await?;
@@ -679,8 +702,108 @@ impl Store {
                 bail!("album not found");
             };
             if album.is_source_backed() {
-                bail!("only virtual folders can be unlinked");
+                let unlinked: Vec<&AlbumBinding> = match binding_id {
+                    Some(id) => album.bindings.iter().filter(|b| b.id == id).collect(),
+                    None => album.bindings.iter().collect(),
+                };
+                if unlinked.is_empty() {
+                    bail!("source not found");
+                }
+                let mut tx = self.pool.begin().await?;
+                let subtree = subtree_ids(album_id, &albums);
+                let mut affected: HashSet<i64> = HashSet::new();
+                for binding in &unlinked {
+                    sqlx::query(
+                        "UPDATE album_sources \
+                         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                    )
+                    .bind(binding.id)
+                    .execute(&mut *tx)
+                    .await?;
+                    let prefix = if binding.rel_path.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/", binding.rel_path)
+                    };
+                    for node in &albums {
+                        if node.id == album_id || !subtree.contains(&node.id) {
+                            continue;
+                        }
+                        let matches = node.bindings.iter().any(|candidate| {
+                            candidate.source_id == binding.source_id
+                                && (binding.rel_path.is_empty()
+                                    || candidate.rel_path == binding.rel_path
+                                    || candidate.rel_path.starts_with(&prefix))
+                        });
+                        if matches {
+                            affected.insert(node.id);
+                        }
+                    }
+                }
+                let remaining_on_album: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM album_sources \
+                     WHERE album_id = ?1 AND deleted_at IS NULL",
+                )
+                .bind(album_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if remaining_on_album == 0 {
+                    for id in &subtree {
+                        affected.insert(*id);
+                    }
+                }
+                for id in &affected {
+                    sqlx::query(
+                        "UPDATE album_sources \
+                         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                         WHERE album_id = ?1 AND deleted_at IS NULL",
+                    )
+                    .bind(*id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE albums \
+                         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
+                             indexed_at = NULL \
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                    )
+                    .bind(*id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE media \
+                         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                         WHERE album_id = ?1 AND deleted_at IS NULL",
+                    )
+                    .bind(*id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE duplica \
+                         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                         WHERE album_id = ?1 AND deleted_at IS NULL",
+                    )
+                    .bind(*id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(
+                    "UPDATE media_sources \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE deleted_at IS NULL AND NOT EXISTS ( \
+                         SELECT 1 FROM album_sources s \
+                          WHERE s.source_id = media_sources.id \
+                            AND s.deleted_at IS NULL \
+                     )",
+                )
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                reconcile(&self.pool).await?;
+                return Ok(());
             }
+
             let target_parent = album.parent_id.unwrap_or(self.root_id);
             let parent_path = by_id
                 .get(&target_parent)
@@ -768,18 +891,30 @@ impl Store {
                         .await?;
                 }
             }
-            sqlx::query("DELETE FROM media WHERE album_id = ?1")
-                .bind(album_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM duplica WHERE album_id = ?1")
-                .bind(album_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM albums WHERE id = ?1")
-                .bind(album_id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE media \
+                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(album_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE duplica \
+                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(album_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE albums \
+                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), indexed_at = NULL \
+                 WHERE id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(album_id)
+            .execute(&mut *tx)
+            .await?;
             for id in &subtree {
                 if *id != album_id {
                     sqlx::query("UPDATE albums SET indexed_at = NULL WHERE id = ?1")
@@ -791,6 +926,53 @@ impl Store {
             tx.commit().await?;
             reconcile(&self.pool).await?;
             Ok(())
+        })
+    }
+
+    fn revive_source(&self, path: &Path) -> Result<Option<i64>> {
+        let text = path.to_string_lossy().to_string();
+        let pool = self.pool.clone();
+        self.block(async move {
+            let source: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT id, deleted_at FROM media_sources \
+                 WHERE lower(real_path) = lower(?1) LIMIT 1",
+            )
+            .bind(&text)
+            .fetch_optional(&pool)
+            .await?;
+            let Some((source_id, deleted_at)) = source else {
+                return Ok(None);
+            };
+            if deleted_at.is_none() {
+                bail!("{} is already added as a media source", path.display());
+            }
+            let album_id: Option<i64> = sqlx::query_scalar(
+                "SELECT album_id FROM album_sources WHERE source_id = ?1 \
+                 ORDER BY position, id LIMIT 1",
+            )
+            .bind(&source_id)
+            .fetch_optional(&pool)
+            .await?;
+            let mut tx = pool.begin().await?;
+            sqlx::query("UPDATE media_sources SET deleted_at = NULL, enabled = 1 WHERE id = ?1")
+                .bind(&source_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE album_sources SET deleted_at = NULL WHERE source_id = ?1")
+                .bind(&source_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE albums SET deleted_at = NULL, indexed_at = NULL \
+                 WHERE id IN (SELECT album_id FROM album_sources WHERE source_id = ?1) \
+                   AND deleted_at IS NOT NULL",
+            )
+            .bind(&source_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            reconcile(&pool).await?;
+            Ok(album_id)
         })
     }
 
@@ -1131,18 +1313,30 @@ impl Store {
                     .execute(&mut *tx)
                     .await?;
             }
-            sqlx::query("DELETE FROM media WHERE album_id = ?1")
-                .bind(moving_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM duplica WHERE album_id = ?1")
-                .bind(moving_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM albums WHERE id = ?1")
-                .bind(moving_id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE media \
+                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(moving_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE duplica \
+                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(moving_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE albums \
+                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), indexed_at = NULL \
+                 WHERE id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(moving_id)
+            .execute(&mut *tx)
+            .await?;
             sqlx::query("UPDATE albums SET indexed_at = NULL WHERE id = ?1")
                 .bind(target_id)
                 .execute(&mut *tx)
@@ -1270,7 +1464,8 @@ async fn ensure_root(pool: &SqlitePool, root_name: &str) -> Result<i64> {
         }
     };
     sqlx::query(
-        "UPDATE albums SET path_name = ?1, sort_name = ?2, hidden = 0, path = '' WHERE id = ?3",
+        "UPDATE albums SET path_name = ?1, sort_name = ?2, hidden = 0, path = '', \
+         deleted_at = NULL WHERE id = ?3",
     )
     .bind(root_name)
     .bind(natural_sort_key(root_name))
@@ -1310,18 +1505,18 @@ async fn ensure_internal_source(pool: &SqlitePool, root_id: i64, media: &Path) -
 async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
     let rows: Vec<(i64, Option<i64>, String, String, i64, String)> = sqlx::query_as(
         "SELECT id, parent_id, path_name, path, order_level, sort_name \
-         FROM albums ORDER BY order_level, sort_name, id",
+         FROM albums WHERE deleted_at IS NULL ORDER BY order_level, sort_name, id",
     )
     .fetch_all(pool)
     .await?;
     let bindings: Vec<(i64, i64, String, String, String, bool, bool)> = sqlx::query_as(
         "SELECT id, album_id, source_id, rel_path, mode, include_children, flat \
-         FROM album_sources ORDER BY position, id",
+         FROM album_sources WHERE deleted_at IS NULL ORDER BY position, id",
     )
     .fetch_all(pool)
     .await?;
     let sources: Vec<(String, String, bool)> =
-        sqlx::query_as("SELECT id, real_path, enabled FROM media_sources")
+        sqlx::query_as("SELECT id, real_path, enabled FROM media_sources WHERE deleted_at IS NULL")
             .fetch_all(pool)
             .await?;
     let source_map: HashMap<String, (String, bool)> = sources
@@ -1590,9 +1785,10 @@ async fn import_directory_tree(
 /// Recomputes effective states: hides disabled albums and removes their media.
 async fn reconcile(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let albums = load_albums(pool).await?;
-    let root_id: Option<i64> = sqlx::query_scalar("SELECT id FROM albums WHERE hash = 'root'")
-        .fetch_optional(pool)
-        .await?;
+    let root_id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM albums WHERE hash = 'root' AND deleted_at IS NULL")
+            .fetch_optional(pool)
+            .await?;
     let mut tx = pool.begin().await?;
     for album in albums {
         if Some(album.id) == root_id {
@@ -1612,14 +1808,20 @@ async fn reconcile(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(&mut *tx)
             .await?;
         if !album.effective {
-            sqlx::query("DELETE FROM media WHERE album_id = ?1")
-                .bind(album.id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM duplica WHERE album_id = ?1")
-                .bind(album.id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE media SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(album.id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE duplica SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND deleted_at IS NULL",
+            )
+            .bind(album.id)
+            .execute(&mut *tx)
+            .await?;
             sqlx::query(
                 "UPDATE albums SET indexed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
                  WHERE id = ?1 AND indexed_at IS NULL",
@@ -3220,25 +3422,35 @@ fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<()> {
                     let Some(row) = rows.get(selected).cloned() else {
                         continue;
                     };
-                    if !row.is_album()
-                        || row.album.is_source_backed()
-                        || row.album.id == store.root_id()
-                    {
-                        state.message = "Only virtual folders can be unlinked".to_string();
+                    let binding_id = match row.kind {
+                        RowKind::Source { binding, .. } => Some(binding.id),
+                        RowKind::Album => None,
+                    };
+                    if row.is_album() && row.album.id == store.root_id() {
+                        state.message =
+                            "Select a source row to unlink it from the root".to_string();
                         continue;
                     }
-                    let label = format!(
-                        "Unlink virtual folder \"{}\"? Its albums move to the parent; files stay untouched.",
-                        row.album.path_name
-                    );
+                    let is_source = binding_id.is_some() || row.album.is_source_backed();
+                    let label = if is_source {
+                        format!(
+                            "Unlink source from \"{}\"? Rows and relations stay soft-deleted; files are untouched.",
+                            row.album.path_name
+                        )
+                    } else {
+                        format!(
+                            "Unlink virtual folder \"{}\"? Its albums move to the parent; files stay untouched.",
+                            row.album.path_name
+                        )
+                    };
                     if let Some(true) = prompt_confirm(&raw, &label, true)? {
                         let parent_id = row.album.parent_id.unwrap_or(store.root_id());
                         let name = row.album.path_name.clone();
-                        match store.unlink_virtual_album(row.album.id) {
+                        match store.unlink_album(row.album.id, binding_id) {
                             Ok(()) => {
                                 state.selected = RowKey::Album(parent_id);
                                 state.dirty = true;
-                                state.message = format!("Unlinked virtual folder {name}");
+                                state.message = format!("Unlinked {name}");
                             }
                             Err(err) => state.message = format!("error: {err:#}"),
                         }
@@ -3380,7 +3592,7 @@ mod tests {
         assert_eq!(renamed, "Alpha renamed");
         let virtual_album = store.create_album(root, "Virtual").unwrap();
         store.create_album(root, "Temp").unwrap();
-        store.unlink_virtual_album(virtual_album).unwrap();
+        store.unlink_album(virtual_album, None).unwrap();
         let albums = store.albums().unwrap();
         assert!(albums.iter().all(|a| a.id != virtual_album));
         assert!(albums.iter().any(|a| a.path_name == "Temp"));
@@ -3628,6 +3840,45 @@ mod tests {
     }
 
     #[test]
+    fn unlink_source_is_soft_and_readding_the_folder_revives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pictures = dir.path().join("Pictures");
+        fs::create_dir_all(pictures.join("Sub")).unwrap();
+        fs::write(pictures.join("photo.jpg"), b"image").unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        cfg.native.media = dir.path().join("media");
+        let mut store = Store::open(&cfg).unwrap();
+        let root = store.root_id();
+        let pictures_album = store.add_source(root, &pictures).unwrap();
+        store.unlink_album(pictures_album, None).unwrap();
+        let albums = store.albums().unwrap();
+        assert!(albums.iter().all(|album| album.id != pictures_album));
+        let deleted: Option<String> = store
+            .block(async {
+                sqlx::query_scalar("SELECT deleted_at FROM albums WHERE id = ?1")
+                    .bind(pictures_album)
+                    .fetch_one(&store.pool)
+                    .await
+            })
+            .unwrap();
+        assert!(deleted.is_some());
+        let source_deleted: Option<String> = store
+            .block(async {
+                sqlx::query_scalar("SELECT deleted_at FROM media_sources WHERE id = 'pictures'")
+                    .fetch_one(&store.pool)
+                    .await
+            })
+            .unwrap();
+        assert!(source_deleted.is_some());
+        let revived = store.add_source(root, &pictures).unwrap();
+        assert_eq!(revived, pictures_album);
+        let albums = store.albums().unwrap();
+        assert!(albums.iter().any(|album| album.id == pictures_album));
+        assert!(pictures.join("photo.jpg").is_file());
+    }
+
+    #[test]
     fn unlink_virtual_folder_moves_children_to_parent_and_keeps_files() {
         let dir = tempfile::tempdir().unwrap();
         let pictures = dir.path().join("Pictures");
@@ -3641,7 +3892,7 @@ mod tests {
         let pictures_album = store.add_source(root, &pictures).unwrap();
         let parent = store.create_album(root, "Collection").unwrap();
         store.move_album(pictures_album, parent).unwrap();
-        store.unlink_virtual_album(parent).unwrap();
+        store.unlink_album(parent, None).unwrap();
         let albums = store.albums().unwrap();
         assert!(albums.iter().all(|album| album.id != parent));
         let moved = albums

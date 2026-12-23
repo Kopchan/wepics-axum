@@ -68,7 +68,7 @@ pub async fn load(
         let roots: Vec<i64> = sqlx::query_scalar(
             "SELECT album_id FROM tag_targets WHERE scope = 'subtree' AND tag_id IN (\
                  SELECT value FROM json_each(?1)\
-             )",
+             ) AND album_id IN (SELECT id FROM albums WHERE deleted_at IS NULL)",
         )
         .bind(serde_json::to_string(&tag_ids).unwrap_or_else(|_| "[]".into()))
         .fetch_all(pool)
@@ -114,7 +114,8 @@ async fn album_descendants(pool: &SqlitePool, root: i64) -> Result<Vec<i64>, App
         "WITH RECURSIVE tree(id) AS ( \
              SELECT ?1 \
              UNION \
-             SELECT albums.id FROM albums JOIN tree ON albums.parent_id = tree.id \
+             SELECT albums.id FROM albums JOIN tree \
+               ON albums.parent_id = tree.id AND albums.deleted_at IS NULL \
          ) SELECT id FROM tree",
     )
     .bind(root)

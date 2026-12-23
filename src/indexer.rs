@@ -21,7 +21,7 @@ use crate::config::{AppConfig, LibraryMode};
 use crate::helpers::hashes;
 use crate::hubs::indexer::{IndexEvent, IndexHub, IndexPhase};
 use crate::library;
-use crate::models::{Album, MediaType, natural_sort_key};
+use crate::models::{Album, MediaType, ROOT_ALBUM_HASH, natural_sort_key};
 use crate::state::{AppState, is_safe_segment};
 
 /// How many media rows are written per transaction.
@@ -54,7 +54,8 @@ ON CONFLICT(album_id, name) DO UPDATE SET
     size = excluded.size,
     date = excluded.date,
     sort_name = excluded.sort_name,
-    hash_version = excluded.hash_version
+    hash_version = excluded.hash_version,
+    deleted_at = NULL
 RETURNING id
 "#;
 
@@ -63,9 +64,11 @@ INSERT INTO duplica (name, media_id, album_id, data)
 VALUES (?1, ?2, ?3, ?4)
 ON CONFLICT(album_id, name) DO UPDATE SET
     media_id = excluded.media_id,
-    data = excluded.data
+    data = excluded.data,
+    deleted_at = NULL
 WHERE duplica.media_id <> excluded.media_id
    OR duplica.data <> excluded.data
+   OR duplica.deleted_at IS NOT NULL
 "#;
 
 const ALBUM_SELECT: &str = "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, \
@@ -340,6 +343,26 @@ async fn sync_one(
         source_dirs.push((None, dir));
     }
 
+    let mut existing_source_dirs = Vec::with_capacity(source_dirs.len());
+    for (source, dir) in source_dirs {
+        if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
+            existing_source_dirs.push((source, dir));
+        }
+    }
+    source_dirs = existing_source_dirs;
+    if source_dirs.is_empty() {
+        if album.hash != ROOT_ALBUM_HASH {
+            let removed = soft_delete_album_tree(state, album.id).await?;
+            if removed > 0 {
+                progress.mark_changed();
+            }
+            return Ok(AlbumSyncStats {
+                children: Vec::new(),
+            });
+        }
+        return Err(format!("album `{}` has an unsafe path", album.hash).into());
+    }
+
     // Per-album counters start over with every folder, so a client viewing a
     // descendant of a nested job sees that album's own bar, not the job total.
     progress.album_files_done = 0;
@@ -583,25 +606,32 @@ async fn sync_one(
 
         for row in &existing {
             if !observed.contains(row.name.as_str()) {
-                let removed = sqlx::query("DELETE FROM media WHERE id = ?1")
-                    .bind(row.id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| step(&format!("delete `{}`", row.name), err))?;
+                let removed = sqlx::query(
+                    "UPDATE media \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE id = ?1 AND deleted_at IS NULL",
+                )
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| step(&format!("soft-delete `{}`", row.name), err))?;
                 deleted |= removed.rows_affected() > 0;
             }
         }
 
-        // Copies whose files disappeared. Removing their owner above already
-        // cascades the rows that referenced it.
+        // Copies whose files disappeared. Their rows stay for relations too.
         for row in &existing_dups {
             if !observed.contains(row.name.as_str()) {
-                let removed = sqlx::query("DELETE FROM duplica WHERE album_id = ?1 AND name = ?2")
-                    .bind(album.id)
-                    .bind(&row.name)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| step(&format!("delete duplicate `{}`", row.name), err))?;
+                let removed = sqlx::query(
+                    "UPDATE duplica \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE album_id = ?1 AND name = ?2 AND deleted_at IS NULL",
+                )
+                .bind(album.id)
+                .bind(&row.name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| step(&format!("soft-delete duplicate `{}`", row.name), err))?;
                 deleted |= removed.rows_affected() > 0;
             }
         }
@@ -614,17 +644,63 @@ async fn sync_one(
                 .as_ref()
                 .map(|src| library::join_rel_path(&src.rel_path, &child.name));
             if let (Some(src), Some(rel_path)) = (child_source, &rel_path) {
-                // A physically nested folder may have been moved elsewhere in
-                // the virtual tree. Its real folder is already bound there, so
-                // do not recreate a second virtual copy under this parent.
-                let already_bound: Option<i64> =
-                    sqlx::query_scalar("SELECT album_id FROM album_sources WHERE source_id = ?1 AND rel_path = ?2 LIMIT 1")
-                        .bind(&src.source_id)
-                        .bind(rel_path)
-                        .fetch_optional(&mut *tx)
-                        .await
-                        .map_err(|err| step("check child source binding", err))?;
-                if already_bound.is_some() {
+                let binding: Option<(i64, Option<String>)> = sqlx::query_as(
+                    "SELECT album_id, deleted_at FROM album_sources \
+                     WHERE source_id = ?1 AND rel_path = ?2 LIMIT 1",
+                )
+                .bind(&src.source_id)
+                .bind(rel_path)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| step("check child source binding", err))?;
+                if let Some((bound_album_id, binding_deleted)) = binding {
+                    if binding_deleted.is_some() {
+                        // Explicitly unlinked folders stay unlinked.
+                        continue;
+                    }
+                    let bound_deleted: Option<String> =
+                        sqlx::query_scalar("SELECT deleted_at FROM albums WHERE id = ?1")
+                            .bind(bound_album_id)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(|err| step("check child album state", err))?
+                            .flatten();
+                    if bound_deleted.is_none() {
+                        // An active album already owns this physical folder
+                        // (for example it was moved elsewhere in the tree).
+                        continue;
+                    }
+                    // The folder returned: revive the soft-deleted album in
+                    // place instead of creating a duplicate.
+                    let max_order: Option<i64> = sqlx::query_scalar(
+                        "SELECT MAX(order_level) FROM albums WHERE parent_id = ?1",
+                    )
+                    .bind(album.id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|err| step("read child order", err))?;
+                    sqlx::query(
+                        "UPDATE albums \
+                         SET parent_id = ?1, path = ?2, path_name = ?3, sort_name = ?4, \
+                             order_level = ?5 WHERE id = ?6",
+                    )
+                    .bind(album.id)
+                    .bind(&child.path)
+                    .bind(&child.name)
+                    .bind(natural_sort_key(&child.name))
+                    .bind(max_order.unwrap_or(0) + 10)
+                    .bind(bound_album_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| step(&format!("revive child album `{}`", child.name), err))?;
+                    sqlx::query(
+                        "UPDATE albums SET deleted_at = NULL, indexed_at = NULL WHERE id = ?1",
+                    )
+                    .bind(bound_album_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| step(&format!("unhide child album `{}`", child.name), err))?;
+                    deleted = true;
                     continue;
                 }
             }
@@ -674,12 +750,98 @@ async fn sync_one(
             }
         }
 
-        let children: Vec<i64> =
-            sqlx::query_scalar("SELECT id FROM albums WHERE parent_id = ?1 ORDER BY sort_name, id")
-                .bind(album.id)
+        // Folders that disappeared become soft-deleted together with their
+        // subtree and media. Virtual albums are left alone.
+        let observed_paths: HashSet<String> =
+            dirs.iter().map(|(child, _)| child.path.clone()).collect();
+        let existing_children: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, path FROM albums WHERE parent_id = ?1 AND deleted_at IS NULL",
+        )
+        .bind(album.id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| step("select existing child albums", err))?;
+        for (child_id, child_path) in existing_children {
+            if observed_paths.contains(&child_path) {
+                continue;
+            }
+            if library_mode {
+                let child_bindings: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT source_id, rel_path FROM album_sources \
+                     WHERE album_id = ?1 AND deleted_at IS NULL",
+                )
+                .bind(child_id)
                 .fetch_all(&mut *tx)
                 .await
-                .map_err(|err| step("select child albums", err))?;
+                .map_err(|err| step("select child bindings", err))?;
+                let managed = child_bindings.iter().any(|(source_id, rel_path)| {
+                    source_infos.iter().any(|parent_binding| {
+                        let parent_prefix = if parent_binding.rel_path.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}/", parent_binding.rel_path)
+                        };
+                        parent_binding.source_id == *source_id
+                            && (parent_binding.rel_path.is_empty()
+                                || *rel_path == parent_binding.rel_path
+                                || rel_path.starts_with(&parent_prefix))
+                    })
+                });
+                if !managed {
+                    continue;
+                }
+            }
+            let ids: Vec<i64> = sqlx::query_scalar(
+                "WITH RECURSIVE tree(id) AS ( \
+                     SELECT ?1 \
+                     UNION ALL \
+                     SELECT albums.id FROM albums JOIN tree ON albums.parent_id = tree.id \
+                 ) SELECT id FROM tree",
+            )
+            .bind(child_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|err| step("select missing child subtree", err))?;
+            for id in ids {
+                sqlx::query(
+                    "UPDATE albums \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE id = ?1 AND deleted_at IS NULL",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| step("soft-delete child album", err))?;
+                sqlx::query(
+                    "UPDATE media \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE album_id = ?1 AND deleted_at IS NULL",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| step("soft-delete child media", err))?;
+                sqlx::query(
+                    "UPDATE duplica \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE album_id = ?1 AND deleted_at IS NULL",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| step("soft-delete child duplicates", err))?;
+            }
+            deleted = true;
+        }
+
+        let children: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM albums \
+             WHERE parent_id = ?1 AND deleted_at IS NULL ORDER BY sort_name, id",
+        )
+        .bind(album.id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|err| step("select child albums", err))?;
 
         sqlx::query("UPDATE albums SET indexed_at = ?1 WHERE id = ?2")
             .bind(Utc::now())
@@ -705,6 +867,64 @@ async fn sync_one(
     Ok(AlbumSyncStats { children })
 }
 
+/// Soft-deletes an album, its descendants and all of their media/duplicates.
+/// Rows keep their ids and relations; files on disk are untouched.
+async fn soft_delete_album_tree(state: &AppState, album_id: i64) -> IndexResult<u64> {
+    let _write_guard = state.lock_writes().await;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|err| step("begin album soft delete", err))?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "WITH RECURSIVE tree(id) AS ( \
+             SELECT ?1 \
+             UNION ALL \
+             SELECT albums.id FROM albums JOIN tree ON albums.parent_id = tree.id \
+         ) SELECT id FROM tree",
+    )
+    .bind(album_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|err| step("select album subtree", err))?;
+    let mut removed = 0_u64;
+    for id in ids {
+        removed += sqlx::query(
+            "UPDATE albums \
+             SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), indexed_at = NULL \
+             WHERE id = ?1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| step("soft-delete album", err))?
+        .rows_affected();
+        removed += sqlx::query(
+            "UPDATE media \
+             SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE album_id = ?1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| step("soft-delete album media", err))?
+        .rows_affected();
+        sqlx::query(
+            "UPDATE duplica \
+             SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE album_id = ?1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| step("soft-delete album duplicates", err))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|err| step("commit album soft delete", err))?;
+    Ok(removed)
+}
+
 async fn clear_album_media(
     state: &AppState,
     album_id: i64,
@@ -716,17 +936,25 @@ async fn clear_album_media(
         .begin()
         .await
         .map_err(|err| step("begin clear album", err))?;
-    let removed = sqlx::query("DELETE FROM media WHERE album_id = ?1")
-        .bind(album_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| step("clear album media", err))?
-        .rows_affected();
-    sqlx::query("DELETE FROM duplica WHERE album_id = ?1")
-        .bind(album_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| step("clear album duplicates", err))?;
+    let removed = sqlx::query(
+        "UPDATE media \
+         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE album_id = ?1 AND deleted_at IS NULL",
+    )
+    .bind(album_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| step("clear album media", err))?
+    .rows_affected();
+    sqlx::query(
+        "UPDATE duplica \
+         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE album_id = ?1 AND deleted_at IS NULL",
+    )
+    .bind(album_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|err| step("clear album duplicates", err))?;
     sqlx::query("UPDATE albums SET indexed_at = ?1 WHERE id = ?2")
         .bind(Utc::now())
         .bind(album_id)
@@ -773,17 +1001,31 @@ async fn write_scanned_batch(
                 let already_stored =
                     matches!(file.known_row, Some(KnownRow::Duplica(id)) if id == owner_id);
                 if already_stored {
+                    let restored = sqlx::query(
+                        "UPDATE duplica SET deleted_at = NULL \
+                         WHERE album_id = ?1 AND name = ?2 AND deleted_at IS NOT NULL",
+                    )
+                    .bind(album.id)
+                    .bind(&file.name)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| step(&format!("restore duplicate `{}`", file.name), err))?;
+                    written |= restored.rows_affected() > 0;
                     continue;
                 }
 
                 // The name may currently belong to a media row (for example the
                 // file used to hold different content); it becomes a copy now.
-                sqlx::query("DELETE FROM media WHERE album_id = ?1 AND name = ?2")
-                    .bind(album.id)
-                    .bind(&file.name)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| step(&format!("delete stale media `{}`", file.name), err))?;
+                sqlx::query(
+                    "UPDATE media \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE album_id = ?1 AND name = ?2 AND deleted_at IS NULL",
+                )
+                .bind(album.id)
+                .bind(&file.name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| step(&format!("soft-delete stale media `{}`", file.name), err))?;
 
                 let data = serde_json::to_string(&DuplicaData::from(file))
                     .map_err(|err| step(&format!("serialize duplicate `{}`", file.name), err))?;
@@ -809,36 +1051,48 @@ async fn write_scanned_batch(
             // The row already holds exactly this content; just remember its id.
             None => {
                 if let Some(KnownRow::Media(id)) = file.known_row {
+                    let restored = sqlx::query(
+                        "UPDATE media SET deleted_at = NULL \
+                         WHERE id = ?1 AND deleted_at IS NOT NULL",
+                    )
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| step(&format!("restore media `{}`", file.name), err))?;
+                    written |= restored.rows_affected() > 0;
                     hash_owner.insert(file.hash.clone(), id);
                     continue;
                 }
 
                 // First file with this content in the album: it owns the hash.
-                sqlx::query("DELETE FROM duplica WHERE album_id = ?1 AND name = ?2")
-                    .bind(album.id)
-                    .bind(&file.name)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| step(&format!("delete duplicate `{}`", file.name), err))?;
+                sqlx::query(
+                    "UPDATE duplica \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE album_id = ?1 AND name = ?2 AND deleted_at IS NULL",
+                )
+                .bind(album.id)
+                .bind(&file.name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| step(&format!("soft-delete duplicate `{}`", file.name), err))?;
                 // Another row may already hold this content under a different
-                // name (for example the previous owner disappeared); only one
-                // `media` row per hash is allowed.
-                sqlx::query("DELETE FROM media WHERE album_id = ?1 AND hash = ?2 AND name <> ?3")
-                    .bind(album.id)
-                    .bind(&file.hash)
-                    .bind(&file.name)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| {
-                        step(&format!("delete duplicate owner of `{}`", file.name), err)
-                    })?;
-                sqlx::query("DELETE FROM media WHERE album_id = ?1 AND name = ?2 AND hash <> ?3")
-                    .bind(album.id)
-                    .bind(&file.name)
-                    .bind(&file.hash)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| step(&format!("delete old content of `{}`", file.name), err))?;
+                // name; soft-delete it so its relations are kept.
+                sqlx::query(
+                    "UPDATE media \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE album_id = ?1 AND hash = ?2 AND name <> ?3 AND deleted_at IS NULL",
+                )
+                .bind(album.id)
+                .bind(&file.hash)
+                .bind(&file.name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| {
+                    step(
+                        &format!("soft-delete duplicate owner of `{}`", file.name),
+                        err,
+                    )
+                })?;
 
                 let id: i64 = sqlx::query_scalar(UPSERT_MEDIA)
                     .bind(&file.name)

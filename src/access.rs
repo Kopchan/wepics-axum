@@ -28,7 +28,7 @@ pub async fn effective_access(
 
     let chain = sqlx::query_as::<_, (i64, AlbumAccess, i64)>(
         "WITH RECURSIVE chain(id, parent_id, access, depth) AS ( \
-             SELECT id, parent_id, access, 0 FROM albums WHERE id = ?1 \
+             SELECT id, parent_id, access, 0 FROM albums WHERE id = ?1 AND deleted_at IS NULL \
              UNION ALL \
              SELECT albums.id, albums.parent_id, albums.access, chain.depth + 1 \
              FROM albums JOIN chain ON albums.id = chain.parent_id \
@@ -71,9 +71,11 @@ pub async fn can_view_album(
 ///
 /// Hidden albums and their descendants are excluded, except for admins.
 pub async fn visible_album_ids(pool: &SqlitePool, viewer: &Viewer) -> Result<Vec<i64>, AppError> {
-    let albums = sqlx::query_as::<_, AlbumRow>("SELECT id, parent_id, access, hidden FROM albums")
-        .fetch_all(pool)
-        .await?;
+    let albums = sqlx::query_as::<_, AlbumRow>(
+        "SELECT id, parent_id, access, hidden FROM albums WHERE deleted_at IS NULL",
+    )
+    .fetch_all(pool)
+    .await?;
 
     let mut by_id: HashMap<i64, AlbumRow> = albums.into_iter().map(|row| (row.id, row)).collect();
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();

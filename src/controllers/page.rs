@@ -79,17 +79,19 @@ async fn render_bot_page(
 
     let image: Option<(String, i64, i64)> = sqlx::query_as(
         "SELECT hash, width, height FROM media \
-         WHERE album_id = ?1 AND \"type\" IN ('image', 'vector', 'animated') \
+         WHERE album_id = ?1 AND deleted_at IS NULL \
+           AND \"type\" IN ('image', 'vector', 'animated') \
          ORDER BY date IS NULL, date, id LIMIT 1",
     )
     .bind(album.id)
     .fetch_optional(&state.db)
     .await?;
 
-    let media_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE album_id = ?1")
-        .bind(album.id)
-        .fetch_one(&state.db)
-        .await?;
+    let media_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM media WHERE album_id = ?1 AND deleted_at IS NULL")
+            .bind(album.id)
+            .fetch_one(&state.db)
+            .await?;
 
     let title = if is_root {
         SITE_NAME.to_string()

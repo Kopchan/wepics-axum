@@ -647,10 +647,11 @@ pub async fn resolve_exclude(pool: &SqlitePool, raw: Option<&str>) -> Result<Vec
 
     let mut roots = Vec::new();
     for hash in &hashes {
-        let id: Option<i64> = sqlx::query_scalar("SELECT id FROM albums WHERE hash = ?1")
-            .bind(hash)
-            .fetch_optional(pool)
-            .await?;
+        let id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM albums WHERE hash = ?1 AND deleted_at IS NULL")
+                .bind(hash)
+                .fetch_optional(pool)
+                .await?;
         match id {
             Some(id) => roots.push(id),
             None => {
@@ -671,7 +672,8 @@ pub async fn resolve_exclude(pool: &SqlitePool, raw: Option<&str>) -> Result<Vec
         builder.push_bind(*id);
     }
     builder.push(
-        ") UNION SELECT albums.id FROM albums JOIN tree ON albums.parent_id = tree.id) \
+        ") UNION SELECT albums.id FROM albums JOIN tree \
+         ON albums.parent_id = tree.id AND albums.deleted_at IS NULL) \
          SELECT id FROM tree",
     );
 
@@ -680,6 +682,7 @@ pub async fn resolve_exclude(pool: &SqlitePool, raw: Option<&str>) -> Result<Vec
 
 /// Appends `AND (...)` clauses for every parsed filter.
 pub fn push_media_filters(builder: &mut QueryBuilder<Sqlite>, filters: &[MediaFilter]) {
+    builder.push(" AND media.deleted_at IS NULL");
     for filter in filters {
         builder.push(" AND (");
         push_condition(builder, filter);

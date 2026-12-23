@@ -27,7 +27,8 @@ pub const MEDIA_COLUMNS: &str = "media.name, media.hash, media.\"type\", media.w
      albums.alias AS album_alias, albums.rating_level AS album_rating_level";
 
 /// FROM clause matching [`MEDIA_COLUMNS`].
-pub const MEDIA_FROM: &str = " FROM media JOIN albums ON albums.id = media.album_id";
+pub const MEDIA_FROM: &str =
+    " FROM media JOIN albums ON albums.id = media.album_id AND albums.deleted_at IS NULL";
 
 /// Qualified album columns, matching the [`Album`] fields. Used by queries that
 /// join `albums` with `album_stats`.
@@ -914,7 +915,7 @@ pub async fn load_album_stats_map(
              SELECT id, id FROM wanted \
              UNION \
              SELECT closure.root_id, albums.id FROM albums JOIN closure \
-               ON albums.parent_id = closure.id\
+               ON albums.parent_id = closure.id AND albums.deleted_at IS NULL\
          ) ",
     );
     builder.push(
@@ -1164,7 +1165,7 @@ pub async fn load_content_sort_map(
         seed: None,
     };
     push_media_order_exprs(&mut builder, std::slice::from_ref(&media_sort));
-    builder.push(") AS rn FROM media WHERE media.album_id IN (");
+    builder.push(") AS rn FROM media WHERE media.deleted_at IS NULL AND media.album_id IN (");
     push_id_list(&mut builder, album_ids);
     builder.push(")) WHERE rn = 1 AND sort_value IS NOT NULL");
 
@@ -1206,10 +1207,10 @@ pub fn push_album_order_exprs(builder: &mut QueryBuilder<Sqlite>, sorts: &[Album
                 Some(field) => {
                     // First media of the album in the requested direction; its
                     // value becomes the album key.
-                    builder
-                        .push("(SELECT ")
-                        .push(media_value_sql(field))
-                        .push(" FROM media WHERE media.album_id = albums.id ORDER BY ");
+                    builder.push("(SELECT ").push(media_value_sql(field)).push(
+                        " FROM media WHERE media.deleted_at IS NULL \
+                             AND media.album_id = albums.id ORDER BY ",
+                    );
                     let media_sort = MediaSort {
                         field,
                         descending: sort.descending,
@@ -1222,7 +1223,7 @@ pub fn push_album_order_exprs(builder: &mut QueryBuilder<Sqlite>, sorts: &[Album
                     builder
                         .push(
                             "COALESCE((SELECT m.sort_name FROM media m \
-                             WHERE m.album_id = albums.id \
+                             WHERE m.deleted_at IS NULL AND m.album_id = albums.id \
                              ORDER BY m.sort_name LIMIT 1), albums.sort_name)",
                         )
                         .push(direction);
@@ -1361,8 +1362,10 @@ pub async fn count_media(
             .push("WITH RECURSIVE tree(id) AS (SELECT ")
             .push_bind(album_id)
             .push(
-                " UNION SELECT albums.id FROM albums JOIN tree ON albums.parent_id = tree.id) \
-                 SELECT COUNT(*) FROM media WHERE media.album_id IN (SELECT id FROM tree)",
+                " UNION SELECT albums.id FROM albums JOIN tree \
+                   ON albums.parent_id = tree.id AND albums.deleted_at IS NULL) \
+                 SELECT COUNT(*) FROM media WHERE media.deleted_at IS NULL \
+                   AND media.album_id IN (SELECT id FROM tree)",
             );
     } else {
         builder
@@ -1390,7 +1393,10 @@ pub async fn load_media_items(
         builder
             .push("WITH RECURSIVE tree(id) AS (SELECT ")
             .push_bind(selection.album_id)
-            .push(" UNION SELECT albums.id FROM albums JOIN tree ON albums.parent_id = tree.id) ");
+            .push(
+                " UNION SELECT albums.id FROM albums JOIN tree \
+                 ON albums.parent_id = tree.id AND albums.deleted_at IS NULL) ",
+            );
         builder
             .push("SELECT ")
             .push(MEDIA_COLUMNS)
@@ -1473,7 +1479,7 @@ pub async fn load_children_batch(
          WHERE albums.parent_id IN (",
     );
     push_id_list(&mut builder, parent_ids);
-    builder.push(")");
+    builder.push(") AND albums.deleted_at IS NULL");
     push_album_visible(&mut builder, visible);
     builder.push(")");
     if let Some(limit) = limit {
@@ -1520,12 +1526,12 @@ const MAX_NESTED_TOP_N: u32 = 32;
 fn push_viewer_tree(builder: &mut QueryBuilder<Sqlite>, viewer_ids: &[i64]) {
     builder.push(
         "WITH RECURSIVE tree(root_id, id) AS (SELECT albums.id, albums.id \
-         FROM albums WHERE albums.id IN (",
+         FROM albums WHERE albums.deleted_at IS NULL AND albums.id IN (",
     );
     push_id_list(builder, viewer_ids);
     builder.push(
         ") UNION SELECT tree.root_id, albums.id FROM albums JOIN tree \
-         ON albums.parent_id = tree.id) ",
+         ON albums.parent_id = tree.id AND albums.deleted_at IS NULL) ",
     );
 }
 
@@ -1597,7 +1603,8 @@ fn push_nested_top_n(
         ", ranked.viewer_id AS viewer_id, ranked.rn AS rn \
          FROM ranked JOIN media ON media.id = ranked.media_id \
          JOIN albums ON albums.id = media.album_id \
-         WHERE ranked.rn <= ",
+         WHERE media.deleted_at IS NULL AND albums.deleted_at IS NULL \
+           AND ranked.rn <= ",
     );
     builder.push_bind(i64::from(limit));
     builder.push(" ORDER BY ranked.viewer_id, ranked.rn");
@@ -1647,7 +1654,7 @@ pub async fn load_media_previews(
                     ") AS rn FROM tree \
                      JOIN media ON media.album_id = tree.id \
                      JOIN albums ON albums.id = media.album_id \
-                     WHERE 1 = 1",
+                     WHERE albums.deleted_at IS NULL",
                 );
                 push_media_type_filter(&mut builder, preview.types);
                 push_media_filters(&mut builder, preview.filters);

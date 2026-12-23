@@ -261,8 +261,9 @@ library stored in SQLite. It enables `[media] mode = "library"` in
   additional source of the hovered album, `f` toggles a flat folder (nested
   files become `sub/file.jpg` names without child albums), `c` toggles
   include-children inheritance, `r` renames an album, `u` unlinks a virtual
-  folder (moves its children to the parent, never touches files), `s` resets
-  to the saved state, `Space` on a `source N` row toggles
+  folder or source binding with soft deletion (`deleted_at`), preserving
+  media/tags/relations; re-adding the same folder revives it, `s` resets to
+  the saved state, `Space` on a `source N` row toggles
   that source individually, `a` adds a folder source, `n` creates a virtual
   album, `q` quits (asking whether to save or discard changes).
 - **Off folders** stay visible only to admins and their media is removed from

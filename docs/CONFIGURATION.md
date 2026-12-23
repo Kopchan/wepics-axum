@@ -146,8 +146,9 @@ virtual_parent = ""       # optional virtual album path under the root
   additional source of the hovered album, `f` toggles a flat folder (nested
   files are indexed as `sub/file.jpg` without child albums), `c` toggles
   include-children inheritance for the source, `r` renames an album, `u`
-  unlinks a virtual folder (moves its children to the parent, never touches
-  files), `s` resets to the saved state, `Space` on a
+  unlinks a virtual folder or source binding using soft deletion (`deleted_at`),
+  keeping media/tags/relations; re-adding the same folder restores it, `s`
+  resets to the saved state, `Space` on a
   `source N` row toggles that source individually, `a` adds a source folder
   and `n` creates a virtual album. Exiting with changes asks whether to save
   or discard them.

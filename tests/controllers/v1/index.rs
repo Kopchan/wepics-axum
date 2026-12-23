@@ -448,12 +448,13 @@ async fn resync_removes_media_that_disappeared() {
     assert_eq!(parse_v1(&body)["sync"], "started");
     wait_for_indexed(&state, root_id, stale).await;
 
-    let names: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM media WHERE album_id = ?1 ORDER BY name")
-            .bind(root_id)
-            .fetch_all(&state.db)
-            .await
-            .unwrap();
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM media WHERE album_id = ?1 AND deleted_at IS NULL ORDER BY name",
+    )
+    .bind(root_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
     assert_eq!(names, vec!["keep.jpg", "new.png"]);
 
     drop(dir);
@@ -508,11 +509,13 @@ async fn duplicates_share_one_media_row_and_are_counted() {
     assert_eq!(status, StatusCode::OK);
     wait_for_indexed(&state, root_id, since).await;
 
-    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM duplica WHERE album_id = ?1")
-        .bind(root_id)
-        .fetch_one(&state.db)
-        .await
-        .unwrap();
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM duplica WHERE album_id = ?1 AND deleted_at IS NULL",
+    )
+    .bind(root_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
     assert_eq!(left, 0);
     let (_, _, body) = send(&app, "/api/v1/album/root?mlimit=10").await;
     let album = parse_v1(&body);
@@ -916,7 +919,7 @@ async fn animated_webp_is_classified_by_content_and_can_be_skipped() {
     index_root(&state, root_id).await;
 
     let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, \"type\" FROM media ORDER BY name")
+        sqlx::query_as("SELECT name, \"type\" FROM media WHERE deleted_at IS NULL ORDER BY name")
             .fetch_all(&state.db)
             .await
             .unwrap();
@@ -935,7 +938,7 @@ async fn animated_webp_is_classified_by_content_and_can_be_skipped() {
     index_root(&state, root_id).await;
 
     let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT name, \"type\" FROM media ORDER BY name")
+        sqlx::query_as("SELECT name, \"type\" FROM media WHERE deleted_at IS NULL ORDER BY name")
             .fetch_all(&state.db)
             .await
             .unwrap();

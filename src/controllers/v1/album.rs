@@ -551,7 +551,9 @@ pub async fn list_children(
         Limit::Fixed(limit) => (Some(limit), i64::from(page - 1) * i64::from(limit)),
     };
 
-    let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM albums WHERE parent_id = ");
+    let mut count = QueryBuilder::<Sqlite>::new(
+        "SELECT COUNT(*) FROM albums WHERE deleted_at IS NULL AND parent_id = ",
+    );
     count.push_bind(album.id);
     push_album_visible(&mut count, &visible);
     let total: i64 = count.build_query_scalar().fetch_one(&state.db).await?;
@@ -604,7 +606,7 @@ async fn load_children(
     builder.push(ALBUM_FIELDS_QUALIFIED);
     builder.push(
         " FROM albums LEFT JOIN album_stats ON album_stats.album_id = albums.id \
-         WHERE albums.parent_id = ",
+         WHERE albums.deleted_at IS NULL AND albums.parent_id = ",
     );
     builder.push_bind(album.id);
     crate::access::push_album_visible(&mut builder, visible);
@@ -634,15 +636,19 @@ async fn load_ancestors(state: &AppState, album: &Album) -> Result<Vec<Album>, A
     );
     builder.push_bind(album.id);
     builder.push(
-        " AND parent_id IS NOT NULL \
+        " AND parent_id IS NOT NULL AND deleted_at IS NULL \
          UNION ALL \
          SELECT albums.parent_id, chain.depth + 1 \
          FROM albums JOIN chain ON albums.id = chain.id \
-         WHERE albums.parent_id IS NOT NULL AND chain.depth < 128\
+         WHERE albums.parent_id IS NOT NULL AND albums.deleted_at IS NULL \
+           AND chain.depth < 128\
          ) SELECT ",
     );
     builder.push(ALBUM_FIELDS_QUALIFIED);
-    builder.push(" FROM chain JOIN albums ON albums.id = chain.id ORDER BY chain.depth DESC");
+    builder.push(
+        " FROM chain JOIN albums ON albums.id = chain.id \
+         WHERE albums.deleted_at IS NULL ORDER BY chain.depth DESC",
+    );
 
     Ok(builder.build_query_as().fetch_all(&state.db).await?)
 }
