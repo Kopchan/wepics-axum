@@ -721,3 +721,187 @@ async fn missing_album_folder_soft_deletes_subtree_and_revives_it() {
     assert_eq!(revived.0, sub_id);
     assert!(revived.1.is_none());
 }
+
+#[tokio::test]
+async fn replaced_file_gets_new_identity_and_original_restores_by_hash() {
+    let dir = common::workspace_tempdir();
+    let pictures = dir.path().join("Pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let file = pictures.join("0.jpg");
+    let old_path = pictures.join("old.png");
+    let new_path = pictures.join("new.png");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]))
+        .save(&old_path)
+        .unwrap();
+    image::RgbImage::from_pixel(16, 16, image::Rgb([200, 100, 50]))
+        .save(&new_path)
+        .unwrap();
+    let mut old_bytes = std::fs::read(&old_path).unwrap();
+    let mut new_bytes = std::fs::read(&new_path).unwrap();
+    let max_len = old_bytes.len().max(new_bytes.len());
+    old_bytes.resize(max_len, 0);
+    new_bytes.resize(max_len, 0);
+    assert_eq!(old_bytes.len(), new_bytes.len());
+    std::fs::remove_file(&old_path).unwrap();
+    std::fs::remove_file(&new_path).unwrap();
+    std::fs::write(&file, &old_bytes).unwrap();
+    let old_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+    let (dir, state) = library_state(
+        vec![MediaSourceConfig {
+            id: "pictures".to_string(),
+            path: pictures.clone(),
+            kind: "folder".to_string(),
+            enabled: true,
+            virtual_parent: String::new(),
+        }],
+        "Library",
+    )
+    .await;
+    let _ = dir;
+    let album_id: i64 = sqlx::query_scalar("SELECT id FROM albums WHERE path_name = 'Pictures'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let album: Album = sqlx::query_as(
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, \
+                order_level, access, hidden, title, description, indexed_at, sort_name, \
+                created_at, updated_at FROM albums WHERE id = ?1",
+    )
+    .bind(album_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: false,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures", 1).await;
+    let (old_id, old_hash): (i64, String) =
+        sqlx::query_as("SELECT id, hash FROM media WHERE album_id = ?1 AND deleted_at IS NULL")
+            .bind(album_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    let tag_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tags (name, category, state) VALUES ('old-tag', 'general', 'approved') \
+         RETURNING id",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO tag_targets (tag_id, media_id, scope) VALUES (?1, ?2, 'media')")
+        .bind(tag_id)
+        .bind(old_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    std::fs::remove_file(&file).unwrap();
+    set_indexed_at(&state, album_id, None).await;
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: false,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures", 0).await;
+
+    std::fs::write(&file, &new_bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    set_indexed_at(&state, album_id, None).await;
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: false,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures", 1).await;
+    let (new_id, new_hash): (i64, String) = sqlx::query_as(
+        "SELECT id, hash FROM media \
+         WHERE album_id = ?1 AND name = '0.jpg' AND deleted_at IS NULL",
+    )
+    .bind(album_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_ne!(new_id, old_id);
+    assert_ne!(new_hash, old_hash);
+    let old_deleted: Option<String> =
+        sqlx::query_scalar("SELECT deleted_at FROM media WHERE id = ?1")
+            .bind(old_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(old_deleted.is_some());
+    let old_tag_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tag_targets WHERE media_id = ?1")
+            .bind(old_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    let new_tag_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tag_targets WHERE media_id = ?1")
+            .bind(new_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(old_tag_count, 1);
+    assert_eq!(new_tag_count, 0);
+
+    std::fs::write(&file, &old_bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    set_indexed_at(&state, album_id, None).await;
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: false,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures", 1).await;
+    let (restored_id, restored_hash): (i64, String) = sqlx::query_as(
+        "SELECT id, hash FROM media \
+         WHERE album_id = ?1 AND name = '0.jpg' AND deleted_at IS NULL",
+    )
+    .bind(album_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(restored_id, old_id);
+    assert_eq!(restored_hash, old_hash);
+    let new_deleted: Option<String> =
+        sqlx::query_scalar("SELECT deleted_at FROM media WHERE id = ?1")
+            .bind(new_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(new_deleted.is_some());
+}

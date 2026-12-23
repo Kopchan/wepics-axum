@@ -39,36 +39,33 @@ const PROGRESS_INTERVAL: StdDuration = StdDuration::from_millis(200);
 /// An album is re-indexed when its index is older than this.
 const STALE_AFTER_HOURS: i64 = 1;
 
-const UPSERT_MEDIA: &str = r#"
+const INSERT_MEDIA: &str = r#"
 INSERT INTO media (name, hash, "type", album_id, width, height, duration_sec, framerate,
                    frame_count, size, date, sort_name, hash_version)
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-ON CONFLICT(album_id, name) DO UPDATE SET
-    hash = excluded.hash,
-    "type" = excluded."type",
-    width = excluded.width,
-    height = excluded.height,
-    duration_sec = excluded.duration_sec,
-    framerate = excluded.framerate,
-    frame_count = excluded.frame_count,
-    size = excluded.size,
-    date = excluded.date,
-    sort_name = excluded.sort_name,
-    hash_version = excluded.hash_version,
-    deleted_at = NULL
 RETURNING id
 "#;
 
-const UPSERT_DUPLICA: &str = r#"
+const INSERT_DUPLICA: &str = r#"
 INSERT INTO duplica (name, media_id, album_id, data)
 VALUES (?1, ?2, ?3, ?4)
-ON CONFLICT(album_id, name) DO UPDATE SET
-    media_id = excluded.media_id,
-    data = excluded.data,
+"#;
+
+const RESTORE_MEDIA: &str = r#"
+UPDATE media SET
+    hash = ?1,
+    "type" = ?2,
+    width = ?3,
+    height = ?4,
+    duration_sec = ?5,
+    framerate = ?6,
+    frame_count = ?7,
+    size = ?8,
+    date = ?9,
+    sort_name = ?10,
+    hash_version = ?11,
     deleted_at = NULL
-WHERE duplica.media_id <> excluded.media_id
-   OR duplica.data <> excluded.data
-   OR duplica.deleted_at IS NOT NULL
+WHERE id = ?12
 "#;
 
 const ALBUM_SELECT: &str = "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, \
@@ -427,32 +424,69 @@ async fn sync_one(
     // is claimed exclusively, so a plain read is enough here.
     let existing: Vec<ExistingMedia> = sqlx::query_as(
         "SELECT id, name, hash, width, height, duration_sec, framerate, frame_count, size, date, \
-         hash_version FROM media WHERE album_id = ?1",
+         hash_version, deleted_at FROM media WHERE album_id = ?1",
     )
     .bind(album.id)
     .fetch_all(&state.db)
     .await
     .map_err(|err| step("select existing media", err))?;
 
-    let existing_dups: Vec<ExistingDuplica> =
-        sqlx::query_as("SELECT name, media_id, data FROM duplica WHERE album_id = ?1")
-            .bind(album.id)
-            .fetch_all(&state.db)
-            .await
-            .map_err(|err| step("select existing duplicates", err))?;
+    let existing_dups: Vec<ExistingDuplica> = sqlx::query_as(
+        "SELECT id, name, media_id, data, deleted_at FROM duplica WHERE album_id = ?1",
+    )
+    .bind(album.id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|err| step("select existing duplicates", err))?;
 
     let existing_by_name: HashMap<&str, &ExistingMedia> = existing
         .iter()
+        .filter(|media| media.deleted_at.is_none())
         .map(|media| (media.name.as_str(), media))
         .collect();
     let existing_dups_by_name: HashMap<&str, (i64, DuplicaData)> = existing_dups
         .iter()
+        .filter(|dup| dup.deleted_at.is_none())
         .filter_map(|dup| {
             let data = serde_json::from_str::<DuplicaData>(&dup.data).ok()?;
             Some((dup.name.as_str(), (dup.media_id, data)))
         })
         .collect();
+    let mut deleted_media_by_name_hash: HashMap<(String, String), i64> = HashMap::new();
+    for row in existing.iter().filter(|row| row.deleted_at.is_some()) {
+        let key = (row.name.clone(), row.hash.clone());
+        deleted_media_by_name_hash
+            .entry(key)
+            .and_modify(|id| {
+                if *id < row.id {
+                    *id = row.id;
+                }
+            })
+            .or_insert(row.id);
+    }
+    let mut deleted_dups_by_name_hash: HashMap<(String, String), i64> = HashMap::new();
+    for row in existing_dups.iter().filter(|row| row.deleted_at.is_some()) {
+        let Some(data) = serde_json::from_str::<DuplicaData>(&row.data).ok() else {
+            continue;
+        };
+        let key = (row.name.clone(), data.hash);
+        deleted_dups_by_name_hash
+            .entry(key)
+            .and_modify(|id| {
+                if *id < row.id {
+                    *id = row.id;
+                }
+            })
+            .or_insert(row.id);
+    }
 
+    let mut deleted_history_names: HashSet<String> = HashSet::new();
+    for row in existing.iter().filter(|row| row.deleted_at.is_some()) {
+        deleted_history_names.insert(row.name.clone());
+    }
+    for row in existing_dups.iter().filter(|row| row.deleted_at.is_some()) {
+        deleted_history_names.insert(row.name.clone());
+    }
     let existing_names: HashSet<&str> = existing.iter().map(|row| row.name.as_str()).collect();
     let existing_dup_names: HashSet<&str> =
         existing_dups.iter().map(|row| row.name.as_str()).collect();
@@ -503,16 +537,22 @@ async fn sync_one(
         // Reuse the known hash when the file looks untouched. The mtime must be
         // present: without it, two different files with the same size are
         // indistinguishable.
-        let known = date.and_then(|date| {
-            known_file(
-                entry,
-                &existing_by_name,
-                &existing_dups_by_name,
-                size,
-                date,
-                state.capabilities.ffprobe,
-            )
-        });
+        // Names with soft-deleted history always get a fresh hash so a
+        // replaced/returning file is matched by content, not just name/mtime.
+        let known = if deleted_history_names.contains(&entry.name) {
+            None
+        } else {
+            date.and_then(|date| {
+                known_file(
+                    entry,
+                    &existing_by_name,
+                    &existing_dups_by_name,
+                    size,
+                    date,
+                    state.capabilities.ffprobe,
+                )
+            })
+        };
 
         let file = match known {
             Some(known) => ScannedFile {
@@ -528,6 +568,8 @@ async fn sync_one(
                 date,
                 sort_name: natural_sort_key(&entry.name),
                 known_row: Some(known.row),
+                restore_media: None,
+                restore_duplica: None,
             },
             None => {
                 let probed =
@@ -549,6 +591,16 @@ async fn sync_one(
                             continue;
                         }
                     };
+                let restore_media = deleted_media_by_name_hash
+                    .get(&(entry.name.clone(), probed.hash.clone()))
+                    .copied();
+                let restore_duplica = if restore_media.is_none() {
+                    deleted_dups_by_name_hash
+                        .get(&(entry.name.clone(), probed.hash.clone()))
+                        .copied()
+                } else {
+                    None
+                };
                 ScannedFile {
                     name: entry.name.clone(),
                     hash: probed.hash,
@@ -562,6 +614,8 @@ async fn sync_one(
                     date,
                     sort_name: natural_sort_key(&entry.name),
                     known_row: None,
+                    restore_media,
+                    restore_duplica,
                 }
             }
         };
@@ -993,24 +1047,70 @@ async fn write_scanned_batch(
     let mut written = false;
 
     for file in batch {
-        let owner = hash_owner.get(&file.hash).copied();
+        // A soft-deleted row with the same name and the same content hash is
+        // restored with its id, tags and relations.
+        if let Some(media_id) = file.restore_media {
+            sqlx::query(
+                "UPDATE media \
+                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND deleted_at IS NULL AND id <> ?2 \
+                   AND (name = ?3 OR hash = ?4)",
+            )
+            .bind(album.id)
+            .bind(media_id)
+            .bind(&file.name)
+            .bind(&file.hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                step(
+                    &format!("soft-delete conflicting media `{}`", file.name),
+                    err,
+                )
+            })?;
+            sqlx::query(
+                "UPDATE duplica \
+                 SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE album_id = ?1 AND name = ?2 AND deleted_at IS NULL",
+            )
+            .bind(album.id)
+            .bind(&file.name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| step(&format!("soft-delete duplicate `{}`", file.name), err))?;
+            sqlx::query(RESTORE_MEDIA)
+                .bind(&file.hash)
+                .bind(file.media_type)
+                .bind(file.width)
+                .bind(file.height)
+                .bind(file.duration_sec)
+                .bind(file.framerate)
+                .bind(file.frame_count)
+                .bind(file.size)
+                .bind(file.date)
+                .bind(&file.sort_name)
+                .bind(MEDIA_HASH_VERSION)
+                .bind(media_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| {
+                    step(
+                        &format!("restore `{}` (batch {})", file.name, batch_index + 1),
+                        err,
+                    )
+                })?;
+            hash_owner.insert(file.hash.clone(), media_id);
+            written = true;
+            continue;
+        }
 
+        let owner = hash_owner.get(&file.hash).copied();
         match owner {
             // A later copy of content that is already owned in this album.
             Some(owner_id) => {
                 let already_stored =
                     matches!(file.known_row, Some(KnownRow::Duplica(id)) if id == owner_id);
                 if already_stored {
-                    let restored = sqlx::query(
-                        "UPDATE duplica SET deleted_at = NULL \
-                         WHERE album_id = ?1 AND name = ?2 AND deleted_at IS NOT NULL",
-                    )
-                    .bind(album.id)
-                    .bind(&file.name)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| step(&format!("restore duplicate `{}`", file.name), err))?;
-                    written |= restored.rows_affected() > 0;
                     continue;
                 }
 
@@ -1029,7 +1129,43 @@ async fn write_scanned_batch(
 
                 let data = serde_json::to_string(&DuplicaData::from(file))
                     .map_err(|err| step(&format!("serialize duplicate `{}`", file.name), err))?;
-                sqlx::query(UPSERT_DUPLICA)
+                if let Some(dup_id) = file.restore_duplica {
+                    sqlx::query(
+                        "UPDATE duplica \
+                         SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                         WHERE album_id = ?1 AND name = ?2 AND deleted_at IS NULL \
+                           AND id <> ?3",
+                    )
+                    .bind(album.id)
+                    .bind(&file.name)
+                    .bind(dup_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| step(&format!("soft-delete duplicate `{}`", file.name), err))?;
+                    sqlx::query(
+                        "UPDATE duplica SET media_id = ?1, data = ?2, deleted_at = NULL \
+                         WHERE id = ?3",
+                    )
+                    .bind(owner_id)
+                    .bind(&data)
+                    .bind(dup_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| step(&format!("restore duplicate `{}`", file.name), err))?;
+                    written = true;
+                    continue;
+                }
+                sqlx::query(
+                    "UPDATE duplica \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE album_id = ?1 AND name = ?2 AND deleted_at IS NULL",
+                )
+                .bind(album.id)
+                .bind(&file.name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| step(&format!("soft-delete duplicate `{}`", file.name), err))?;
+                sqlx::query(INSERT_DUPLICA)
                     .bind(&file.name)
                     .bind(owner_id)
                     .bind(album.id)
@@ -1039,7 +1175,7 @@ async fn write_scanned_batch(
                     .map_err(|err| {
                         step(
                             &format!(
-                                "upsert duplicate `{}` (batch {})",
+                                "insert duplicate `{}` (batch {})",
                                 file.name,
                                 batch_index + 1
                             ),
@@ -1051,20 +1187,23 @@ async fn write_scanned_batch(
             // The row already holds exactly this content; just remember its id.
             None => {
                 if let Some(KnownRow::Media(id)) = file.known_row {
-                    let restored = sqlx::query(
-                        "UPDATE media SET deleted_at = NULL \
-                         WHERE id = ?1 AND deleted_at IS NOT NULL",
-                    )
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| step(&format!("restore media `{}`", file.name), err))?;
-                    written |= restored.rows_affected() > 0;
                     hash_owner.insert(file.hash.clone(), id);
                     continue;
                 }
 
-                // First file with this content in the album: it owns the hash.
+                // The active row with this name (if any) has different content;
+                // keep it as a soft-deleted history row instead of overwriting
+                // its identity and tags.
+                sqlx::query(
+                    "UPDATE media \
+                     SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                     WHERE album_id = ?1 AND name = ?2 AND deleted_at IS NULL",
+                )
+                .bind(album.id)
+                .bind(&file.name)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| step(&format!("soft-delete replaced media `{}`", file.name), err))?;
                 sqlx::query(
                     "UPDATE duplica \
                      SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -1075,12 +1214,13 @@ async fn write_scanned_batch(
                 .execute(&mut *tx)
                 .await
                 .map_err(|err| step(&format!("soft-delete duplicate `{}`", file.name), err))?;
-                // Another row may already hold this content under a different
-                // name; soft-delete it so its relations are kept.
+                // Another active row may already hold this content under a
+                // different name; only one active media row per hash is allowed.
                 sqlx::query(
                     "UPDATE media \
                      SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-                     WHERE album_id = ?1 AND hash = ?2 AND name <> ?3 AND deleted_at IS NULL",
+                     WHERE album_id = ?1 AND hash = ?2 AND name <> ?3 \
+                       AND deleted_at IS NULL",
                 )
                 .bind(album.id)
                 .bind(&file.hash)
@@ -1094,7 +1234,7 @@ async fn write_scanned_batch(
                     )
                 })?;
 
-                let id: i64 = sqlx::query_scalar(UPSERT_MEDIA)
+                let id: i64 = sqlx::query_scalar(INSERT_MEDIA)
                     .bind(&file.name)
                     .bind(&file.hash)
                     .bind(file.media_type)
@@ -1112,7 +1252,7 @@ async fn write_scanned_batch(
                     .await
                     .map_err(|err| {
                         step(
-                            &format!("upsert `{}` (batch {})", file.name, batch_index + 1),
+                            &format!("insert `{}` (batch {})", file.name, batch_index + 1),
                             err,
                         )
                     })?;
@@ -1327,14 +1467,17 @@ struct ExistingMedia {
     size: i64,
     date: Option<DateTime<Utc>>,
     hash_version: i64,
+    deleted_at: Option<String>,
 }
 
 /// A `duplica` row loaded before scanning. `media_id` is the owner's row id.
 #[derive(Debug, sqlx::FromRow)]
 struct ExistingDuplica {
+    id: i64,
     name: String,
     media_id: i64,
     data: String,
+    deleted_at: Option<String>,
 }
 
 /// Serialized into `duplica.data`.
@@ -1508,6 +1651,9 @@ struct ScannedFile {
     /// Row this file was recognised as before the scan, if its content did not
     /// have to be read again.
     known_row: Option<KnownRow>,
+    /// Soft-deleted row with the same name and hash to restore.
+    restore_media: Option<i64>,
+    restore_duplica: Option<i64>,
 }
 
 struct ScannedDir {
