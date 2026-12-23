@@ -48,6 +48,7 @@ struct Cli {
 }
 
 fn main() {
+    wepics_launcher::tui::enable_ansi();
     let cli = Cli::parse();
     let options = get::GetOptions {
         scope: cli.scope,

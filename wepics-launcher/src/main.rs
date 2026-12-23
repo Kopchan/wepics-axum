@@ -13,6 +13,7 @@ use wepics_launcher::install::{self, InstallOptions};
 use wepics_launcher::{engine, library, menu, platform, setup, storage, tray, ui};
 
 fn main() {
+    wepics_launcher::tui::enable_ansi();
     let has_console = platform::prepare_process();
     if let Err(err) = run(has_console) {
         report_error(&err);

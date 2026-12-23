@@ -1,177 +1,36 @@
 use std::fs;
-use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::config::{EngineMode, LauncherConfig, Layout, MediaLocation, internal_media_dir};
+use crate::config::{LauncherConfig, Layout};
+use crate::configure::{self, ConfigureOverrides};
 use crate::engine;
 use crate::platform;
-use crate::storage;
-use crate::ui;
+use crate::tui;
 
 pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
-    if !ui::interactive() {
+    if !crate::ui::interactive() {
         anyhow::bail!("`wepics setup` is interactive; run it from a terminal");
     }
     let layout = Layout::new(cfg);
-    println!("Wepics setup");
-    println!("  launcher: {}", layout.launcher_binary().display());
-    println!("  config:   {}", layout.config_path.display());
-    println!();
+    tui::header(
+        "Wepics setup",
+        Some(&format!("launcher: {}", layout.launcher_binary().display())),
+    );
     engine::print_status(cfg, &layout);
     println!();
-    println!("This can change your user PATH, login startup and server configuration.");
-    if !ui::confirm("Continue with setup?", false) {
+    if !tui::confirm("Continue with setup?", false)? {
         println!("Cancelled. Nothing was changed.");
         return Ok(());
     }
+
+    let scope = configure::detect_scope(cfg);
+    // Server configuration phase: the exact same stages as in `wepics-get`.
+    let answers = configure::prompt(cfg, scope, &ConfigureOverrides::default())?;
+    let launcher = layout.launcher_binary();
+    configure::apply(cfg, scope, &answers, &launcher, &layout.install_dir)?;
     println!();
-
-    setup_path(&layout)?;
-    println!();
-    setup_startup(cfg, &layout)?;
-    println!();
-    setup_storage(cfg, &layout)?;
-    let layout = Layout::new(cfg);
-    println!();
-    setup_server_config(cfg, &layout)?;
-    println!();
-
-    let saved = cfg.save()?;
-    println!("Saved {}", saved.display());
-    if ui::confirm("Start Wepics Server now?", true) {
-        engine::start(cfg, &layout)?;
-    }
-
-    println!();
-    println!("Open a new terminal for PATH changes to take effect.");
-    Ok(())
-}
-
-fn setup_path(layout: &Layout) -> Result<()> {
-    let Some(bin_dir) = layout.launcher_binary().parent().map(Path::to_path_buf) else {
-        return Ok(());
-    };
-
-    if platform::path_contains(&bin_dir) {
-        println!("[PATH] {} is already on PATH", bin_dir.display());
-        return Ok(());
-    }
-
-    println!("[PATH] Add {} to your user PATH?", bin_dir.display());
-    if ui::confirm("Add it now?", true) {
-        platform::add_to_path(&bin_dir)?;
-        println!("       Added. New terminals can run `wepics` directly.");
-    } else {
-        println!("       Skipped.");
-    }
-    Ok(())
-}
-
-fn setup_startup(cfg: &mut LauncherConfig, layout: &Layout) -> Result<()> {
-    println!("[Startup] Login autostart");
-    let currently = platform::autostart_enabled();
-    if currently {
-        println!("          A startup entry already exists.");
-    }
-
-    let enable = ui::confirm("Start Wepics Server when you log in?", true);
-    cfg.startup.enabled = enable;
-    if !enable {
-        platform::disable_autostart()?;
-        println!("          Startup entry removed.");
-        return Ok(());
-    }
-
-    let default_engine = if cfg.startup.engine == EngineMode::Native {
-        0
-    } else {
-        1
-    };
-    let choice = ui::choose(
-        "Which engine should autostart use?",
-        &["native", "docker"],
-        default_engine,
-    );
-    let selected = if choice == 0 {
-        EngineMode::Native
-    } else {
-        EngineMode::Docker
-    };
-    cfg.startup.engine = selected;
-    cfg.engine.mode = selected;
-
-    let with_tray = ui::confirm("Show the tray icon after login?", true);
-    cfg.startup.with_tray = with_tray;
-
-    platform::enable_autostart(&layout.launcher_binary(), with_tray)?;
-    println!(
-        "          Installed: {}",
-        platform::autostart_command(&layout.launcher_binary(), with_tray)
-    );
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if with_tray {
-        println!(
-            "          note: GNOME needs an AppIndicator extension; without it the server still runs."
-        );
-    }
-    Ok(())
-}
-
-fn setup_storage(cfg: &mut LauncherConfig, layout: &Layout) -> Result<()> {
-    println!("[Storage] Media and database");
-    println!("          media:    {}", layout.media_dir.display());
-    println!("          database: {}", layout.database_path.display());
-    if !ui::confirm("Change where media or the database is stored?", false) {
-        return Ok(());
-    }
-    let (media, media_dir) = storage::prompt_media(cfg, layout)?;
-    let target_media = match (&media, &media_dir) {
-        (MediaLocation::External, Some(dir)) => {
-            let expanded = storage::expand_user_path(&dir.to_string_lossy());
-            if expanded.is_absolute() {
-                expanded
-            } else {
-                layout.install_dir.join(expanded)
-            }
-        }
-        _ => {
-            if cfg.storage.media == MediaLocation::Internal {
-                layout.media_dir.clone()
-            } else {
-                internal_media_dir(cfg)
-            }
-        }
-    };
-    let database = storage::prompt_database(layout, &target_media, cfg.storage.database);
-    let paths = storage::apply(cfg, media, media_dir, database)?;
-    println!("          media:    {}", paths.media.display());
-    println!("          database: {}", paths.database.display());
-    println!("          Restart the server to apply the new locations.");
-    Ok(())
-}
-
-fn setup_server_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
-    println!("[Server] Configuration");
-    println!("         file:     {}", layout.server_config().display());
-    println!("         http:     {}", cfg.server.http_port);
-    println!("         https:    {}", cfg.server.https_port);
-    println!("         data:     {}", layout.data_dir.display());
-    println!("         media:    {}", layout.media_dir.display());
-    println!("         database: {}", layout.database_path.display());
-
-    if layout.server_config().is_file() {
-        println!("         The server configuration already exists; leaving it untouched.");
-        return Ok(());
-    }
-
-    if ui::confirm("Write a documented server config.toml now?", true) {
-        write_server_config(cfg, layout)?;
-        println!("         Created {}", layout.server_config().display());
-    } else {
-        println!("         It will be created automatically on the first server start.");
-    }
+    tui::note("Open a new terminal for PATH changes to take effect.");
     Ok(())
 }
 
