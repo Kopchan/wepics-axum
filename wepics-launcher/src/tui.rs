@@ -4,7 +4,7 @@
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 
@@ -464,7 +464,7 @@ fn input_ready(timeout: Duration) -> bool {
         GetNumberOfConsoleInputEvents, GetStdHandle, STD_INPUT_HANDLE,
     };
     let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     loop {
         let mut events = 0u32;
         if unsafe { GetNumberOfConsoleInputEvents(handle, &mut events) } != 0 && events > 0 {

@@ -4502,7 +4502,7 @@ dependencies = [
 
 [[package]]
 name = "wepics-launcher"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4528,7 +4528,7 @@ dependencies = [
 
 [[package]]
 name = "wepics-server"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "axum",
