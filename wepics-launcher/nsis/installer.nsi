@@ -20,6 +20,7 @@ Unicode true
 !include nsDialogs.nsh
 ${StrCase}
 ${StrLoc}
+!define /ifndef WS_GROUP 0x00020000
 
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
@@ -71,6 +72,7 @@ Var InstallMediaDir
 Var InstallDatabaseMode
 Var StoragePageVisited
 Var InstallAllUsers
+Var FinishLibraryCheckbox
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -498,6 +500,10 @@ Function PageStorage
   Pop $0
   ${NSD_CreateRadioButton} 10u 12u 100% 12u "Internal ($R0)"
   Pop $MediaInternalRadio
+  System::Call 'user32::GetWindowLongW(p$MediaInternalRadio, i -16) i .s'
+  Pop $2
+  IntOp $2 $2 | ${WS_GROUP}
+  System::Call 'user32::SetWindowLongW(p$MediaInternalRadio, i -16, i $2)'
   ${NSD_CreateRadioButton} 10u 26u 100% 12u "External folder:"
   Pop $MediaExternalRadio
   ${NSD_CreateText} 70u 25u 145u 12u "$InstallMediaDir"
@@ -515,6 +521,10 @@ Function PageStorage
   Pop $0
   ${NSD_CreateRadioButton} 10u 70u 100% 12u "Internal ($R1\database\wepics.db)"
   Pop $DatabaseInternalRadio
+  System::Call 'user32::GetWindowLongW(p$DatabaseInternalRadio, i -16) i .s'
+  Pop $2
+  IntOp $2 $2 | ${WS_GROUP}
+  System::Call 'user32::SetWindowLongW(p$DatabaseInternalRadio, i -16, i $2)'
   ${NSD_CreateRadioButton} 10u 84u 100% 12u "Inside the media folder (<media>\.wepics\wepics.db)"
   Pop $DatabaseInsideRadio
   ${NSD_CreateRadioButton} 10u 98u 100% 12u "Beside the media folder (<parent>\<media>.wepics\wepics.db)"
@@ -604,6 +614,23 @@ Var AppStartMenuFolder
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${MAINBINARYNAME}.exe"
 !define MUI_FINISHPAGE_RUN_PARAMETERS "start --tray"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishPageShow
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE FinishPageLeave
+Function FinishPageShow
+  ${If} $InstallMediaMode == "library"
+    ${NSD_CreateCheckbox} 120u 150u 195u 10u "Open Wepics Library Setup"
+    Pop $FinishLibraryCheckbox
+    SendMessage $FinishLibraryCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+  ${EndIf}
+FunctionEnd
+Function FinishPageLeave
+  ${If} $InstallMediaMode == "library"
+    SendMessage $FinishLibraryCheckbox ${BM_GETCHECK} 0 0 $0
+    ${If} $0 == ${BST_CHECKED}
+      ExecShell "open" "$SYSDIR\cmd.exe" '/K ""$INSTDIR\${MAINBINARYNAME}.exe" library"'
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 !insertmacro MUI_PAGE_FINISH
 
 ; Uninstaller Pages

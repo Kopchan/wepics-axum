@@ -79,7 +79,6 @@ struct AlbumNode {
     parent_id: Option<i64>,
     path_name: String,
     path: String,
-    order_level: i64,
     sort_name: String,
     bindings: Vec<AlbumBinding>,
     effective: bool,
@@ -471,15 +470,10 @@ impl Store {
                 path = join_path(&parent_path, &candidate);
                 suffix += 1;
             }
-            let max_order: Option<i64> =
-                sqlx::query_scalar("SELECT MAX(order_level) FROM albums WHERE parent_id = ?1")
-                    .bind(parent_id)
-                    .fetch_one(&self.pool)
-                    .await?;
             let id: i64 = sqlx::query_scalar(
                 "INSERT INTO albums \
-                    (path_name, hash, sort_name, parent_id, path, order_level, indexed_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
+                    (path_name, hash, sort_name, parent_id, path, indexed_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
                  RETURNING id",
             )
             .bind(&candidate)
@@ -487,7 +481,6 @@ impl Store {
             .bind(natural_sort_key(&candidate))
             .bind(parent_id)
             .bind(&path)
-            .bind(max_order.unwrap_or(0) + 10)
             .fetch_one(&self.pool)
             .await?;
             Ok::<_, sqlx::Error>(id)
@@ -560,22 +553,16 @@ impl Store {
             .execute(&mut *tx)
             .await?;
 
-            let max_order: Option<i64> =
-                sqlx::query_scalar("SELECT MAX(order_level) FROM albums WHERE parent_id = ?1")
-                    .bind(parent_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
             let album_id: i64 = sqlx::query_scalar(
                 "INSERT INTO albums \
-                    (path_name, hash, sort_name, parent_id, path, order_level) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+                    (path_name, hash, sort_name, parent_id, path) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
             )
             .bind(&name)
             .bind(album_hash())
             .bind(natural_sort_key(&name))
             .bind(parent_id)
             .bind(&album_path)
-            .bind(max_order.unwrap_or(0) + 10)
             .fetch_one(&mut *tx)
             .await?;
             sqlx::query(
@@ -816,9 +803,8 @@ impl Store {
                 .filter(|child| child.parent_id == Some(album_id))
                 .collect();
             direct_children.sort_by(|left, right| {
-                left.order_level
-                    .cmp(&right.order_level)
-                    .then_with(|| left.sort_name.cmp(&right.sort_name))
+                left.sort_name
+                    .cmp(&right.sort_name)
                     .then_with(|| left.id.cmp(&right.id))
             });
             let mut used_paths: HashSet<String> = albums
@@ -842,12 +828,6 @@ impl Store {
                 renames.insert(child.id, candidate);
                 new_paths.insert(child.id, path);
             }
-            let max_order: Option<i64> =
-                sqlx::query_scalar("SELECT MAX(order_level) FROM albums WHERE parent_id = ?1")
-                    .bind(target_parent)
-                    .fetch_one(&self.pool)
-                    .await?;
-            let mut order = max_order.unwrap_or(0);
             let mut tx = self.pool.begin().await?;
             for child in &direct_children {
                 let Some(new_path) = new_paths.get(&child.id) else {
@@ -856,16 +836,14 @@ impl Store {
                 let Some(new_name) = renames.get(&child.id) else {
                     continue;
                 };
-                order += 10;
                 sqlx::query(
                     "UPDATE albums SET parent_id = ?1, path = ?2, path_name = ?3, \
-                     sort_name = ?4, order_level = ?5 WHERE id = ?6",
+                     sort_name = ?4 WHERE id = ?5",
                 )
                 .bind(target_parent)
                 .bind(new_path)
                 .bind(new_name)
                 .bind(natural_sort_key(new_name))
-                .bind(order)
                 .bind(child.id)
                 .execute(&mut *tx)
                 .await?;
@@ -1093,11 +1071,6 @@ impl Store {
                 suffix += 1;
             }
             let old_path = album.path.clone();
-            let max_order: Option<i64> =
-                sqlx::query_scalar("SELECT MAX(order_level) FROM albums WHERE parent_id = ?1")
-                    .bind(new_parent_id)
-                    .fetch_one(&self.pool)
-                    .await?;
             let mut tx = self.pool.begin().await?;
             for id in &subtree {
                 let Some(node) = by_id.get(id) else {
@@ -1119,13 +1092,12 @@ impl Store {
                 if *id == album_id {
                     sqlx::query(
                         "UPDATE albums SET parent_id = ?1, path = ?2, path_name = ?3, \
-                         sort_name = ?4, order_level = ?5 WHERE id = ?6",
+                         sort_name = ?4 WHERE id = ?5",
                     )
                     .bind(new_parent_id)
                     .bind(&target)
                     .bind(&name)
                     .bind(natural_sort_key(&name))
-                    .bind(max_order.unwrap_or(0) + 10)
                     .bind(*id)
                     .execute(&mut *tx)
                     .await?;
@@ -1198,16 +1170,10 @@ impl Store {
                 .filter(|album| album.parent_id == Some(moving_id))
                 .collect();
             direct_children.sort_by(|left, right| {
-                left.order_level
-                    .cmp(&right.order_level)
-                    .then_with(|| left.sort_name.cmp(&right.sort_name))
+                left.sort_name
+                    .cmp(&right.sort_name)
                     .then_with(|| left.id.cmp(&right.id))
             });
-            let max_order: Option<i64> =
-                sqlx::query_scalar("SELECT MAX(order_level) FROM albums WHERE parent_id = ?1")
-                    .bind(target_id)
-                    .fetch_one(&self.pool)
-                    .await?;
             let mut renames: HashMap<i64, (String, String)> = HashMap::new();
             for child in &direct_children {
                 let base_name = child.path_name.clone();
@@ -1251,21 +1217,18 @@ impl Store {
                     .await?;
             }
 
-            let mut child_order = max_order.unwrap_or(0);
             for child in &direct_children {
                 let Some((new_name, new_path)) = renames.get(&child.id) else {
                     continue;
                 };
-                child_order += 10;
                 sqlx::query(
                     "UPDATE albums SET parent_id = ?1, path = ?2, path_name = ?3, \
-                     sort_name = ?4, order_level = ?5 WHERE id = ?6",
+                     sort_name = ?4 WHERE id = ?5",
                 )
                 .bind(target_id)
                 .bind(new_path)
                 .bind(new_name)
                 .bind(natural_sort_key(new_name))
-                .bind(child_order)
                 .bind(child.id)
                 .execute(&mut *tx)
                 .await?;
@@ -1503,9 +1466,9 @@ async fn ensure_internal_source(pool: &SqlitePool, root_id: i64, media: &Path) -
 }
 
 async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
-    let rows: Vec<(i64, Option<i64>, String, String, i64, String)> = sqlx::query_as(
-        "SELECT id, parent_id, path_name, path, order_level, sort_name \
-         FROM albums WHERE deleted_at IS NULL ORDER BY order_level, sort_name, id",
+    let rows: Vec<(i64, Option<i64>, String, String, String)> = sqlx::query_as(
+        "SELECT id, parent_id, path_name, path, sort_name \
+         FROM albums WHERE deleted_at IS NULL ORDER BY sort_name, id",
     )
     .fetch_all(pool)
     .await?;
@@ -1636,7 +1599,7 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
     let mut memo_album = HashMap::new();
     let mut memo_bindings = HashMap::new();
     let mut nodes = Vec::with_capacity(rows.len());
-    for (id, parent_id, path_name, path, order_level, sort_name) in rows {
+    for (id, parent_id, path_name, path, sort_name) in rows {
         let effective = resolve_album(
             id,
             &parent_map,
@@ -1657,7 +1620,6 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
             parent_id,
             path_name,
             path,
-            order_level,
             sort_name,
             bindings,
             effective,
@@ -1731,25 +1693,18 @@ async fn import_directory_tree(
         entries.push((name, path));
     }
     entries.sort_by_key(|entry| natural_sort_key(&entry.0));
-    let mut order: i64 =
-        sqlx::query_scalar("SELECT COALESCE(MAX(order_level), 0) FROM albums WHERE parent_id = ?1")
-            .bind(parent_album_id)
-            .fetch_one(&mut **tx)
-            .await?;
     for (position, (name, path)) in entries.iter().enumerate() {
         let album_path = join_path(parent_path, name);
-        order += 10;
         let album_id: i64 = sqlx::query_scalar(
             "INSERT INTO albums \
-                (path_name, hash, sort_name, parent_id, path, order_level) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+                (path_name, hash, sort_name, parent_id, path) \
+             VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
         )
         .bind(name)
         .bind(album_hash())
         .bind(natural_sort_key(name))
         .bind(parent_album_id)
         .bind(&album_path)
-        .bind(order)
         .fetch_one(&mut **tx)
         .await?;
         let rel = if rel_prefix.is_empty() {
@@ -1960,9 +1915,8 @@ fn children_map(albums: &[AlbumNode]) -> HashMap<Option<i64>, Vec<&AlbumNode>> {
     }
     for list in children.values_mut() {
         list.sort_by(|left, right| {
-            left.order_level
-                .cmp(&right.order_level)
-                .then_with(|| left.sort_name.cmp(&right.sort_name))
+            left.sort_name
+                .cmp(&right.sort_name)
                 .then_with(|| left.id.cmp(&right.id))
         });
     }
@@ -3918,7 +3872,6 @@ mod tests {
             parent_id: Some(1),
             path_name: "Export".to_string(),
             path: "Pictures/Export".to_string(),
-            order_level: 0,
             sort_name: String::new(),
             bindings: vec![
                 AlbumBinding {
