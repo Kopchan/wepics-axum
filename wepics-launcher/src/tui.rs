@@ -7,7 +7,15 @@ use anyhow::{Result, bail};
 
 pub const CANCELLED: &str = "__wepics_cancelled__";
 
+fn disable_mouse_reporting() {
+    if std::io::stdout().is_terminal() {
+        print!("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        let _ = io::stdout().flush();
+    }
+}
+
 pub fn enable_ansi() {
+    disable_mouse_reporting();
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Console::{
@@ -41,7 +49,7 @@ pub fn green(text: impl AsRef<str>) -> String {
     paint("32", text)
 }
 pub fn blue(text: impl AsRef<str>) -> String {
-    paint("34", text)
+    paint("94", text)
 }
 pub fn cyan(text: impl AsRef<str>) -> String {
     paint("36", text)
@@ -76,6 +84,7 @@ pub fn active_bar() -> String {
 
 /// `┌  Wepics Get Installer 0.2.1`
 pub fn intro(title: &str, version: &str) {
+    disable_mouse_reporting();
     println!("{}  {} {}", dim("┌"), bold(title), dim(version));
     println!("{}", bar());
 }
@@ -138,14 +147,14 @@ pub fn warning(text: &str) {
 /// Warning attached to an action, with the message below in yellow.
 pub fn action_warning(label: &str, message: &str) {
     println!("{}  {}", yellow("▲"), bold(label));
-    println!("{}  {}", yellow("│"), yellow(message));
+    println!("{}  {}", bar(), yellow(message));
     println!("{}", bar());
 }
 
 /// Blocking error/cancel attached to an action, with the message below in red.
 pub fn action_error(label: &str, message: &str) {
     println!("{}  {}", red("■"), bold(label));
-    println!("{}  {}", red("│"), red(message));
+    println!("{}  {}", bar(), red(message));
     println!("{}", bar());
 }
 
@@ -212,6 +221,7 @@ impl RawTerminal {
             {
                 bail!("cannot read console settings");
             }
+            disable_mouse_reporting();
             unsafe { SetConsoleMode(input, raw_mode(input_mode)) };
             unsafe { SetConsoleMode(output, output_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) };
             Ok(Self {
@@ -265,14 +275,17 @@ impl RawTerminal {
 #[cfg(windows)]
 fn raw_mode(input_mode: u32) -> u32 {
     use windows_sys::Win32::System::Console::{
-        ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-        ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT,
+        ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT,
+        ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT,
+        ENABLE_WINDOW_INPUT,
     };
     (input_mode
         & !(ENABLE_ECHO_INPUT
             | ENABLE_LINE_INPUT
             | ENABLE_PROCESSED_INPUT
-            | ENABLE_QUICK_EDIT_MODE))
+            | ENABLE_QUICK_EDIT_MODE
+            | ENABLE_MOUSE_INPUT
+            | ENABLE_WINDOW_INPUT))
         | ENABLE_VIRTUAL_TERMINAL_INPUT
         | ENABLE_EXTENDED_FLAGS
 }
@@ -295,7 +308,9 @@ pub enum Key {
     Space,
     Escape,
     Backspace,
+    Ignored,
     Char(char),
+    RawByte(u8),
     CtrlC,
 }
 
@@ -315,31 +330,36 @@ pub fn read_key() -> Option<Key> {
         b' ' => Key::Space,
         127 | 8 => Key::Backspace,
         27 => {
-            let second = read_byte()?;
+            let Some(second) = read_byte() else {
+                return Some(Key::Escape);
+            };
             if second == b'[' || second == b'O' {
-                let third = read_byte()?;
-                if third == b'1' {
-                    let _ = read_byte();
-                    let _ = read_byte();
-                    match read_byte() {
-                        Some(b'A') => Key::CtrlUp,
-                        Some(b'B') => Key::CtrlDown,
-                        _ => Key::Escape,
-                    }
-                } else {
-                    match third {
-                        b'A' => Key::Up,
-                        b'B' => Key::Down,
-                        b'C' => Key::Right,
-                        b'D' => Key::Left,
-                        _ => Key::Escape,
+                let mut seq = Vec::new();
+                loop {
+                    let Some(next) = read_byte() else {
+                        return Some(Key::Escape);
+                    };
+                    seq.push(next);
+                    if (0x40..=0x7e).contains(&next) || seq.len() > 32 {
+                        break;
                     }
                 }
+                match seq.as_slice() {
+                    [b'A'] => Key::Up,
+                    [b'B'] => Key::Down,
+                    [b'C'] => Key::Right,
+                    [b'D'] => Key::Left,
+                    [b'1', b';', b'5', b'A'] => Key::CtrlUp,
+                    [b'1', b';', b'5', b'B'] => Key::CtrlDown,
+                    _ => Key::Ignored,
+                }
             } else {
-                Key::Escape
+                Key::Ignored
             }
         }
-        other => Key::Char(other as char),
+        other if other < 0x20 => Key::Ignored,
+        other if other <= 0x7e => Key::Char(other as char),
+        other => Key::RawByte(other),
     })
 }
 
@@ -670,7 +690,8 @@ pub fn input(label: &str, default: &str) -> Result<String> {
                 drop(raw);
                 return Err(cancelled(label));
             }
-            Some(Key::Char(ch)) => bytes.extend_from_slice(ch.to_string().as_bytes()),
+            Some(Key::Char(ch)) => bytes.push(ch as u8),
+            Some(Key::RawByte(byte)) => bytes.push(byte),
             _ => {}
         }
     };
