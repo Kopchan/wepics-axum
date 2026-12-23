@@ -14,7 +14,7 @@ use crate::config::{
     DatabaseLocation, EngineMode, LauncherConfig, Layout, MediaLocation, database_path_for,
     internal_media_dir,
 };
-use crate::{cert, engine, library, platform, storage, tui, ui};
+use crate::{cert, engine, library, platform, storage, tui};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
 pub enum InstallScope {
@@ -49,7 +49,6 @@ pub struct ConfigureAnswers {
     pub media: MediaLocation,
     pub media_dir: Option<PathBuf>,
     pub database: DatabaseLocation,
-    pub library_dirs: Vec<PathBuf>,
     pub add_path: bool,
     pub autostart: bool,
     pub with_tray: bool,
@@ -107,12 +106,7 @@ fn choose_engine(cfg: &LauncherConfig, requested: Option<EngineMode>) -> Result<
 fn choose_storage(
     cfg: &mut LauncherConfig,
     requested: &ConfigureOverrides,
-) -> Result<(
-    MediaLocation,
-    Option<PathBuf>,
-    DatabaseLocation,
-    Vec<PathBuf>,
-)> {
+) -> Result<(MediaLocation, Option<PathBuf>, DatabaseLocation)> {
     let internal = if cfg.storage.media == MediaLocation::Internal {
         Layout::new(cfg).media_dir
     } else {
@@ -234,32 +228,10 @@ fn choose_storage(
         }
     };
     storage::select(cfg, media, media_dir.clone(), database)?;
-
-    let library_dirs = if media == MediaLocation::Library && ui::interactive() {
-        let defaults = library::default_media_dirs();
-        if defaults.is_empty() {
-            Vec::new()
-        } else {
-            let options: Vec<String> = defaults
-                .iter()
-                .map(|path| tui::display_path(path))
-                .collect();
-            let flags = tui::multi_select(
-                "Add default media folders to the Library",
-                &options,
-                &vec![true; defaults.len()],
-            )?;
-            defaults
-                .into_iter()
-                .zip(flags)
-                .filter_map(|(path, selected)| selected.then_some(path))
-                .collect()
-        }
-    } else {
-        Vec::new()
-    };
-
-    Ok((media, media_dir, database, library_dirs))
+    if media == MediaLocation::Library {
+        library::run_editor(cfg)?;
+    }
+    Ok((media, media_dir, database))
 }
 
 pub fn prompt(
@@ -277,7 +249,7 @@ pub fn prompt(
     cfg.engine.mode = engine;
     cfg.startup.engine = engine;
 
-    let (media, media_dir, database, library_dirs) = choose_storage(cfg, overrides)?;
+    let (media, media_dir, database) = choose_storage(cfg, overrides)?;
     let layout = Layout::new(cfg);
 
     let path_label = format!(
@@ -329,7 +301,6 @@ pub fn prompt(
         media,
         media_dir,
         database,
-        library_dirs,
         add_path,
         autostart,
         with_tray,
@@ -385,7 +356,7 @@ pub fn apply(
     answers: &ConfigureAnswers,
     launcher: &Path,
     install_dir: &Path,
-) -> Result<()> {
+) -> Result<bool> {
     cfg.engine.mode = answers.engine;
     cfg.startup.engine = answers.engine;
     cfg.native.install_dir = install_dir.to_path_buf();
@@ -408,7 +379,7 @@ pub fn apply(
     }
     storage::write_server_storage(cfg, &layout)?;
     if answers.media == MediaLocation::Library {
-        library::initialize_library(cfg, &answers.library_dirs)?;
+        library::initialize_library(cfg, &[])?;
     }
 
     if answers.add_path {
@@ -460,6 +431,7 @@ pub fn apply(
         tui::done("Starting Wepics Server");
         let with_tray = scope == InstallScope::User && tray_expected();
         start_installation(launcher, install_dir, with_tray)?;
+        Ok(true)
     } else {
         println!();
         tui::done("Ready");
@@ -472,6 +444,6 @@ pub fn apply(
             "Web UI: {} (unless that port is busy; `wepics status` shows the real one).",
             engine::https_url_for(cfg.server.https_port)
         ));
+        Ok(false)
     }
-    Ok(())
 }

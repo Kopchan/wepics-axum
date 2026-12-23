@@ -14,14 +14,24 @@ pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
     }
     tui::intro("Wepics Setup", env!("CARGO_PKG_VERSION"));
     let result = run_inner(cfg);
-    tui::outro();
     match result {
-        Err(err) if tui::is_cancelled(&err) => Ok(()),
-        other => other,
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            tui::outro();
+            Ok(())
+        }
+        Err(err) if tui::is_cancelled(&err) => {
+            tui::outro();
+            Ok(())
+        }
+        Err(err) => {
+            tui::outro();
+            Err(err)
+        }
     }
 }
 
-fn run_inner(cfg: &mut LauncherConfig) -> Result<()> {
+fn run_inner(cfg: &mut LauncherConfig) -> Result<bool> {
     let layout = Layout::new(cfg);
     tui::stage(
         1,
@@ -36,17 +46,19 @@ fn run_inner(cfg: &mut LauncherConfig) -> Result<()> {
     println!();
     if !tui::confirm("Continue with setup?", false)? {
         tui::error("Cancelled. Nothing was changed.");
-        return Ok(());
+        return Ok(false);
     }
 
     let scope = configure::detect_scope(cfg);
     // Server configuration phase: the exact same stages as in `wepics-get`.
     let answers = configure::prompt(cfg, scope, &ConfigureOverrides::default())?;
     let launcher = layout.launcher_binary();
-    configure::apply(cfg, scope, &answers, &launcher, &layout.install_dir)?;
-    println!();
-    tui::note("Open a new terminal for PATH changes to take effect.");
-    Ok(())
+    let started = configure::apply(cfg, scope, &answers, &launcher, &layout.install_dir)?;
+    if !started {
+        println!();
+        tui::note("Open a new terminal for PATH changes to take effect.");
+    }
+    Ok(started)
 }
 
 pub fn write_server_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {

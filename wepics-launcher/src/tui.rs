@@ -179,6 +179,7 @@ pub fn note(text: &str) {
 /// Info callout (`i` blue).
 pub fn info(text: &str) {
     println!("{}  {}", blue("i"), bold(text));
+    println!("{}", bar());
 }
 
 /// Non-blocking warning (`▲` yellow).

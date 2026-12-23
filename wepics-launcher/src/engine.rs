@@ -267,19 +267,19 @@ fn stop_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
                 "the server is running but its PID file is missing; stop it from the process list"
             );
         }
-        println!("Wepics Server is not running");
+        crate::tui::info("Wepics Server is not running");
         return Ok(());
     };
 
     if !platform::process_alive(pid) {
         let _ = fs::remove_file(&layout.pid_file);
-        println!("Wepics Server is not running (removed a stale PID file)");
+        crate::tui::info("Wepics Server is not running (removed a stale PID file)");
         return Ok(());
     }
 
     platform::terminate(pid)?;
     let _ = fs::remove_file(&layout.pid_file);
-    println!("Wepics Server stopped");
+    crate::tui::info("Wepics Server stopped");
     Ok(())
 }
 
@@ -289,7 +289,7 @@ fn stop_docker(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
         return Ok(());
     }
     run_docker_compose(cfg, layout, &["down", "--remove-orphans"])?;
-    println!("Wepics Server stopped");
+    crate::tui::info("Wepics Server stopped");
     Ok(())
 }
 

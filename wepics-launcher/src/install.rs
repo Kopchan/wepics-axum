@@ -76,10 +76,10 @@ pub fn run(cfg: &mut LauncherConfig, opts: &InstallOptions) -> Result<()> {
     crate::setup::write_server_config(cfg, &layout)?;
 
     let saved = cfg.save_to(&layout.config_path)?;
-    println!(
+    crate::tui::note(&format!(
         "Launcher configuration: {}",
         crate::tui::display_path(&saved)
-    );
+    ));
 
     if !opts.no_start && ui::confirm("Start Wepics Server now?", true) {
         engine::start(cfg, &layout)?;
@@ -87,9 +87,9 @@ pub fn run(cfg: &mut LauncherConfig, opts: &InstallOptions) -> Result<()> {
 
     if !opts.skip_confirm {
         println!();
-        println!("Next steps:");
-        println!("  wepics setup    add it to PATH and configure login startup");
-        println!("  wepics status   show the current state");
+        crate::tui::note("Next steps:");
+        crate::tui::note("  wepics setup    add it to PATH and configure login startup");
+        crate::tui::note("  wepics status   show the current state");
     }
     Ok(())
 }
@@ -173,13 +173,13 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
     if layout.server_binary.is_file() && !opts.force {
         let installed = server_version(&layout.server_binary);
         if let Some(version) = &installed {
-            println!("Installed server: {version}");
+            crate::tui::note(&format!("Installed server: {version}"));
         }
         if !ui::confirm(
             &format!("Install {} over the existing files?", release.tag_name),
             true,
         ) {
-            println!("Cancelled");
+            crate::tui::error("Cancelled");
             return Ok(());
         }
     }
@@ -188,11 +188,11 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
         engine::status(cfg, layout),
         engine::Status::Running { pid: Some(_), .. }
     ) {
-        println!("Stopping the running server before replacing its files...");
+        crate::tui::note("Stopping the running server before replacing its files...");
         engine::stop(cfg, layout)?;
     }
     if crate::tray::running_pid(cfg).is_some() {
-        println!("Stopping the running tray before replacing its files...");
+        crate::tui::note("Stopping the running tray before replacing its files...");
         crate::tray::stop_if_running(layout)?;
     }
     platform::stop_installation_processes(&layout.install_dir)?;
@@ -200,11 +200,11 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
     let temp = temp_dir()?;
     let result = (|| -> Result<()> {
         let archive = temp.join(&asset.name);
-        println!(
+        crate::tui::note(&format!(
             "Downloading {} ({:.1} MiB)...",
             asset.name,
             asset.size as f64 / 1024.0 / 1024.0
-        );
+        ));
         download(&asset.browser_download_url, &archive)?;
 
         let unpack = temp.join("unpack");
@@ -229,19 +229,25 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
         );
     }
     if let Some(version) = server_version(&layout.server_binary) {
-        println!("Installed Wepics Server {version}");
+        crate::tui::note(&format!("Installed Wepics Server {version}"));
     } else {
-        println!(
+        crate::tui::note(&format!(
             "Installed Wepics Server into {}",
-            layout.install_dir.display()
-        );
+            crate::tui::display_path(&layout.install_dir)
+        ));
     }
-    println!(
+    crate::tui::note(&format!(
         "  server: {}",
         crate::tui::display_path(&layout.server_binary)
-    );
-    println!("  data:   {}", crate::tui::display_path(&layout.data_dir));
-    println!("  media:  {}", crate::tui::display_path(&layout.media_dir));
+    ));
+    crate::tui::note(&format!(
+        "  data:   {}",
+        crate::tui::display_path(&layout.data_dir)
+    ));
+    crate::tui::note(&format!(
+        "  media:  {}",
+        crate::tui::display_path(&layout.media_dir)
+    ));
     Ok(())
 }
 
@@ -259,13 +265,16 @@ fn install_docker(cfg: &LauncherConfig, layout: &Layout, _opts: &InstallOptions)
     fs::create_dir_all(&layout.media_dir)?;
     engine::write_compose(cfg, layout)?;
 
-    println!("Wepics Server is configured for Docker.");
-    println!("  image:   {}", cfg.docker.image);
-    println!(
+    crate::tui::note("Wepics Server is configured for Docker.");
+    crate::tui::note(&format!("  image:   {}", cfg.docker.image));
+    crate::tui::note(&format!(
         "  compose: {}",
         crate::tui::display_path(&layout.compose_file)
-    );
-    println!("  media:   {}", crate::tui::display_path(&layout.media_dir));
+    ));
+    crate::tui::note(&format!(
+        "  media:   {}",
+        crate::tui::display_path(&layout.media_dir)
+    ));
 
     if ui::confirm("Download the container image now?", true) {
         let status = Command::new("docker")
@@ -368,7 +377,8 @@ fn download(url: &str, destination: &Path) -> Result<()> {
             last_report = written;
             if ui::interactive() {
                 print!(
-                    "\r  {:.1} / {:.1} MiB",
+                    "\r\x1b[2K{}  {:.1} / {:.1} MiB",
+                    crate::tui::bar(),
                     written as f64 / 1024.0 / 1024.0,
                     total as f64 / 1024.0 / 1024.0
                 );

@@ -1358,8 +1358,9 @@ pub fn initialize_library(cfg: &LauncherConfig, sources: &[PathBuf]) -> Result<(
     Ok(())
 }
 
-/// Entry point for `wepics library`.
-pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
+/// Opens the full-screen library editor. Existing default media folders are
+/// added automatically, with checkboxes the user can uncheck in the tree.
+pub fn run_editor(cfg: &mut LauncherConfig) -> Result<()> {
     if !ui::interactive() {
         bail!("`wepics library` is interactive; run it from a terminal");
     }
@@ -1370,21 +1371,11 @@ pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
     }
     let mut store = Store::open(cfg)?;
     if store.external_source_count()? == 0 {
-        let defaults: Vec<PathBuf> = default_media_dirs()
-            .into_iter()
-            .filter(|path| !store.has_source_path(path).unwrap_or(false))
-            .collect();
-        if !defaults.is_empty() {
-            let names: Vec<String> = defaults.iter().map(|p| p.display().to_string()).collect();
-            if ui::confirm(
-                &format!("Add your default media folders ({})?", names.join(", ")),
-                true,
-            ) {
-                for dir in defaults {
-                    if let Err(err) = store.add_source(store.root_id(), &dir) {
-                        ui::warn(format!("could not add {}: {err:#}", dir.display()));
-                    }
-                }
+        for dir in default_media_dirs() {
+            if !store.has_source_path(&dir).unwrap_or(false)
+                && let Err(err) = store.add_source(store.root_id(), &dir)
+            {
+                ui::warn(format!("could not add {}: {err:#}", dir.display()));
             }
         }
     }
@@ -1396,6 +1387,12 @@ pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
     {
         ui::warn(format!("could not refresh compose.yaml: {err:#}"));
     }
+    result
+}
+
+/// Entry point for `wepics library`.
+pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
+    let result = run_editor(cfg);
     if result.is_ok() {
         println!("Restart the server to apply library changes.");
     }

@@ -32,14 +32,24 @@ pub struct GetOptions {
 pub fn run(opts: &GetOptions) -> Result<()> {
     tui::intro("Wepics Get Installer", env!("CARGO_PKG_VERSION"));
     let result = run_inner(opts);
-    tui::outro();
     match result {
-        Err(err) if tui::is_cancelled(&err) => Ok(()),
-        other => other,
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            tui::outro();
+            Ok(())
+        }
+        Err(err) if tui::is_cancelled(&err) => {
+            tui::outro();
+            Ok(())
+        }
+        Err(err) => {
+            tui::outro();
+            Err(err)
+        }
     }
 }
 
-fn run_inner(opts: &GetOptions) -> Result<()> {
+fn run_inner(opts: &GetOptions) -> Result<bool> {
     tui::stage(
         1,
         2,
@@ -52,7 +62,7 @@ fn run_inner(opts: &GetOptions) -> Result<()> {
         println!("Administrator privileges are required for a system install.");
         println!("Restarting the installer with elevated privileges...");
         platform::elevate_self()?;
-        return Ok(());
+        return Ok(false);
     }
 
     let default_dir = scope_default_dir(scope);
@@ -115,11 +125,11 @@ fn run_inner(opts: &GetOptions) -> Result<()> {
                 let _ = platform::disable_system_autostart();
                 install::remove_installed_files(&old_layout)?;
                 tui::done("Wepics Server was stopped and removed; data/ and media/ were kept.");
-                return Ok(());
+                return Ok(false);
             }
             _ => {
                 tui::error("Cancelled. Nothing was changed.");
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -131,6 +141,20 @@ fn run_inner(opts: &GetOptions) -> Result<()> {
         let (data, media) = system_data_dirs();
         cfg.native.data = data;
         cfg.native.media = media;
+    }
+
+    if !already_confirmed
+        && !opts.yes
+        && !tui::confirm(
+            &format!(
+                "Install Wepics Server into {}?",
+                tui::display_path(&install_dir)
+            ),
+            true,
+        )?
+    {
+        tui::error("Cancelled. Nothing was changed.");
+        return Ok(false);
     }
 
     let overrides = ConfigureOverrides {
@@ -163,20 +187,6 @@ fn run_inner(opts: &GetOptions) -> Result<()> {
         ],
     );
 
-    if !already_confirmed
-        && !opts.yes
-        && !tui::confirm(
-            &format!(
-                "Install Wepics Server into {}?",
-                tui::display_path(&install_dir)
-            ),
-            true,
-        )?
-    {
-        tui::error("Cancelled. Nothing was changed.");
-        return Ok(());
-    }
-
     if answers.engine == EngineMode::Docker {
         ensure_docker()?;
     }
@@ -202,8 +212,7 @@ fn run_inner(opts: &GetOptions) -> Result<()> {
         );
     }
 
-    configure::apply(&mut cfg, scope, &answers, &launcher, &install_dir)?;
-    Ok(())
+    configure::apply(&mut cfg, scope, &answers, &launcher, &install_dir)
 }
 
 fn choose_scope(requested: Option<InstallScope>) -> Result<InstallScope> {
