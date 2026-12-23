@@ -2071,6 +2071,45 @@ fn internal_short_path(path: &Path, layout: &Layout) -> Option<String> {
     }
 }
 
+fn relative_short_path(path: &Path, base: &Path) -> Option<String> {
+    let relative = path.strip_prefix(base).ok()?;
+    let separator = std::path::MAIN_SEPARATOR;
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
+        .collect();
+    if parts.is_empty() {
+        Some(format!(".{separator}"))
+    } else {
+        Some(format!(
+            ".{separator}{}",
+            parts.join(&separator.to_string())
+        ))
+    }
+}
+
+fn binding_source_row_path(
+    album: &AlbumNode,
+    binding: &AlbumBinding,
+    root_id: i64,
+    layout: &Layout,
+) -> String {
+    let base = if album.id == root_id {
+        Some(layout.install_dir.clone())
+    } else {
+        album.primary_binding().map(binding_real_path)
+    };
+    let real = binding_real_path(binding);
+    let mut text = base
+        .as_deref()
+        .and_then(|base| relative_short_path(&real, base))
+        .unwrap_or_else(|| binding_display_path(binding, layout));
+    if binding.source_id == "internal" && !text.ends_with(" (internal)") {
+        text.push_str(" (internal)");
+    }
+    text
+}
+
 fn binding_display_path(binding: &AlbumBinding, layout: &Layout) -> String {
     let real = binding_real_path(binding);
     let mut text = if binding.source_id == "internal" {
@@ -2092,13 +2131,18 @@ fn album_real_path(album: &AlbumNode) -> Option<PathBuf> {
     album.primary_binding().map(binding_real_path)
 }
 
-fn virtual_names(albums: &[AlbumNode], album: &AlbumNode, root_id: i64) -> Vec<String> {
+fn virtual_names_until(
+    albums: &[AlbumNode],
+    album: &AlbumNode,
+    root_id: i64,
+    stop_id: Option<i64>,
+) -> Vec<String> {
     let by_id: HashMap<i64, &AlbumNode> = albums.iter().map(|node| (node.id, node)).collect();
     let mut names = Vec::new();
     let mut current = Some(album);
     let mut guard = 0;
     while let Some(node) = current {
-        if node.id == root_id {
+        if node.id == root_id || Some(node.id) == stop_id {
             break;
         }
         names.push(node.path_name.clone());
@@ -2141,7 +2185,11 @@ fn album_path_suffix(
                 .components()
                 .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
                 .collect();
-            let names = virtual_names(albums, album, root_id);
+            let owner_id = albums
+                .iter()
+                .find(|node| node.bindings.iter().any(|item| item.id == context.id))
+                .map(|node| node.id);
+            let names = virtual_names_until(albums, album, root_id, owner_id);
             if components.len() == names.len()
                 && components
                     .iter()
@@ -2157,7 +2205,7 @@ fn album_path_suffix(
         return Some(binding_suffix(binding, layout));
     }
     let real = binding_real_path(binding);
-    let names = virtual_names(albums, album, root_id);
+    let names = virtual_names_until(albums, album, root_id, None);
     let basename = real
         .file_name()
         .and_then(|name| name.to_str())
@@ -2375,7 +2423,12 @@ fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
             RowKind::Album => {
                 album_path_suffix(&albums, album, store.root_id, row.source_context, layout)
             }
-            RowKind::Source { binding, .. } => Some(binding_suffix(binding, layout)),
+            RowKind::Source { binding, .. } => Some(binding_source_row_path(
+                album,
+                binding,
+                store.root_id,
+                layout,
+            )),
         };
         let left = match row.kind {
             RowKind::Album => {
@@ -3569,6 +3622,54 @@ mod tests {
         assert_eq!(day_album.parent_id, Some(root));
         assert!(day.is_dir());
         assert!(albums.iter().any(|album| album.id == source_album));
+    }
+
+    #[test]
+    fn nested_album_source_paths_are_relative_to_the_album_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let export_real = dir.path().join("Pictures").join("Export");
+        fs::create_dir_all(export_real.join("ico3")).unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        cfg.native.media = dir.path().join("media");
+        let layout = Layout::new(&cfg);
+        let export = export_real.to_string_lossy().to_string();
+        let album = AlbumNode {
+            id: 2,
+            parent_id: Some(1),
+            path_name: "Export".to_string(),
+            path: "Pictures/Export".to_string(),
+            order_level: 0,
+            sort_name: String::new(),
+            bindings: vec![
+                AlbumBinding {
+                    id: 10,
+                    source_id: "pictures".to_string(),
+                    real_path: export.clone(),
+                    rel_path: "Export".to_string(),
+                    mode: "on".to_string(),
+                    include_children: true,
+                    flat: false,
+                    effective: true,
+                },
+                AlbumBinding {
+                    id: 11,
+                    source_id: "pictures".to_string(),
+                    real_path: export,
+                    rel_path: "Export/ico3".to_string(),
+                    mode: "on".to_string(),
+                    include_children: true,
+                    flat: false,
+                    effective: true,
+                },
+            ],
+            effective: true,
+        };
+        let separator = std::path::MAIN_SEPARATOR;
+        let first = binding_source_row_path(&album, &album.bindings[0], 1, &layout);
+        let second = binding_source_row_path(&album, &album.bindings[1], 1, &layout);
+        assert_eq!(first, format!(".{separator}"));
+        assert_eq!(second, format!(".{separator}ico3"));
     }
 
     #[test]
