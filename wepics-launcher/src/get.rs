@@ -203,6 +203,7 @@ fn run_inner(opts: &GetOptions) -> Result<bool> {
             skip_confirm: true,
         },
     )?;
+    println!("{}", tui::bar());
 
     let launcher = install_dir.join(launcher_name());
     if !launcher.is_file() {

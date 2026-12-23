@@ -73,6 +73,16 @@ pub fn cyan_bold(text: impl AsRef<str>) -> String {
 pub fn gold(text: impl AsRef<str>) -> String {
     paint("38;5;178", text)
 }
+pub fn gold_bold(text: impl AsRef<str>) -> String {
+    paint("1;38;5;178", text)
+}
+pub fn highlight(text: impl AsRef<str>) -> String {
+    if color_enabled() {
+        format!("\x1b[48;5;24;97m{}\x1b[0m", text.as_ref())
+    } else {
+        format!("> {}", text.as_ref())
+    }
+}
 
 fn user_home() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -257,6 +267,7 @@ pub struct RawTerminal {
 
 impl RawTerminal {
     pub fn enter() -> Result<Self> {
+        disable_mouse_reporting();
         #[cfg(unix)]
         {
             let mut termios = unsafe { std::mem::zeroed::<libc::termios>() };
@@ -285,7 +296,6 @@ impl RawTerminal {
             {
                 bail!("cannot read console settings");
             }
-            disable_mouse_reporting();
             unsafe { SetConsoleMode(input, raw_mode(input_mode)) };
             unsafe { SetConsoleMode(output, output_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) };
             Ok(Self {
