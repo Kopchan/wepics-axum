@@ -285,3 +285,102 @@ async fn library_mode_without_sources_uses_path_media_as_internal_source() {
     assert_eq!(binding_count, 1);
     drop(dir);
 }
+
+#[tokio::test]
+async fn album_with_additional_source_indexes_and_serves_both_folders() {
+    let dir = common::workspace_tempdir();
+    let first = dir.path().join("First");
+    let second = dir.path().join("Second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("public")
+        .join("assets")
+        .join("icon");
+    std::fs::write(
+        first.join("a.png"),
+        std::fs::read(icon.join("app24.png")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        second.join("b.png"),
+        std::fs::read(icon.join("app48.png")).unwrap(),
+    )
+    .unwrap();
+    let (dir, state) = library_state(
+        vec![
+            MediaSourceConfig {
+                id: "first".to_string(),
+                path: first.clone(),
+                kind: "folder".to_string(),
+                enabled: true,
+                virtual_parent: String::new(),
+            },
+            MediaSourceConfig {
+                id: "second".to_string(),
+                path: second.clone(),
+                kind: "folder".to_string(),
+                enabled: true,
+                virtual_parent: String::new(),
+            },
+        ],
+        "Library",
+    )
+    .await;
+    let _ = dir;
+    let first_album: i64 = sqlx::query_scalar("SELECT id FROM albums WHERE path_name = 'First'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let second_album: i64 = sqlx::query_scalar("SELECT id FROM albums WHERE path_name = 'Second'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE album_sources SET album_id = ?1, position = 1 WHERE album_id = ?2")
+        .bind(first_album)
+        .bind(second_album)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM albums WHERE id = ?1")
+        .bind(second_album)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let album: Album = sqlx::query_as(
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, \
+                order_level, access, hidden, title, description, indexed_at, sort_name, \
+                created_at, updated_at FROM albums WHERE id = ?1",
+    )
+    .bind(first_album)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: false,
+        },
+    );
+    wait_for_indexed(&state, album.id, since).await;
+    wait_for_media_count(&state, "First", 2).await;
+    let media_rows: Vec<wepics_server::models::Media> = sqlx::query_as(
+        "SELECT id, name, hash, \"type\", album_id, width, height, duration_sec, framerate, \
+                frame_count, date, size, rating_level, sort_name, created_at, updated_at \
+         FROM media WHERE album_id = ?1 ORDER BY name",
+    )
+    .bind(album.id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(media_rows.len(), 2);
+    let a_path = state.media_path(&album, &media_rows[0]).await.unwrap();
+    let b_path = state.media_path(&album, &media_rows[1]).await.unwrap();
+    assert!(a_path.is_file(), "{}", a_path.display());
+    assert!(b_path.is_file(), "{}", b_path.display());
+    assert!(a_path.starts_with(&first));
+    assert!(b_path.starts_with(&second));
+}

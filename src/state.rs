@@ -243,10 +243,36 @@ impl AppState {
         Some(dir)
     }
 
+    /// All folders that hold an album's files. Library albums may combine
+    /// several real folders; other modes have exactly one.
+    pub async fn album_dirs(&self, album: &Album) -> Vec<PathBuf> {
+        if self.config.media.mode == LibraryMode::Library {
+            return crate::library::album_dirs(&self.db, &self.config, album.id).await;
+        }
+        self.album_dir(album).await.into_iter().collect()
+    }
+
+    /// Resolves a single library binding to its real folder.
+    pub async fn source_dir(&self, source: &crate::library::AlbumSource) -> Option<PathBuf> {
+        crate::library::source_dir(&self.db, &self.config, &source.source_id, &source.rel_path)
+            .await
+    }
+
     /// Path of a stored file inside its album folder.
     pub async fn media_path(&self, album: &Album, media: &Media) -> Option<PathBuf> {
         if !is_safe_segment(&media.name) {
             return None;
+        }
+        if self.config.media.mode == LibraryMode::Library {
+            let dirs = self.album_dirs(album).await;
+            for dir in &dirs {
+                let candidate = dir.join(&media.name);
+                if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+                    return Some(candidate);
+                }
+            }
+            let dir = dirs.into_iter().next()?;
+            return Some(dir.join(&media.name));
         }
         let dir = self.album_dir(album).await?;
         Some(dir.join(&media.name))

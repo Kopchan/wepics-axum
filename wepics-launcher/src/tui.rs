@@ -1,8 +1,10 @@
 //! Colored clack-style terminal wizard primitives (arrows/space/enter controls).
 
+#[allow(unused_imports)]
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
@@ -388,12 +390,65 @@ pub enum Key {
     CtrlC,
 }
 
+#[cfg(unix)]
+fn read_byte() -> Option<u8> {
+    let mut byte = 0u8;
+    let read = unsafe { libc::read(0, (&mut byte as *mut u8).cast::<libc::c_void>(), 1) };
+    (read == 1).then_some(byte)
+}
+
+#[cfg(windows)]
+fn read_byte() -> Option<u8> {
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let mut byte = 0u8;
+    let mut read = 0u32;
+    let ok = unsafe { ReadFile(handle, &mut byte, 1, &mut read, std::ptr::null_mut()) };
+    (ok != 0 && read == 1).then_some(byte)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_byte() -> Option<u8> {
     let mut byte = [0u8; 1];
     match io::stdin().read(&mut byte) {
         Ok(1) => Some(byte[0]),
         _ => None,
     }
+}
+
+#[cfg(unix)]
+fn input_ready(timeout: Duration) -> bool {
+    let mut fd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut fd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) > 0 }
+}
+
+#[cfg(windows)]
+fn input_ready(timeout: Duration) -> bool {
+    use windows_sys::Win32::System::Console::{
+        GetNumberOfConsoleInputEvents, GetStdHandle, STD_INPUT_HANDLE,
+    };
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let started = Instant::now();
+    loop {
+        let mut events = 0u32;
+        if unsafe { GetNumberOfConsoleInputEvents(handle, &mut events) } != 0 && events > 0 {
+            return true;
+        }
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn input_ready(_timeout: Duration) -> bool {
+    true
 }
 
 pub fn read_key() -> Option<Key> {
@@ -404,6 +459,9 @@ pub fn read_key() -> Option<Key> {
         b' ' => Key::Space,
         127 | 8 => Key::Backspace,
         27 => {
+            if !input_ready(Duration::from_millis(30)) {
+                return Some(Key::Escape);
+            }
             let Some(second) = read_byte() else {
                 return Some(Key::Escape);
             };

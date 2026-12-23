@@ -107,6 +107,56 @@ pub async fn album_source(pool: &SqlitePool, album_id: i64) -> Option<AlbumSourc
     .flatten()
 }
 
+/// All folders attached to an album. An album may combine several sources.
+pub async fn album_sources_for_album(pool: &SqlitePool, album_id: i64) -> Vec<AlbumSource> {
+    sqlx::query_as(
+        "SELECT id, album_id, source_id, rel_path, mode, include_children, position \
+         FROM album_sources WHERE album_id = ?1 ORDER BY position, id",
+    )
+    .bind(album_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+}
+
+/// Resolves one source binding to its absolute folder.
+pub async fn source_dir(
+    pool: &SqlitePool,
+    config: &AppConfig,
+    source_id: &str,
+    rel_path: &str,
+) -> Option<PathBuf> {
+    let base = match &config.media.sources_root {
+        Some(root) => root.join(source_id),
+        None => {
+            let real = sqlx::query_scalar::<_, String>(
+                "SELECT real_path FROM media_sources WHERE id = ?1",
+            )
+            .bind(source_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()?;
+            PathBuf::from(real)
+        }
+    };
+    Some(base.join(safe_rel_path(rel_path)?))
+}
+
+/// Resolves every folder attached to an album.
+pub async fn album_dirs(pool: &SqlitePool, config: &AppConfig, album_id: i64) -> Vec<PathBuf> {
+    if config.media.mode != LibraryMode::Library {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
+    for binding in album_sources_for_album(pool, album_id).await {
+        if let Some(dir) = source_dir(pool, config, &binding.source_id, &binding.rel_path).await {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
 pub async fn album_source_for_source(pool: &SqlitePool, source_id: &str) -> Option<AlbumSource> {
     sqlx::query_as(
         "SELECT id, album_id, source_id, rel_path, mode, include_children, position \

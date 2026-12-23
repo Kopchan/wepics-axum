@@ -297,14 +297,14 @@ async fn sync_one(
     count_totals: bool,
 ) -> IndexResult<AlbumSyncStats> {
     let library_mode = state.config.media.mode == LibraryMode::Library;
-    let source_info = if library_mode {
-        library::album_source(&state.db, album.id).await
+    let source_infos: Vec<library::AlbumSource> = if library_mode {
+        library::album_sources_for_album(&state.db, album.id).await
     } else {
-        None
+        Vec::new()
     };
 
     if library_mode {
-        if source_info.is_none() {
+        if source_infos.is_empty() {
             // A pure virtual album has no folder of its own. Clear any stale
             // direct media and walk its child albums instead.
             clear_album_media(state, album.id, progress).await?;
@@ -325,9 +325,20 @@ async fn sync_one(
         }
     }
 
-    let Some(dir) = state.album_dir(album).await else {
-        return Err(format!("album `{}` has an unsafe path", album.hash).into());
-    };
+    let mut source_dirs: Vec<(Option<library::AlbumSource>, PathBuf)> = Vec::new();
+    if library_mode {
+        for source in &source_infos {
+            let Some(dir) = state.source_dir(source).await else {
+                return Err(format!("album `{}` has an unsafe path", album.hash).into());
+            };
+            source_dirs.push((Some(source.clone()), dir));
+        }
+    } else {
+        let Some(dir) = state.album_dir(album).await else {
+            return Err(format!("album `{}` has an unsafe path", album.hash).into());
+        };
+        source_dirs.push((None, dir));
+    }
 
     // Per-album counters start over with every folder, so a client viewing a
     // descendant of a nested job sees that album's own bar, not the job total.
@@ -339,10 +350,24 @@ async fn sync_one(
 
     // Listing names is cheap (no per-file `metadata`), so the total is known
     // before the slow part starts and the progress bar can advance smoothly.
-    let entries = read_sorted_entries(&dir)
-        .await
-        .map_err(|err| step("read album directory", err))?;
-    let (dirs, media) = classify_entries(entries, &album.path, &state.config.indexer.support).await;
+    let mut dirs: Vec<(ScannedDir, Option<library::AlbumSource>)> = Vec::new();
+    let mut media: Vec<MediaEntry> = Vec::new();
+    let mut seen_media_names: HashSet<String> = HashSet::new();
+    for (source, dir) in &source_dirs {
+        let entries = read_sorted_entries(dir)
+            .await
+            .map_err(|err| step("read album directory", err))?;
+        let (child_dirs, media_entries) =
+            classify_entries(entries, &album.path, &state.config.indexer.support).await;
+        for child in child_dirs {
+            dirs.push((child, source.clone()));
+        }
+        for entry in media_entries {
+            if seen_media_names.insert(entry.name.clone()) {
+                media.push(entry);
+            }
+        }
+    }
 
     // Directories are fully discovered by the listing pass, so count them as
     // done right away; only the (potentially long) metadata/insert phase is
@@ -573,11 +598,11 @@ async fn sync_one(
         // Subdirectories are child albums. They are created here and indexed
         // lazily when their own info is requested, or as part of a nested job.
         let mut new_albums = 0_u64;
-        for (index, child) in dirs.iter().enumerate() {
-            let rel_path = source_info
+        for (index, (child, child_source)) in dirs.iter().enumerate() {
+            let rel_path = child_source
                 .as_ref()
                 .map(|src| library::join_rel_path(&src.rel_path, &child.name));
-            if let (Some(src), Some(rel_path)) = (&source_info, &rel_path) {
+            if let (Some(src), Some(rel_path)) = (child_source, &rel_path) {
                 // A physically nested folder may have been moved elsewhere in
                 // the virtual tree. Its real folder is already bound there, so
                 // do not recreate a second virtual copy under this parent.
@@ -614,7 +639,7 @@ async fn sync_one(
             .map_err(|err| step(&format!("insert child album `{}`", child.name), err))?;
             new_albums += inserted.rows_affected();
 
-            if let (Some(src), Some(rel_path)) = (&source_info, &rel_path) {
+            if let (Some(src), Some(rel_path)) = (child_source, &rel_path) {
                 let child_id: Option<i64> =
                     sqlx::query_scalar("SELECT id FROM albums WHERE path = ?1")
                         .bind(&child.path)
@@ -622,27 +647,18 @@ async fn sync_one(
                         .await
                         .map_err(|err| step("select child album", err))?;
                 if let Some(child_id) = child_id {
-                    let bindings: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM album_sources WHERE album_id = ?1",
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO album_sources \
+                            (album_id, source_id, rel_path, mode, include_children, position) \
+                         VALUES (?1, ?2, ?3, 'inherit', 1, ?4)",
                     )
                     .bind(child_id)
-                    .fetch_one(&mut *tx)
+                    .bind(&src.source_id)
+                    .bind(rel_path)
+                    .bind(index as i64)
+                    .execute(&mut *tx)
                     .await
-                    .map_err(|err| step("count child sources", err))?;
-                    if bindings == 0 {
-                        sqlx::query(
-                            "INSERT OR IGNORE INTO album_sources \
-                                (album_id, source_id, rel_path, mode, include_children, position) \
-                             VALUES (?1, ?2, ?3, 'inherit', 1, ?4)",
-                        )
-                        .bind(child_id)
-                        .bind(&src.source_id)
-                        .bind(rel_path)
-                        .bind(index as i64)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|err| step("bind child album source", err))?;
-                    }
+                    .map_err(|err| step("bind child album source", err))?;
                 }
             }
         }
@@ -862,16 +878,23 @@ async fn sync_tree(state: &AppState, album: &Album, progress: &mut Progress) -> 
         progress.dirs_total = 0;
         progress.publish(album, IndexPhase::Scanning, false, None);
     } else {
-        let Some(dir) = state.album_dir(album).await else {
+        let dirs = state.album_dirs(album).await;
+        if dirs.is_empty() {
             return Err(format!("album `{}` has an unsafe path", album.hash).into());
-        };
-        let canonical = tokio::fs::canonicalize(&dir).await?;
-        let (files_total, dirs_total) =
-            count_tree(&dir, album, progress, &state.config.indexer.support).await?;
+        }
+        let mut files_total = 0_u64;
+        let mut dirs_total = 0_u64;
+        for dir in &dirs {
+            let canonical = tokio::fs::canonicalize(dir).await?;
+            let (files, dirs_found) =
+                count_tree(dir, album, progress, &state.config.indexer.support).await?;
+            files_total += files;
+            dirs_total += dirs_found;
+            visited_dirs.insert(canonical);
+        }
         progress.files_total = files_total;
         progress.dirs_total = dirs_total;
         progress.publish(album, IndexPhase::Scanning, false, None);
-        visited_dirs.insert(canonical);
     }
 
     sync_subtree(
@@ -903,16 +926,23 @@ async fn sync_subtree(
             continue;
         };
 
-        if let Some(child_dir) = state.album_dir(&child).await {
-            let canonical = match tokio::fs::canonicalize(&child_dir).await {
-                Ok(path) => path,
-                Err(err) => {
-                    tracing::warn!("skipping child `{}`: {err}", child_dir.display());
-                    continue;
+        let child_dirs = state.album_dirs(&child).await;
+        if !child_dirs.is_empty() {
+            let mut any_new = false;
+            for child_dir in &child_dirs {
+                let canonical = match tokio::fs::canonicalize(child_dir).await {
+                    Ok(path) => path,
+                    Err(err) => {
+                        tracing::warn!("skipping child `{}`: {err}", child_dir.display());
+                        continue;
+                    }
+                };
+                // A symlink can point at an ancestor (or itself); do not walk in circles.
+                if visited_dirs.insert(canonical) {
+                    any_new = true;
                 }
-            };
-            // A symlink can point at an ancestor (or itself); do not walk in circles.
-            if !visited_dirs.insert(canonical) {
+            }
+            if !any_new {
                 continue;
             }
         } else if state.config.media.mode != LibraryMode::Library
