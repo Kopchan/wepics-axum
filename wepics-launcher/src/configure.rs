@@ -124,8 +124,8 @@ fn choose_storage(
         storage::default_external_media_dir()
     };
     let options = vec![
-        format!("Internal — {}", internal.display()),
-        format!("External folder — {}", external.display()),
+        format!("Internal — {}", tui::display_path(&internal)),
+        format!("External folder — {}", tui::display_path(&external)),
         "Virtual Library — real folders as sources (Pictures, Videos, Music)".to_string(),
     ];
     let forced_media =
@@ -184,30 +184,27 @@ fn choose_storage(
     let database_options = vec![
         format!(
             "Internal — {}",
-            database_path_for(
+            tui::display_path(&database_path_for(
                 &preview.data_dir,
                 &preview.media_dir,
                 DatabaseLocation::Internal
-            )
-            .display()
+            ))
         ),
         format!(
             "Inside the media folder — {}",
-            database_path_for(
+            tui::display_path(&database_path_for(
                 &preview.data_dir,
                 &preview.media_dir,
                 DatabaseLocation::Inside
-            )
-            .display()
+            ))
         ),
         format!(
             "Beside the media folder — {}",
-            database_path_for(
+            tui::display_path(&database_path_for(
                 &preview.data_dir,
                 &preview.media_dir,
                 DatabaseLocation::Beside
-            )
-            .display()
+            ))
         ),
     ];
     let database = if let Some(database) = requested.database {
@@ -245,7 +242,7 @@ fn choose_storage(
         } else {
             let options: Vec<String> = defaults
                 .iter()
-                .map(|path| path.display().to_string())
+                .map(|path| tui::display_path(path))
                 .collect();
             let flags = tui::multi_select(
                 "Add default media folders to the Library",
@@ -285,7 +282,7 @@ pub fn prompt(
 
     let path_label = format!(
         "Add {} to {} PATH?",
-        layout.install_dir.display(),
+        tui::display_path(&layout.install_dir),
         match scope {
             InstallScope::User => "user",
             InstallScope::System => "system",
@@ -422,7 +419,7 @@ pub fn apply(
         println!(
             "{}  Added {} to PATH.",
             tui::bar(),
-            layout.install_dir.display()
+            tui::display_path(&layout.install_dir)
         );
     }
 
@@ -447,11 +444,11 @@ pub fn apply(
     }
 
     let saved = cfg.save_to(&layout.config_path)?;
-    println!("{}  Saved {}", tui::bar(), saved.display());
+    println!("{}  Saved {}", tui::bar(), tui::display_path(&saved));
 
     if answers.trust_cert {
         match cert::trust_certificate(&layout, scope == InstallScope::System) {
-            Ok(path) => println!("{}  Trusted {}", tui::bar(), path.display()),
+            Ok(path) => println!("{}  Trusted {}", tui::bar(), tui::display_path(&path)),
             Err(err) => tui::action_warning(
                 "Trust the local self-signed HTTPS certificate?",
                 &format!("Could not add the certificate to the trust store: {err:#}"),

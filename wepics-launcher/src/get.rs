@@ -64,10 +64,14 @@ fn run_inner(opts: &GetOptions) -> Result<()> {
     if install_dir.is_dir() && existing_binary.is_file() {
         let installed = install::server_version(&existing_binary)
             .unwrap_or_else(|| "unknown version".to_string());
-        tui::done(&format!(
-            "Found Wepics Server ({installed}) in {}",
-            install_dir.display()
-        ));
+        let version = installed
+            .strip_prefix("wepics-server ")
+            .map(|value| format!("v{value}"))
+            .unwrap_or(installed);
+        tui::info_item(
+            "Found Wepics Server",
+            &format!("{version}  {}", tui::display_path(&install_dir)),
+        );
         let action = tui::select(
             "What do you want to do?",
             &[
@@ -148,13 +152,13 @@ fn run_inner(opts: &GetOptions) -> Result<()> {
         &[
             format!("Scope:     {}", scope.label()),
             format!("Engine:    {}", answers.engine),
-            format!("Directory: {}", install_dir.display()),
+            format!("Directory: {}", tui::display_path(&install_dir)),
             if answers.media == MediaLocation::Library {
                 "Media:     Virtual Library".to_string()
             } else {
-                format!("Media:     {}", preview.media_dir.display())
+                format!("Media:     {}", tui::display_path(&preview.media_dir))
             },
-            format!("Database:  {}", preview.database_path.display()),
+            format!("Database:  {}", tui::display_path(&preview.database_path)),
             format!("Version:   {}", opts.version.as_deref().unwrap_or("latest")),
         ],
     );
@@ -162,7 +166,10 @@ fn run_inner(opts: &GetOptions) -> Result<()> {
     if !already_confirmed
         && !opts.yes
         && !tui::confirm(
-            &format!("Install Wepics Server into {}?", install_dir.display()),
+            &format!(
+                "Install Wepics Server into {}?",
+                tui::display_path(&install_dir)
+            ),
             true,
         )?
     {
@@ -290,7 +297,7 @@ fn choose_dir(requested: Option<PathBuf>, default: &std::path::Path) -> Result<P
     let dir = match requested {
         Some(dir) => {
             tui::done("Install directory");
-            println!("{}  {}", tui::bar(), tui::green(dir.display().to_string()));
+            println!("{}  {}", tui::bar(), tui::dim(tui::display_path(&dir)));
             dir
         }
         None => PathBuf::from(tui::input(

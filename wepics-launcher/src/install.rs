@@ -76,7 +76,10 @@ pub fn run(cfg: &mut LauncherConfig, opts: &InstallOptions) -> Result<()> {
     crate::setup::write_server_config(cfg, &layout)?;
 
     let saved = cfg.save_to(&layout.config_path)?;
-    println!("Launcher configuration: {}", saved.display());
+    println!(
+        "Launcher configuration: {}",
+        crate::tui::display_path(&saved)
+    );
 
     if !opts.no_start && ui::confirm("Start Wepics Server now?", true) {
         engine::start(cfg, &layout)?;
@@ -233,9 +236,12 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
             layout.install_dir.display()
         );
     }
-    println!("  server: {}", layout.server_binary.display());
-    println!("  data:   {}", layout.data_dir.display());
-    println!("  media:  {}", layout.media_dir.display());
+    println!(
+        "  server: {}",
+        crate::tui::display_path(&layout.server_binary)
+    );
+    println!("  data:   {}", crate::tui::display_path(&layout.data_dir));
+    println!("  media:  {}", crate::tui::display_path(&layout.media_dir));
     Ok(())
 }
 
@@ -255,8 +261,11 @@ fn install_docker(cfg: &LauncherConfig, layout: &Layout, _opts: &InstallOptions)
 
     println!("Wepics Server is configured for Docker.");
     println!("  image:   {}", cfg.docker.image);
-    println!("  compose: {}", layout.compose_file.display());
-    println!("  media:   {}", layout.media_dir.display());
+    println!(
+        "  compose: {}",
+        crate::tui::display_path(&layout.compose_file)
+    );
+    println!("  media:   {}", crate::tui::display_path(&layout.media_dir));
 
     if ui::confirm("Download the container image now?", true) {
         let status = Command::new("docker")

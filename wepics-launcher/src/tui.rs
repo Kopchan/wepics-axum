@@ -1,6 +1,7 @@
 //! Colored clack-style terminal wizard primitives (arrows/space/enter controls).
 
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
@@ -73,13 +74,54 @@ pub fn gold(text: impl AsRef<str>) -> String {
     paint("38;5;178", text)
 }
 
+fn user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+/// Shortens a path under the current user's home directory to `~` / `~\...`.
+pub fn display_path(path: &Path) -> String {
+    if let Some(home) = user_home() {
+        if path == home {
+            return "~".to_string();
+        }
+        #[cfg(windows)]
+        {
+            let path_text = path.to_string_lossy();
+            let home_text = home.to_string_lossy();
+            let home_trimmed = home_text.trim_end_matches(['\\', '/']);
+            if path_text.len() > home_trimmed.len() {
+                let head = &path_text[..home_trimmed.len()];
+                if head.eq_ignore_ascii_case(home_trimmed) {
+                    let rest = &path_text[home_trimmed.len()..];
+                    if rest.starts_with('\\') || rest.starts_with('/') {
+                        return format!("~{}", rest.replace('/', "\\"));
+                    }
+                }
+            }
+        }
+        if let Ok(rest) = path.strip_prefix(&home) {
+            return format!("~/{}", rest.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    path.display().to_string()
+}
+
 /// Gray rail bar used by completed actions and info lines.
 pub fn bar() -> String {
     dim("│")
 }
 /// Blue rail bar used while an action is active.
 pub fn active_bar() -> String {
-    blue("│")
+    cyan("│")
 }
 
 /// `┌  Wepics Get Installer 0.2.1`
@@ -166,6 +208,13 @@ pub fn error(text: &str) {
 
 pub fn is_cancelled(err: &anyhow::Error) -> bool {
     err.to_string() == CANCELLED
+}
+
+/// Information block with a blue `i`, a gray value line and a spacing bar.
+pub fn info_item(title: &str, value: &str) {
+    println!("{}  {}", blue("i"), bold(title));
+    println!("{}  {}", bar(), dim(value));
+    println!("{}", bar());
 }
 
 /// Info block with a blue `i` and gray framed body.
@@ -406,7 +455,7 @@ pub fn select(label: &str, options: &[String], default: usize) -> Result<usize> 
     if !crate::ui::interactive() {
         println!("{}  {}", green("◇"), bold(label));
         if let Some(option) = options.get(default) {
-            println!("{}  {}", bar(), option);
+            println!("{}  {}", bar(), dim(option));
         }
         println!("{}", bar());
         return Ok(default);
@@ -418,10 +467,10 @@ pub fn select(label: &str, options: &[String], default: usize) -> Result<usize> 
     loop {
         clear_block(drawn);
         let mut block = String::new();
-        block.push_str(&format!("{}  {}\r\n", blue("◆"), bold(label)));
+        block.push_str(&format!("{}  {}\r\n", cyan("◆"), bold(label)));
         for (index, option) in options.iter().enumerate() {
             let mark = if index == selected {
-                blue("●")
+                cyan("●")
             } else {
                 dim("○")
             };
@@ -437,7 +486,7 @@ pub fn select(label: &str, options: &[String], default: usize) -> Result<usize> 
             active_bar(),
             dim("↑/↓ to navigate • Enter: confirm")
         ));
-        block.push_str(&format!("{}\r\n", blue("└")));
+        block.push_str(&format!("{}\r\n", cyan("└")));
         drawn = options.len() + 3;
         print!("{block}");
         let _ = io::stdout().flush();
@@ -462,18 +511,14 @@ pub fn select(label: &str, options: &[String], default: usize) -> Result<usize> 
     drop(_cursor);
     drop(raw);
     let chosen = options.get(selected).cloned().unwrap_or_default();
-    completed_block(label, &[green(chosen)]);
+    completed_block(label, &[dim(chosen)]);
     Ok(selected)
 }
 
 pub fn confirm(label: &str, default: bool) -> Result<bool> {
     if !crate::ui::interactive() {
         println!("{}  {}", green("◇"), bold(label));
-        println!(
-            "{}  {}",
-            bar(),
-            if default { green("Yes") } else { yellow("No") }
-        );
+        println!("{}  {}", bar(), dim(if default { "Yes" } else { "No" }));
         println!("{}", bar());
         return Ok(default);
     }
@@ -484,25 +529,25 @@ pub fn confirm(label: &str, default: bool) -> Result<bool> {
     loop {
         clear_block(drawn);
         let yes = if selected == 0 {
-            format!("{} {}", blue("●"), bold("Yes"))
+            format!("{} {}", cyan("●"), bold("Yes"))
         } else {
             format!("{} {}", dim("○"), dim("Yes"))
         };
         let no = if selected == 1 {
-            format!("{} {}", blue("●"), bold("No"))
+            format!("{} {}", cyan("●"), bold("No"))
         } else {
             format!("{} {}", dim("○"), dim("No"))
         };
         let block = format!(
             "{}  {}\r\n{}  {}   {}\r\n{}  {}\r\n{}\r\n",
-            blue("◆"),
+            cyan("◆"),
             bold(label),
             active_bar(),
             yes,
             no,
             active_bar(),
             dim("←/→ to choose • y/n • Enter: confirm"),
-            blue("└")
+            cyan("└")
         );
         drawn = 4;
         print!("{block}");
@@ -534,7 +579,7 @@ pub fn confirm(label: &str, default: bool) -> Result<bool> {
     drop(_cursor);
     drop(raw);
     let value = selected == 0;
-    completed_block(label, &[if value { green("Yes") } else { yellow("No") }]);
+    completed_block(label, &[dim(if value { "Yes" } else { "No" })]);
     Ok(value)
 }
 
@@ -549,7 +594,7 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
         for (index, option) in options.iter().enumerate() {
             if selected[index] {
                 any = true;
-                println!("{}  {}", bar(), green(format!("• {option}")));
+                println!("{}  {}", bar(), dim(format!("• {option}")));
             }
         }
         if !any {
@@ -565,10 +610,10 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
     loop {
         clear_block(drawn);
         let mut block = String::new();
-        block.push_str(&format!("{}  {}\r\n", blue("◆"), bold(label)));
+        block.push_str(&format!("{}  {}\r\n", cyan("◆"), bold(label)));
         for (index, option) in options.iter().enumerate() {
             let cursor = if index == current {
-                blue("❯")
+                cyan("❯")
             } else {
                 dim(" ")
             };
@@ -595,7 +640,7 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
             active_bar(),
             dim("↑/↓ to navigate • Space: select • Enter: confirm")
         ));
-        block.push_str(&format!("{}\r\n", blue("└")));
+        block.push_str(&format!("{}\r\n", cyan("└")));
         drawn = options.len() + 3;
         print!("{block}");
         let _ = io::stdout().flush();
@@ -627,7 +672,7 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
     let mut lines = Vec::new();
     for (index, option) in options.iter().enumerate() {
         if selected[index] {
-            lines.push(green(format!("• {option}")));
+            lines.push(dim(format!("• {option}")));
         }
     }
     if lines.is_empty() {
@@ -640,7 +685,7 @@ pub fn multi_select(label: &str, options: &[String], defaults: &[bool]) -> Resul
 pub fn input(label: &str, default: &str) -> Result<String> {
     if !crate::ui::interactive() {
         println!("{}  {}", green("◇"), bold(label));
-        println!("{}  {}", bar(), green(default));
+        println!("{}  {}", bar(), dim(default));
         println!("{}", bar());
         return Ok(default.to_string());
     }
@@ -651,20 +696,20 @@ pub fn input(label: &str, default: &str) -> Result<String> {
     let value = loop {
         let text = String::from_utf8_lossy(&bytes);
         let shown = if text.is_empty() {
-            dim(default)
+            dim(display_path(Path::new(default)))
         } else {
             bold(text.as_ref())
         };
         clear_block(drawn);
         let block = format!(
             "{}  {}\r\n{}  {}\r\n{}  {}\r\n{}\r\n",
-            blue("◆"),
+            cyan("◆"),
             bold(label),
             active_bar(),
             shown,
             active_bar(),
             dim("Enter: confirm • Backspace: delete • Ctrl+C: cancel"),
-            blue("└")
+            cyan("└")
         );
         drawn = 4;
         print!("{block}");
@@ -698,6 +743,6 @@ pub fn input(label: &str, default: &str) -> Result<String> {
     clear_block(drawn);
     drop(_cursor);
     drop(raw);
-    completed_block(label, &[green(&value)]);
+    completed_block(label, &[dim(&value)]);
     Ok(value)
 }

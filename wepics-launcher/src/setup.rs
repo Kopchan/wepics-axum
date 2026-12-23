@@ -29,7 +29,7 @@ fn run_inner(cfg: &mut LauncherConfig) -> Result<()> {
         "Installation setup",
         &[
             "current installation is kept; only server configuration changes.",
-            &format!("directory: {}", layout.install_dir.display()),
+            &format!("directory: {}", tui::display_path(&layout.install_dir)),
         ],
     );
     engine::print_status(cfg, &layout);
@@ -120,7 +120,7 @@ fn toml_quote(value: &str) -> String {
 
 pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     println!("Launcher configuration");
-    println!("  file:    {}", layout.config_path.display());
+    println!("  file:    {}", tui::display_path(&layout.config_path));
     println!("  engine:  {}", cfg.engine.mode);
     println!("  config:");
     for line in cfg.to_toml()?.lines() {
@@ -129,21 +129,24 @@ pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
 
     println!();
     println!("Resolved paths (native)");
-    println!("  install:  {}", layout.install_dir.display());
-    println!("  server:   {}", layout.server_binary.display());
-    println!("  data:     {}", layout.data_dir.display());
-    println!("  media:    {}", layout.media_dir.display());
-    println!("  database: {}", layout.database_path.display());
-    println!("  public:   {}", layout.public_dir.display());
-    println!("  tools:   {}", layout.tools_dir.display());
-    println!("  config:  {}", layout.server_config().display());
+    println!("  install:  {}", tui::display_path(&layout.install_dir));
+    println!("  server:   {}", tui::display_path(&layout.server_binary));
+    println!("  data:     {}", tui::display_path(&layout.data_dir));
+    println!("  media:    {}", tui::display_path(&layout.media_dir));
+    println!("  database: {}", tui::display_path(&layout.database_path));
+    println!("  public:   {}", tui::display_path(&layout.public_dir));
+    println!("  tools:   {}", tui::display_path(&layout.tools_dir));
+    println!("  config:  {}", tui::display_path(&layout.server_config()));
 
     println!();
     println!("Resolved paths (docker)");
-    println!("  compose: {}", layout.compose_file.display());
+    println!("  compose: {}", tui::display_path(&layout.compose_file));
     println!("  image:   {}", cfg.docker.image);
     println!("  data:    volume {}", cfg.docker.data_volume);
-    println!("  media:   {}", layout.docker_media_dir().display());
+    println!(
+        "  media:   {}",
+        tui::display_path(&layout.docker_media_dir())
+    );
 
     println!();
     println!("Startup");
@@ -163,10 +166,22 @@ pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     println!("  serve.http_port       {}", cfg.server.http_port);
     println!("  serve.https_port      {}", cfg.server.https_port);
     println!("  serve.bind_attempts   100");
-    println!("  path.data             {}", layout.data_dir.display());
-    println!("  path.media            {}", layout.media_dir.display());
-    println!("  path.database         {}", layout.database_path.display());
-    println!("  path.public           {}", layout.public_dir.display());
+    println!(
+        "  path.data             {}",
+        tui::display_path(&layout.data_dir)
+    );
+    println!(
+        "  path.media            {}",
+        tui::display_path(&layout.media_dir)
+    );
+    println!(
+        "  path.database         {}",
+        tui::display_path(&layout.database_path)
+    );
+    println!(
+        "  path.public           {}",
+        tui::display_path(&layout.public_dir)
+    );
     println!("  auth.allow_signup     true");
     println!("  auth.token_days       30");
     println!("  preview.transcode     10 seconds");

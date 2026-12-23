@@ -324,11 +324,20 @@ pub fn open(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
 pub fn print_status(cfg: &LauncherConfig, layout: &Layout) {
     println!("Wepics launcher");
     println!("  engine:  {}", cfg.engine.mode);
-    println!("  install: {}", layout.install_dir.display());
-    println!("  data:    {}", layout.data_dir.display());
-    println!("  media:   {}", layout.media_dir.display());
-    println!("  database: {}", layout.database_path.display());
-    println!("  config:  {}", layout.config_path.display());
+    println!(
+        "  install: {}",
+        crate::tui::display_path(&layout.install_dir)
+    );
+    println!("  data:    {}", crate::tui::display_path(&layout.data_dir));
+    println!("  media:   {}", crate::tui::display_path(&layout.media_dir));
+    println!(
+        "  database: {}",
+        crate::tui::display_path(&layout.database_path)
+    );
+    println!(
+        "  config:  {}",
+        crate::tui::display_path(&layout.config_path)
+    );
 
     match status(cfg, layout) {
         Status::Running { url, pid } => {
