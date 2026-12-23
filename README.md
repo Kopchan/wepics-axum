@@ -259,9 +259,11 @@ library stored in SQLite. It enables `[media] mode = "library"` in
   parent), `c` enables every nested folder explicitly, `Ctrl+Up`/`Ctrl+Down`
   (or `j`/`k`) change order, `m` moves the album to another virtual parent or adds its folder as an
   additional source of the hovered album, `f` toggles a flat folder (nested
-  files become `sub/file.jpg` names without child albums), `Space` on a
-  `source N` row toggles that source individually, `a` adds a folder source,
-  `n` creates a virtual album, `q` quits.
+  files become `sub/file.jpg` names without child albums), `c` toggles
+  include-children inheritance, `r` renames an album, `d` deletes a virtual
+  album, `s` resets to the saved state, `Space` on a `source N` row toggles
+  that source individually, `a` adds a folder source, `n` creates a virtual
+  album, `q` quits (asking whether to save or discard changes).
 - **Off folders** stay visible only to admins and their media is removed from
   the index until they are switched back on.
 - **Docker** - compose mounts every enabled source at `/sources/<id>` and sets

@@ -144,9 +144,12 @@ virtual_parent = ""       # optional virtual album path under the root
   `Left`/`Right` collapse/expand, `Space` toggles, `c` enables all nested
   folders, `Ctrl+Up`/`Ctrl+Down` (or `j`/`k`) changes order, `m` moves an album to another virtual parent or adds a folder as an
   additional source of the hovered album, `f` toggles a flat folder (nested
-  files are indexed as `sub/file.jpg` without child albums), `Space` on a
+  files are indexed as `sub/file.jpg` without child albums), `c` toggles
+  include-children inheritance for the source, `r` renames an album, `d`
+  deletes a virtual album, `s` resets to the saved state, `Space` on a
   `source N` row toggles that source individually, `a` adds a source folder
-  and `n` creates a virtual album.
+  and `n` creates a virtual album. Exiting with changes asks whether to save
+  or discard them.
 - In Docker compose every enabled source is mounted at `/sources/<id>` and the
   container gets `MEDIA_MODE=library`, `MEDIA_ROOT_NAME` and
   `MEDIA_SOURCES_ROOT=/sources`.

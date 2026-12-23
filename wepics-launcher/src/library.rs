@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use sqlx::SqlitePool;
@@ -69,6 +69,7 @@ struct AlbumBinding {
     real_path: String,
     rel_path: String,
     mode: String,
+    include_children: bool,
     flat: bool,
     effective: bool,
 }
@@ -273,26 +274,70 @@ impl Store {
         .map_err(Into::into)
     }
 
-    fn include_children(&mut self, album_id: i64) -> Result<()> {
+    fn toggle_include_children(&mut self, binding_id: i64) -> Result<bool> {
         self.block(async {
             let albums = load_albums(&self.pool).await?;
+            let mut found = None;
+            for album in &albums {
+                for binding in &album.bindings {
+                    if binding.id == binding_id {
+                        found = Some((
+                            album.id,
+                            binding.source_id.clone(),
+                            binding.rel_path.clone(),
+                            binding.include_children,
+                        ));
+                    }
+                }
+            }
+            let Some((album_id, source_id, rel_path, current)) = found else {
+                bail!("media source not found");
+            };
+            let new_value = !current;
             let subtree = subtree_ids(album_id, &albums);
+            let prefix = if rel_path.is_empty() {
+                String::new()
+            } else {
+                format!("{rel_path}/")
+            };
+            let mut descendants = Vec::new();
+            for album in &albums {
+                if album.id == album_id || !subtree.contains(&album.id) {
+                    continue;
+                }
+                let matches = album.bindings.iter().any(|binding| {
+                    binding.source_id == source_id
+                        && (rel_path.is_empty()
+                            || binding.rel_path == rel_path
+                            || binding.rel_path.starts_with(&prefix))
+                });
+                if matches {
+                    descendants.push(album.id);
+                }
+            }
             let mut tx = self.pool.begin().await?;
-            for id in &subtree {
+            sqlx::query("UPDATE album_sources SET include_children = ?1 WHERE id = ?2")
+                .bind(new_value)
+                .bind(binding_id)
+                .execute(&mut *tx)
+                .await?;
+            for id in &descendants {
+                let mode = if new_value { "on" } else { "off" };
                 sqlx::query(
-                    "UPDATE album_sources SET mode = 'on', include_children = 1 \
-                     WHERE album_id = ?1",
+                    "UPDATE album_sources SET mode = 'inherit' \
+                     WHERE album_id = ?1 AND source_id = ?2 AND mode = ?3",
                 )
                 .bind(id)
+                .bind(&source_id)
+                .bind(mode)
                 .execute(&mut *tx)
                 .await?;
             }
             reset_indexed(&mut tx, &subtree).await?;
             tx.commit().await?;
             reconcile(&self.pool).await?;
-            Ok::<_, sqlx::Error>(())
+            Ok(new_value)
         })
-        .map_err(Into::into)
     }
 
     fn toggle_binding(&mut self, binding_id: i64) -> Result<()> {
@@ -539,6 +584,296 @@ impl Store {
             Ok::<_, sqlx::Error>(album_id)
         })
         .map_err(Into::into)
+    }
+
+    fn rename_album(&mut self, album_id: i64, new_name: &str) -> Result<String> {
+        if album_id == self.root_id {
+            bail!("the root album cannot be renamed");
+        }
+        let name = new_name.trim();
+        if name.is_empty() {
+            bail!("the album name is empty");
+        }
+        if name.contains('/') || name.contains('\\') {
+            bail!("the album name must not contain path separators");
+        }
+        let name = name.to_string();
+        let pool = self.pool.clone();
+        self.block(async move {
+            let albums = load_albums(&pool).await?;
+            let by_id: HashMap<i64, &AlbumNode> = albums.iter().map(|a| (a.id, a)).collect();
+            let Some(album) = by_id.get(&album_id) else {
+                bail!("album not found");
+            };
+            let subtree = subtree_ids(album_id, &albums);
+            let excluded: HashSet<i64> = subtree.iter().copied().collect();
+            let parent_path = album
+                .parent_id
+                .and_then(|id| by_id.get(&id))
+                .map(|parent| parent.path.clone())
+                .unwrap_or_default();
+            let mut candidate = name.clone();
+            let mut suffix = 2;
+            let mut new_path = join_path(&parent_path, &candidate);
+            while albums
+                .iter()
+                .any(|other| !excluded.contains(&other.id) && other.path == new_path)
+            {
+                candidate = format!("{name} ({suffix})");
+                new_path = join_path(&parent_path, &candidate);
+                suffix += 1;
+            }
+            let old_path = album.path.clone();
+            let mut tx = pool.begin().await?;
+            for id in &subtree {
+                let Some(node) = by_id.get(id) else {
+                    continue;
+                };
+                let suffix_path = if node.path == old_path {
+                    String::new()
+                } else {
+                    node.path
+                        .strip_prefix(&format!("{old_path}/"))
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let target = if suffix_path.is_empty() {
+                    new_path.clone()
+                } else {
+                    join_path(&new_path, &suffix_path)
+                };
+                if *id == album_id {
+                    sqlx::query(
+                        "UPDATE albums SET path_name = ?1, sort_name = ?2, path = ?3 \
+                         WHERE id = ?4",
+                    )
+                    .bind(&candidate)
+                    .bind(natural_sort_key(&candidate))
+                    .bind(&target)
+                    .bind(*id)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query("UPDATE albums SET path = ?1 WHERE id = ?2")
+                        .bind(&target)
+                        .bind(*id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            reset_indexed(&mut tx, &subtree).await?;
+            tx.commit().await?;
+            reconcile(&pool).await?;
+            Ok(candidate)
+        })
+    }
+
+    fn delete_virtual_album(&mut self, album_id: i64) -> Result<()> {
+        if album_id == self.root_id {
+            bail!("the root album cannot be deleted");
+        }
+        self.block(async {
+            let albums = load_albums(&self.pool).await?;
+            let by_id: HashMap<i64, &AlbumNode> = albums.iter().map(|a| (a.id, a)).collect();
+            let Some(album) = by_id.get(&album_id) else {
+                bail!("album not found");
+            };
+            if album.is_source_backed() {
+                bail!("only virtual albums can be deleted");
+            }
+            let target_parent = album.parent_id.unwrap_or(self.root_id);
+            let parent_path = by_id
+                .get(&target_parent)
+                .map(|parent| parent.path.clone())
+                .unwrap_or_default();
+            let subtree = subtree_ids(album_id, &albums);
+            let subtree_set: HashSet<i64> = subtree.iter().copied().collect();
+            let mut direct_children: Vec<&AlbumNode> = albums
+                .iter()
+                .filter(|child| child.parent_id == Some(album_id))
+                .collect();
+            direct_children.sort_by(|left, right| {
+                left.order_level
+                    .cmp(&right.order_level)
+                    .then_with(|| left.sort_name.cmp(&right.sort_name))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            let mut used_paths: HashSet<String> = albums
+                .iter()
+                .filter(|node| !subtree_set.contains(&node.id) && !node.path.is_empty())
+                .map(|node| node.path.clone())
+                .collect();
+            let mut renames: HashMap<i64, String> = HashMap::new();
+            let mut new_paths: HashMap<i64, String> = HashMap::new();
+            for child in &direct_children {
+                let base_name = child.path_name.clone();
+                let mut candidate = base_name.clone();
+                let mut path = join_path(&parent_path, &candidate);
+                let mut suffix = 2;
+                while used_paths.contains(&path) || path == parent_path {
+                    candidate = format!("{base_name} ({suffix})");
+                    path = join_path(&parent_path, &candidate);
+                    suffix += 1;
+                }
+                used_paths.insert(path.clone());
+                renames.insert(child.id, candidate);
+                new_paths.insert(child.id, path);
+            }
+            let max_order: Option<i64> =
+                sqlx::query_scalar("SELECT MAX(order_level) FROM albums WHERE parent_id = ?1")
+                    .bind(target_parent)
+                    .fetch_one(&self.pool)
+                    .await?;
+            let mut order = max_order.unwrap_or(0);
+            let mut tx = self.pool.begin().await?;
+            for child in &direct_children {
+                let Some(new_path) = new_paths.get(&child.id) else {
+                    continue;
+                };
+                let Some(new_name) = renames.get(&child.id) else {
+                    continue;
+                };
+                order += 10;
+                sqlx::query(
+                    "UPDATE albums SET parent_id = ?1, path = ?2, path_name = ?3, \
+                     sort_name = ?4, order_level = ?5 WHERE id = ?6",
+                )
+                .bind(target_parent)
+                .bind(new_path)
+                .bind(new_name)
+                .bind(natural_sort_key(new_name))
+                .bind(order)
+                .bind(child.id)
+                .execute(&mut *tx)
+                .await?;
+                let old_prefix = format!("{}/", child.path);
+                for node in &albums {
+                    if node.id == child.id
+                        || !subtree_set.contains(&node.id)
+                        || node.parent_id == Some(album_id)
+                    {
+                        continue;
+                    }
+                    let Some(relative) = node.path.strip_prefix(&old_prefix) else {
+                        continue;
+                    };
+                    if relative.is_empty() {
+                        continue;
+                    }
+                    let updated = format!("{new_path}/{relative}");
+                    sqlx::query("UPDATE albums SET path = ?1 WHERE id = ?2")
+                        .bind(updated)
+                        .bind(node.id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            sqlx::query("DELETE FROM media WHERE album_id = ?1")
+                .bind(album_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM duplica WHERE album_id = ?1")
+                .bind(album_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM albums WHERE id = ?1")
+                .bind(album_id)
+                .execute(&mut *tx)
+                .await?;
+            for id in &subtree {
+                if *id != album_id {
+                    sqlx::query("UPDATE albums SET indexed_at = NULL WHERE id = ?1")
+                        .bind(*id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            tx.commit().await?;
+            reconcile(&self.pool).await?;
+            Ok(())
+        })
+    }
+
+    fn snapshot(&self) -> Result<PathBuf> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("wepics-library-{}-{stamp}.db", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let pool = self.pool.clone();
+        self.block(async move {
+            sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM INTO '{escaped}'")))
+                .execute(&pool)
+                .await?;
+            Ok::<_, sqlx::Error>(())
+        })?;
+        Ok(path)
+    }
+
+    fn restore_snapshot(&mut self, snapshot: &Path) -> Result<()> {
+        if !snapshot.is_file() {
+            bail!("the library snapshot is missing");
+        }
+        let escaped = snapshot.to_string_lossy().replace('\'', "''");
+        let pool = self.pool.clone();
+        self.block(async move {
+            let mut conn = pool.acquire().await?;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await?;
+            let _ = sqlx::query("DETACH DATABASE backup_snapshot")
+                .execute(&mut *conn)
+                .await;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ATTACH DATABASE '{escaped}' AS backup_snapshot"
+            )))
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+            for table in [
+                "duplica",
+                "media",
+                "album_stats",
+                "album_sources",
+                "albums",
+                "media_sources",
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            for table in [
+                "media_sources",
+                "albums",
+                "album_sources",
+                "media",
+                "duplica",
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {table} SELECT * FROM backup_snapshot.{table}"
+                )))
+                .execute(&mut *conn)
+                .await?;
+            }
+            sqlx::query("DELETE FROM album_stats")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("INSERT INTO album_stats SELECT * FROM backup_snapshot.album_stats")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            sqlx::query("DETACH DATABASE backup_snapshot")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await?;
+            Ok::<_, sqlx::Error>(())
+        })?;
+        Ok(())
     }
 
     fn move_album(&mut self, album_id: i64, new_parent_id: i64) -> Result<()> {
@@ -993,15 +1328,8 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
         .into_iter()
         .map(|(id, real_path, enabled)| (id, (real_path, enabled)))
         .collect();
-    let mut binding_map: HashMap<i64, (String, String, String, bool)> = HashMap::new();
     let mut all_bindings: HashMap<i64, Vec<AlbumBinding>> = HashMap::new();
     for (binding_id, album_id, source_id, rel_path, mode, include_children, flat) in bindings {
-        binding_map.entry(album_id).or_insert((
-            source_id.clone(),
-            rel_path.clone(),
-            mode.clone(),
-            include_children,
-        ));
         let real_path = source_map
             .get(&source_id)
             .map(|(real_path, _)| real_path.clone())
@@ -1015,105 +1343,120 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
                 real_path,
                 rel_path,
                 mode,
+                include_children,
                 flat,
                 effective: false,
             });
     }
     let parent_map: HashMap<i64, Option<i64>> = rows.iter().map(|row| (row.0, row.1)).collect();
 
-    fn resolve(
+    fn resolve_album(
         id: i64,
         parent_map: &HashMap<i64, Option<i64>>,
-        binding_map: &HashMap<i64, (String, String, String, bool)>,
+        raw_bindings: &HashMap<i64, Vec<AlbumBinding>>,
         source_map: &HashMap<String, (String, bool)>,
-        memo: &mut HashMap<i64, bool>,
+        memo_album: &mut HashMap<i64, bool>,
+        memo_bindings: &mut HashMap<i64, Vec<bool>>,
         guard: usize,
     ) -> bool {
-        if let Some(value) = memo.get(&id) {
+        if let Some(value) = memo_album.get(&id) {
             return *value;
         }
         if guard > 512 {
             return true;
         }
-        let value = if let Some((source_id, _rel, mode, _include)) = binding_map.get(&id) {
-            let enabled = source_map
-                .get(source_id)
-                .map(|(_, enabled)| *enabled)
-                .unwrap_or(false);
-            if !enabled {
-                false
-            } else {
-                match mode.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => {
-                        let mut current = parent_map.get(&id).copied().flatten();
-                        let mut found = None;
-                        while let Some(parent) = current {
-                            if let Some((p_source, _, _, _)) = binding_map.get(&parent)
-                                && p_source == source_id
-                            {
-                                found = Some(parent);
-                                break;
-                            }
-                            current = parent_map.get(&parent).copied().flatten();
-                        }
-                        match found {
-                            Some(parent) => {
-                                let parent_active = resolve(
-                                    parent,
-                                    parent_map,
-                                    binding_map,
-                                    source_map,
-                                    memo,
-                                    guard + 1,
-                                );
-                                let include = binding_map
-                                    .get(&parent)
-                                    .map(|(_, _, _, include)| *include)
-                                    .unwrap_or(true);
-                                parent_active && include
-                            }
-                            None => enabled,
-                        }
-                    }
-                }
-            }
-        } else {
-            match parent_map.get(&id).copied().flatten() {
-                Some(parent) => {
-                    resolve(parent, parent_map, binding_map, source_map, memo, guard + 1)
-                }
+        let Some(bindings) = raw_bindings.get(&id).filter(|list| !list.is_empty()) else {
+            let value = match parent_map.get(&id).copied().flatten() {
+                Some(parent) => resolve_album(
+                    parent,
+                    parent_map,
+                    raw_bindings,
+                    source_map,
+                    memo_album,
+                    memo_bindings,
+                    guard + 1,
+                ),
                 None => true,
-            }
+            };
+            memo_album.insert(id, value);
+            return value;
         };
-        memo.insert(id, value);
-        value
-    }
-
-    let mut memo = HashMap::new();
-    let mut nodes = Vec::with_capacity(rows.len());
-    for (id, parent_id, path_name, path, order_level, sort_name) in rows {
-        let effective = resolve(id, &parent_map, &binding_map, &source_map, &mut memo, 0);
-        let mut bindings = all_bindings.remove(&id).unwrap_or_default();
-        let mut any_binding_active = false;
-        for binding in &mut bindings {
+        let mut states = Vec::with_capacity(bindings.len());
+        for binding in bindings {
             let enabled = source_map
                 .get(&binding.source_id)
                 .map(|(_, enabled)| *enabled)
                 .unwrap_or(false);
-            binding.effective = match binding.mode.as_str() {
-                "on" => enabled,
-                "off" => false,
-                _ => enabled && effective,
+            let effective = if !enabled {
+                false
+            } else {
+                match binding.mode.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        let mut value = enabled;
+                        let mut current = parent_map.get(&id).copied().flatten();
+                        let mut depth = 0;
+                        while let Some(parent) = current {
+                            depth += 1;
+                            if depth > 512 {
+                                break;
+                            }
+                            if let Some(parent_bindings) = raw_bindings.get(&parent)
+                                && let Some((index, parent_binding)) = parent_bindings
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, candidate)| candidate.source_id == binding.source_id)
+                            {
+                                let _ = resolve_album(
+                                    parent,
+                                    parent_map,
+                                    raw_bindings,
+                                    source_map,
+                                    memo_album,
+                                    memo_bindings,
+                                    guard + 1,
+                                );
+                                let parent_effective = memo_bindings
+                                    .get(&parent)
+                                    .and_then(|values| values.get(index).copied())
+                                    .unwrap_or(false);
+                                value = parent_effective && parent_binding.include_children;
+                                break;
+                            }
+                            current = parent_map.get(&parent).copied().flatten();
+                        }
+                        value
+                    }
+                }
             };
-            any_binding_active |= binding.effective;
+            states.push(effective);
         }
-        let album_effective = if bindings.is_empty() {
-            effective
-        } else {
-            any_binding_active
-        };
+        memo_bindings.insert(id, states.clone());
+        let active = states.iter().any(|value| *value);
+        memo_album.insert(id, active);
+        active
+    }
+
+    let mut memo_album = HashMap::new();
+    let mut memo_bindings = HashMap::new();
+    let mut nodes = Vec::with_capacity(rows.len());
+    for (id, parent_id, path_name, path, order_level, sort_name) in rows {
+        let effective = resolve_album(
+            id,
+            &parent_map,
+            &all_bindings,
+            &source_map,
+            &mut memo_album,
+            &mut memo_bindings,
+            0,
+        );
+        let mut bindings = all_bindings.remove(&id).unwrap_or_default();
+        if let Some(states) = memo_bindings.get(&id) {
+            for (binding, state) in bindings.iter_mut().zip(states.iter()) {
+                binding.effective = *state;
+            }
+        }
         nodes.push(AlbumNode {
             id,
             parent_id,
@@ -1122,7 +1465,7 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
             order_level,
             sort_name,
             bindings,
-            effective: album_effective,
+            effective,
         });
     }
     Ok(nodes)
@@ -1372,6 +1715,7 @@ struct TuiState {
     collapsed_sources: HashSet<i64>,
     message: String,
     moving: Option<MoveState>,
+    dirty: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1492,11 +1836,14 @@ fn build_rows<'a>(
                 || expandable_targets.is_some_and(|targets| targets.contains(&album.id));
             let is_expanded = expanded.contains(&album.id);
             let arrow = row_arrow(expandable, is_expanded);
-            let prefix = format!(
+            let mut prefix = format!(
                 "{continuation}{}{} ",
                 if is_last { '└' } else { '├' },
                 arrow
             );
+            if album.primary_binding().is_some_and(|binding| binding.flat) {
+                prefix = prefix.replace("├─", "╞═").replace("└─", "╞═");
+            }
             let child_continuation = format!("{continuation}{}", if is_last { ' ' } else { '│' });
             rows.push(TreeRow {
                 album,
@@ -1738,11 +2085,7 @@ fn binding_display_path(binding: &AlbumBinding, layout: &Layout) -> String {
 }
 
 fn binding_suffix(binding: &AlbumBinding, layout: &Layout) -> String {
-    let mut text = binding_display_path(binding, layout);
-    if binding.flat {
-        text.push_str(" (flat)");
-    }
-    text
+    binding_display_path(binding, layout)
 }
 
 fn album_real_path(album: &AlbumNode) -> Option<PathBuf> {
@@ -1805,11 +2148,7 @@ fn album_path_suffix(
                     .zip(names.iter())
                     .all(|(left, right)| same_name(left, right))
             {
-                return if binding.flat {
-                    Some(binding_suffix(binding, layout))
-                } else {
-                    None
-                };
+                return None;
             }
         }
         return Some(binding_suffix(binding, layout));
@@ -1855,13 +2194,150 @@ fn album_path_suffix(
         && parent_has_source
         && let Some(parent_of_real) = real.parent()
     {
-        let mut text = format!("from \"{}\"", tui::display_path(parent_of_real));
-        if binding.flat {
-            text.push_str(" (flat)");
-        }
-        return Some(text);
+        return Some(format!("from \"{}\"", tui::display_path(parent_of_real)));
     }
     Some(binding_suffix(binding, layout))
+}
+
+fn binding_detail_lines(
+    albums: &[AlbumNode],
+    album: &AlbumNode,
+    binding: &AlbumBinding,
+    layout: &Layout,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut path = format!("path: {}", binding_display_path(binding, layout));
+    if binding.flat {
+        path.push_str("  flat: on");
+    }
+    lines.push(path);
+    let indexed = binding.effective && binding.include_children;
+    lines.push(format!(
+        "include children: {}  new child albums: {}",
+        if binding.include_children {
+            "on"
+        } else {
+            "off"
+        },
+        if indexed { "indexed" } else { "skipped" }
+    ));
+    let subtree: HashSet<i64> = subtree_ids(album.id, albums).into_iter().collect();
+    let prefix = if binding.rel_path.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", binding.rel_path)
+    };
+    let mut explicit_on = Vec::new();
+    let mut explicit_off = Vec::new();
+    for node in albums {
+        if node.id == album.id || !subtree.contains(&node.id) {
+            continue;
+        }
+        let Some(child_binding) = node.bindings.iter().find(|child| {
+            child.source_id == binding.source_id
+                && (binding.rel_path.is_empty()
+                    || child.rel_path == binding.rel_path
+                    || child.rel_path.starts_with(&prefix))
+        }) else {
+            continue;
+        };
+        match child_binding.mode.as_str() {
+            "on" => explicit_on.push(node.path_name.clone()),
+            "off" => explicit_off.push(node.path_name.clone()),
+            _ => {}
+        }
+    }
+    if binding.include_children {
+        let list = if explicit_off.is_empty() {
+            "none".to_string()
+        } else {
+            explicit_off.join(", ")
+        };
+        lines.push(format!("explicitly off: {list}"));
+    } else {
+        let list = if explicit_on.is_empty() {
+            "none".to_string()
+        } else {
+            explicit_on.join(", ")
+        };
+        lines.push(format!("explicitly on: {list}"));
+    }
+    lines
+}
+
+fn key_control(text: &str, key: char) -> (String, String) {
+    let plain = text.to_string();
+    if let Some((index, ch)) = text
+        .char_indices()
+        .find(|(_, ch)| ch.eq_ignore_ascii_case(&key))
+    {
+        let before = &text[..index];
+        let after = &text[index + ch.len_utf8()..];
+        let styled = format!("{before}{}{after}", tui::cyan_bold(ch.to_string()));
+        (plain, styled)
+    } else {
+        (plain, tui::bold(text))
+    }
+}
+
+fn key_prefix_control(keys: &str, rest: &str) -> (String, String) {
+    (
+        format!("{keys}{rest}"),
+        format!("{}{rest}", tui::cyan_bold(keys)),
+    )
+}
+
+fn control_lines(items: &[(String, String)], width: usize) -> Vec<String> {
+    let available = width.saturating_sub(2).max(20);
+    let mut lines = Vec::new();
+    let mut plain_len = 0usize;
+    let mut styled = String::new();
+    for (plain, item_styled) in items {
+        let item_len = plain.chars().count();
+        let separator = if plain_len == 0 { 0 } else { 2 };
+        if plain_len > 0 && plain_len + separator + item_len > available {
+            lines.push(std::mem::take(&mut styled));
+            plain_len = 0;
+        }
+        if plain_len > 0 {
+            styled.push_str("  ");
+            plain_len += 2;
+        }
+        styled.push_str(item_styled);
+        plain_len += item_len;
+    }
+    if plain_len > 0 {
+        lines.push(styled);
+    }
+    lines
+}
+
+fn library_control_lines(width: usize) -> Vec<String> {
+    let items = vec![
+        key_prefix_control("↑/↓", " select"),
+        key_prefix_control("←/→", " collapse/expand"),
+        key_prefix_control("Space", " toggle"),
+        key_control("include children", 'c'),
+        key_control("flat", 'f'),
+        key_control("move", 'm'),
+        key_control("add folder", 'a'),
+        key_control("new album", 'n'),
+        key_control("rename", 'r'),
+        key_control("delete album", 'd'),
+        key_control("reset", 's'),
+        key_control("quit", 'q'),
+    ];
+    control_lines(&items, width)
+}
+
+fn move_control_lines(width: usize) -> Vec<String> {
+    let items = vec![
+        key_prefix_control("↑/↓", " target"),
+        key_prefix_control("←/→", " collapse/expand"),
+        key_prefix_control("Enter", " confirm"),
+        key_prefix_control("Esc", " cancel"),
+    ];
+    control_lines(&items, width)
 }
 
 fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
@@ -1934,6 +2410,7 @@ fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
         .max()
         .unwrap_or(0);
 
+    let term_width = tui::terminal_width();
     let mut out = String::new();
     out.push_str("\x1b[2J\x1b[H");
     out.push_str(&format!(
@@ -1951,13 +2428,22 @@ fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
             Some(suffix) => format!("{}{pad}{suffix}", view.left),
             None => view.left.clone(),
         };
+        let selected_plain = {
+            let target = term_width.saturating_sub(1);
+            let count = full_plain.chars().count();
+            if count < target {
+                format!("{full_plain}{}", " ".repeat(target - count))
+            } else {
+                full_plain.clone()
+            }
+        };
 
         match row.kind {
             RowKind::Album if album.id == store.root_id => {
                 if is_target_album && moving_mode.is_some() {
                     out.push_str(&format!("{}\r\n", tui::gold_bold(full_plain)));
                 } else if index == selected && moving_mode.is_none() {
-                    out.push_str(&format!("{}\r\n", tui::highlight(full_plain)));
+                    out.push_str(&format!("{}\r\n", tui::highlight(&selected_plain)));
                 } else {
                     out.push_str(&format!("{full_plain}\r\n"));
                 }
@@ -1995,7 +2481,7 @@ fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
                         ));
                     }
                 } else if index == selected {
-                    out.push_str(&format!("{}\r\n", tui::highlight(full_plain)));
+                    out.push_str(&format!("{}\r\n", tui::highlight(&selected_plain)));
                 } else {
                     let mark = if album.effective {
                         tui::green("■")
@@ -2018,7 +2504,7 @@ fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
             }
             RowKind::Source { binding, ordinal } => {
                 if index == selected && moving_mode.is_none() {
-                    out.push_str(&format!("{}\r\n", tui::highlight(full_plain)));
+                    out.push_str(&format!("{}\r\n", tui::highlight(&selected_plain)));
                 } else {
                     let mark = if binding.effective {
                         tui::green("■")
@@ -2089,50 +2575,39 @@ fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
             tui::bold(moving_name),
             tui::gold_bold(target_label)
         ));
-        out.push_str(&format!(
-            "  {}\r\n",
-            tui::dim("↑/↓ target • ←/→ collapse/expand • Enter confirm • Esc cancel")
-        ));
+        for line in move_control_lines(term_width) {
+            out.push_str(&format!("  {line}\r\n"));
+        }
     } else {
-        out.push_str(&format!(
-            "  {} select • {} collapse/expand • {} toggle • {} include children • {} flat • {} move • {} add folder • {} new album • {} quit\r\n",
-            tui::cyan("↑/↓"),
-            tui::cyan("←/→"),
-            tui::cyan("Space"),
-            tui::cyan("c"),
-            tui::cyan("f"),
-            tui::cyan("m"),
-            tui::cyan("a"),
-            tui::cyan("n"),
-            tui::cyan("q"),
-        ));
+        for line in library_control_lines(term_width) {
+            out.push_str(&format!("  {line}\r\n"));
+        }
         if let Some(row) = rows.get(selected) {
             let album = row.album;
-            let detail = match row.kind {
-                RowKind::Source { binding, ordinal } => format!(
-                    "source {ordinal}  path: {}  flat: {}",
-                    binding_display_path(binding, layout),
-                    if binding.flat { "on" } else { "off" }
-                ),
+            let detail_lines: Vec<String> = match row.kind {
+                RowKind::Source { binding, .. } => {
+                    binding_detail_lines(&albums, album, binding, layout)
+                }
                 RowKind::Album => {
                     if let Some(binding) = album.primary_binding() {
-                        let flat = if binding.flat { "on" } else { "off" };
                         if album.bindings.len() > 1 {
-                            format!("{} sources  flat: {flat}", album.bindings.len())
+                            vec![format!(
+                                "{} sources — select a source row for source options",
+                                album.bindings.len()
+                            )]
                         } else {
-                            format!(
-                                "real path: {}  flat: {flat}",
-                                binding_display_path(binding, layout)
-                            )
+                            binding_detail_lines(&albums, album, binding, layout)
                         }
                     } else if album.id == store.root_id {
-                        "virtual library root".to_string()
+                        vec!["virtual library root".to_string()]
                     } else {
-                        "virtual album".to_string()
+                        vec!["virtual album".to_string()]
                     }
                 }
             };
-            out.push_str(&format!("  {}\r\n", tui::dim(detail)));
+            for line in detail_lines {
+                out.push_str(&format!("  {}\r\n", tui::dim(line)));
+            }
         }
     }
     if !state.message.is_empty() {
@@ -2182,7 +2657,17 @@ pub fn run_editor(cfg: &mut LauncherConfig) -> Result<()> {
         }
     }
 
-    let result = tui_loop(&mut store);
+    let snapshot = match store.snapshot() {
+        Ok(path) => Some(path),
+        Err(err) => {
+            ui::warn(format!("could not snapshot the library: {err:#}"));
+            None
+        }
+    };
+    let result = tui_loop(&mut store, snapshot.as_deref());
+    if let Some(path) = snapshot {
+        let _ = fs::remove_file(path);
+    }
     let layout = Layout::new(cfg);
     if layout.compose_file.is_file()
         && let Err(err) = crate::engine::write_compose(cfg, &layout)
@@ -2212,6 +2697,21 @@ fn prompt_line(raw: &RawTerminal, label: &str, default: &str) -> Result<String> 
     Ok(answer)
 }
 
+fn prompt_confirm(raw: &RawTerminal, label: &str, default: bool) -> Result<Option<bool>> {
+    print!("\x1b[?1049l\x1b[?25h");
+    io::stdout().flush()?;
+    raw.suspend();
+    let answer = tui::confirm(label, default);
+    raw.resume();
+    print!("\x1b[?1049h\x1b[?25l");
+    io::stdout().flush()?;
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if tui::is_cancelled(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 fn start_move(store: &Store, albums: &[AlbumNode], album_id: i64) -> Option<MoveState> {
     let album = albums.iter().find(|album| album.id == album_id)?;
     if album_id == store.root_id() {
@@ -2224,13 +2724,14 @@ fn start_move(store: &Store, albums: &[AlbumNode], album_id: i64) -> Option<Move
     })
 }
 
-fn tui_loop(store: &mut Store) -> Result<()> {
+fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<()> {
     let mut state = TuiState {
         selected: RowKey::Album(store.root_id()),
         expanded: HashSet::new(),
         collapsed_sources: HashSet::new(),
         message: String::new(),
         moving: None,
+        dirty: false,
     };
     state.expanded.insert(store.root_id());
     let raw = RawTerminal::enter()?;
@@ -2369,6 +2870,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                                             &mut state.expanded,
                                         );
                                         state.selected = RowKey::Album(mode.album_id);
+                                        state.dirty = true;
                                         let moving_name = albums
                                             .iter()
                                             .find(|album| album.id == mode.album_id)
@@ -2397,6 +2899,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                                             &mut state.expanded,
                                         );
                                         state.selected = RowKey::Album(target_id);
+                                        state.dirty = true;
                                         let target_name = albums
                                             .iter()
                                             .find(|album| album.id == target_id)
@@ -2420,7 +2923,30 @@ fn tui_loop(store: &mut Store) -> Result<()> {
             }
 
             match key {
-                Key::CtrlC | Key::Char('q') => break,
+                Key::CtrlC | Key::Char('q') => {
+                    if !state.dirty {
+                        break;
+                    }
+                    match prompt_confirm(&raw, "Save changes to the library?", true) {
+                        Ok(Some(true)) => break,
+                        Ok(Some(false)) => {
+                            if let Some(path) = snapshot {
+                                match store.restore_snapshot(path) {
+                                    Ok(()) => {
+                                        state.message = "Changes discarded".to_string();
+                                        break;
+                                    }
+                                    Err(err) => state.message = format!("error: {err:#}"),
+                                }
+                            } else {
+                                state.message =
+                                    "error: no snapshot available to discard changes".to_string();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => state.message = format!("error: {err:#}"),
+                    }
+                }
                 Key::Up => {
                     if selected > 0 {
                         state.selected = rows[selected - 1].key();
@@ -2480,6 +3006,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                                 match store.toggle_binding(binding.id) {
                                     Ok(()) => {
                                         state.selected = selected_key;
+                                        state.dirty = true;
                                         state.message = format!(
                                             "Toggled source {ordinal} of {}",
                                             row.album.path_name
@@ -2491,6 +3018,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                             RowKind::Album => match store.toggle(row.album.id) {
                                 Ok(()) => {
                                     state.selected = selected_key;
+                                    state.dirty = true;
                                     state.message = format!("Toggled {}", row.album.path_name);
                                 }
                                 Err(err) => state.message = format!("error: {err:#}"),
@@ -2500,15 +3028,27 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                 }
                 Key::Char('c') => {
                     if let Some(row) = rows.get(selected).cloned() {
-                        match store.include_children(row.album.id) {
-                            Ok(()) => {
-                                state.selected = row.key();
-                                state.message = format!(
-                                    "Enabled all nested folders of {}",
-                                    row.album.path_name
-                                );
+                        let binding_id = match row.kind {
+                            RowKind::Source { binding, .. } => Some(binding.id),
+                            RowKind::Album => row.album.primary_binding().map(|binding| binding.id),
+                        };
+                        match binding_id {
+                            Some(binding_id) => match store.toggle_include_children(binding_id) {
+                                Ok(value) => {
+                                    state.selected = row.key();
+                                    state.dirty = true;
+                                    state.message = format!(
+                                        "Include children {} for {}",
+                                        if value { "enabled" } else { "disabled" },
+                                        row.album.path_name
+                                    );
+                                }
+                                Err(err) => state.message = format!("error: {err:#}"),
+                            },
+                            None => {
+                                state.message =
+                                    "Virtual albums have no source folder for children".to_string();
                             }
-                            Err(err) => state.message = format!("error: {err:#}"),
                         }
                     }
                 }
@@ -2522,6 +3062,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                             Some(binding_id) => match store.toggle_flat(binding_id) {
                                 Ok(flat) => {
                                     state.selected = row.key();
+                                    state.dirty = true;
                                     state.message = format!(
                                         "{} flat folder for {}",
                                         if flat { "Enabled" } else { "Disabled" },
@@ -2550,6 +3091,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                                 state.expanded.insert(target);
                                 expand_ancestors(&albums_now, target, &mut state.expanded);
                                 state.selected = RowKey::Album(new_id);
+                                state.dirty = true;
                                 state.message = format!("Created album {}", name.trim());
                             }
                             Err(err) => state.message = format!("error: {err:#}"),
@@ -2576,7 +3118,71 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                                 state.expanded.insert(target);
                                 expand_ancestors(&albums_now, target, &mut state.expanded);
                                 state.selected = RowKey::Album(new_id);
+                                state.dirty = true;
                                 state.message = format!("Added media source {}", path.trim());
+                            }
+                            Err(err) => state.message = format!("error: {err:#}"),
+                        }
+                    }
+                }
+                Key::Char('s') => {
+                    let Some(path) = snapshot else {
+                        state.message = "error: no snapshot available to reset".to_string();
+                        continue;
+                    };
+                    match store.restore_snapshot(path) {
+                        Ok(()) => {
+                            state.dirty = false;
+                            state.selected = RowKey::Album(store.root_id());
+                            state.expanded.clear();
+                            state.expanded.insert(store.root_id());
+                            state.collapsed_sources.clear();
+                            state.moving = None;
+                            state.message = "Reset to the saved library state".to_string();
+                        }
+                        Err(err) => state.message = format!("error: {err:#}"),
+                    }
+                }
+                Key::Char('r') => {
+                    let Some(row) = rows.get(selected).cloned() else {
+                        continue;
+                    };
+                    if !row.is_album() {
+                        state.message = "Select an album to rename".to_string();
+                        continue;
+                    }
+                    let name = prompt_line(&raw, "Rename album", &row.album.path_name)?;
+                    if !name.trim().is_empty() && name.trim() != row.album.path_name {
+                        match store.rename_album(row.album.id, &name) {
+                            Ok(new_name) => {
+                                state.selected = row.key();
+                                state.dirty = true;
+                                state.message = format!("Renamed album to {new_name}");
+                            }
+                            Err(err) => state.message = format!("error: {err:#}"),
+                        }
+                    }
+                }
+                Key::Char('d') => {
+                    let Some(row) = rows.get(selected).cloned() else {
+                        continue;
+                    };
+                    if !row.is_album()
+                        || row.album.is_source_backed()
+                        || row.album.id == store.root_id()
+                    {
+                        state.message = "Only virtual albums can be deleted".to_string();
+                        continue;
+                    }
+                    let label = format!("Delete virtual album \"{}\"?", row.album.path_name);
+                    if let Some(true) = prompt_confirm(&raw, &label, true)? {
+                        let parent_id = row.album.parent_id.unwrap_or(store.root_id());
+                        let name = row.album.path_name.clone();
+                        match store.delete_virtual_album(row.album.id) {
+                            Ok(()) => {
+                                state.selected = RowKey::Album(parent_id);
+                                state.dirty = true;
+                                state.message = format!("Deleted virtual album {name}");
                             }
                             Err(err) => state.message = format!("error: {err:#}"),
                         }
@@ -2669,6 +3275,66 @@ mod tests {
         assert!(text.contains(":/sources/pictures"), "{text}");
         assert!(text.contains(":/sources/internal"), "{text}");
         assert!(text.contains(":/data/database"), "{text}");
+    }
+
+    #[test]
+    fn snapshot_restore_include_children_rename_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let pictures = dir.path().join("Pictures");
+        fs::create_dir_all(pictures.join("Alpha")).unwrap();
+        fs::create_dir_all(pictures.join("Beta")).unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        cfg.native.media = dir.path().join("media");
+        let mut store = Store::open(&cfg).unwrap();
+        let root = store.root_id();
+        let pictures_album = store.add_source(root, &pictures).unwrap();
+        let albums = store.albums().unwrap();
+        let pictures_node = albums.iter().find(|a| a.id == pictures_album).unwrap();
+        let binding_id = pictures_node.bindings[0].id;
+        let alpha_id = albums.iter().find(|a| a.path_name == "Alpha").unwrap().id;
+        let beta_id = albums.iter().find(|a| a.path_name == "Beta").unwrap().id;
+        let snapshot = store.snapshot().unwrap();
+
+        store
+            .block(async {
+                sqlx::query("UPDATE album_sources SET mode = 'off' WHERE album_id = ?1")
+                    .bind(alpha_id)
+                    .execute(&store.pool)
+                    .await?;
+                sqlx::query("UPDATE album_sources SET mode = 'on' WHERE album_id = ?1")
+                    .bind(beta_id)
+                    .execute(&store.pool)
+                    .await?;
+                Ok::<_, sqlx::Error>(())
+            })
+            .unwrap();
+        assert!(!store.toggle_include_children(binding_id).unwrap());
+        let albums = store.albums().unwrap();
+        let alpha = albums.iter().find(|a| a.id == alpha_id).unwrap();
+        let beta = albums.iter().find(|a| a.id == beta_id).unwrap();
+        assert_eq!(alpha.bindings[0].mode, "inherit");
+        assert_eq!(beta.bindings[0].mode, "on");
+        assert!(store.toggle_include_children(binding_id).unwrap());
+        let albums = store.albums().unwrap();
+        let beta = albums.iter().find(|a| a.id == beta_id).unwrap();
+        assert_eq!(beta.bindings[0].mode, "inherit");
+
+        let renamed = store.rename_album(alpha_id, "Alpha renamed").unwrap();
+        assert_eq!(renamed, "Alpha renamed");
+        let virtual_album = store.create_album(root, "Virtual").unwrap();
+        store.create_album(root, "Temp").unwrap();
+        store.delete_virtual_album(virtual_album).unwrap();
+        let albums = store.albums().unwrap();
+        assert!(albums.iter().all(|a| a.id != virtual_album));
+        assert!(albums.iter().any(|a| a.path_name == "Temp"));
+
+        store.restore_snapshot(&snapshot).unwrap();
+        let _ = fs::remove_file(&snapshot);
+        let albums = store.albums().unwrap();
+        assert!(!albums.iter().any(|a| a.path_name == "Temp"));
+        assert!(albums.iter().any(|a| a.path_name == "Alpha"));
+        assert!(!albums.iter().any(|a| a.path_name == "Alpha renamed"));
     }
 
     #[test]

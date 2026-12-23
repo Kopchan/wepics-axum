@@ -80,10 +80,41 @@ pub fn gold_bold(text: impl AsRef<str>) -> String {
 }
 pub fn highlight(text: impl AsRef<str>) -> String {
     if color_enabled() {
-        format!("\x1b[48;5;24;97m{}\x1b[0m", text.as_ref())
+        format!("\x1b[48;5;24;97m{}\x1b[K\x1b[0m", text.as_ref())
     } else {
         format!("> {}", text.as_ref())
     }
+}
+
+pub fn terminal_width() -> usize {
+    if let Ok(value) = std::env::var("COLUMNS")
+        && let Ok(width) = value.trim().parse::<usize>()
+        && width > 0
+    {
+        return width;
+    }
+    #[cfg(unix)]
+    {
+        let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
+        if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0 {
+            return size.ws_col as usize;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{
+            CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_OUTPUT_HANDLE,
+        };
+        let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let mut info = unsafe { std::mem::zeroed::<CONSOLE_SCREEN_BUFFER_INFO>() };
+        if unsafe { GetConsoleScreenBufferInfo(handle, &mut info) } != 0 {
+            let width = info.srWindow.Right - info.srWindow.Left + 1;
+            if width > 0 {
+                return width as usize;
+            }
+        }
+    }
+    100
 }
 
 fn user_home() -> Option<PathBuf> {
