@@ -468,8 +468,14 @@ pub async fn initialize(state: &AppState) -> Result<(), Box<dyn Error>> {
         .bind(state.config.path.media.to_string_lossy().to_string())
         .execute(&state.db)
         .await?;
-        let name = display_name_for_source(&state.config.path.media, "internal");
-        attach_source(&state.db, root_id, "internal", &name, "").await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO album_sources \
+                (album_id, source_id, rel_path, mode, include_children, position, flat) \
+             VALUES (?1, 'internal', '', 'on', 1, -1, 0)",
+        )
+        .bind(root_id)
+        .execute(&state.db)
+        .await?;
     }
 
     reconcile_disabled(state).await?;
