@@ -354,6 +354,17 @@ async fn sync_one(
     let mut media: Vec<MediaEntry> = Vec::new();
     let mut seen_media_names: HashSet<String> = HashSet::new();
     for (source, dir) in &source_dirs {
+        if source.as_ref().is_some_and(|binding| binding.flat) {
+            let media_entries = collect_flat_entries(dir, &state.config.indexer.support)
+                .await
+                .map_err(|err| step("read flattened album directory", err))?;
+            for entry in media_entries {
+                if seen_media_names.insert(entry.name.clone()) {
+                    media.push(entry);
+                }
+            }
+            continue;
+        }
         let entries = read_sorted_entries(dir)
             .await
             .map_err(|err| step("read album directory", err))?;
@@ -1266,6 +1277,90 @@ async fn read_sorted_entries(dir: &Path) -> std::io::Result<Vec<tokio::fs::DirEn
     // Deterministic insertion order keeps row ids stable across scans.
     entries.sort_by_key(|entry| entry.file_name());
     Ok(entries)
+}
+
+/// Recursively collects media files for a flat folder. The relative path below
+/// the folder becomes the media name (`Sub/photo.jpg`) instead of creating
+/// child albums.
+async fn collect_flat_entries(
+    root: &Path,
+    support: &MediaSupport,
+) -> std::io::Result<Vec<MediaEntry>> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    if let Ok(canonical) = tokio::fs::canonicalize(root).await {
+        visited.insert(canonical);
+    }
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = read_sorted_entries(&dir).await?;
+        for entry in entries {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                tracing::warn!(
+                    "skipping non-UTF-8 file name in `{}`",
+                    entry.path().display()
+                );
+                continue;
+            };
+            if name.starts_with('.') || !is_safe_segment(&name) {
+                continue;
+            }
+            let file_type = match entry.file_type().await {
+                Ok(file_type) => file_type,
+                Err(err) => {
+                    tracing::warn!("skipping `{}`: {err}", path.display());
+                    continue;
+                }
+            };
+            let followed = if file_type.is_symlink() {
+                match tokio::fs::metadata(&path).await {
+                    Ok(metadata) => Some(metadata),
+                    Err(err) => {
+                        tracing::warn!("skipping `{}`: {err}", path.display());
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let is_dir = followed
+                .as_ref()
+                .map(std::fs::Metadata::is_dir)
+                .unwrap_or_else(|| file_type.is_dir());
+            let rel_name = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if is_dir {
+                let Ok(canonical) = tokio::fs::canonicalize(&path).await else {
+                    continue;
+                };
+                if visited.insert(canonical) {
+                    stack.push((path, rel_name));
+                }
+                continue;
+            }
+            let is_file = followed
+                .as_ref()
+                .map(std::fs::Metadata::is_file)
+                .unwrap_or_else(|| file_type.is_file());
+            if !is_file {
+                continue;
+            }
+            let Some(media_type) = classify_path(&path, support).await else {
+                continue;
+            };
+            out.push(MediaEntry {
+                name: rel_name,
+                path,
+                media_type,
+            });
+        }
+    }
+    out.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(out)
 }
 
 /// Splits directory entries into child albums and media files.

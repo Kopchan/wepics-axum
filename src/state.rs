@@ -260,19 +260,20 @@ impl AppState {
 
     /// Path of a stored file inside its album folder.
     pub async fn media_path(&self, album: &Album, media: &Media) -> Option<PathBuf> {
-        if !is_safe_segment(&media.name) {
-            return None;
-        }
         if self.config.media.mode == LibraryMode::Library {
+            let relative = crate::library::safe_rel_path(&media.name)?;
             let dirs = self.album_dirs(album).await;
             for dir in &dirs {
-                let candidate = dir.join(&media.name);
+                let candidate = dir.join(&relative);
                 if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
                     return Some(candidate);
                 }
             }
             let dir = dirs.into_iter().next()?;
-            return Some(dir.join(&media.name));
+            return Some(dir.join(&relative));
+        }
+        if !is_safe_segment(&media.name) {
+            return None;
         }
         let dir = self.album_dir(album).await?;
         Some(dir.join(&media.name))

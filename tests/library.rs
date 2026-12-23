@@ -384,3 +384,92 @@ async fn album_with_additional_source_indexes_and_serves_both_folders() {
     assert!(a_path.starts_with(&first));
     assert!(b_path.starts_with(&second));
 }
+
+#[tokio::test]
+async fn flat_folder_indexes_nested_files_into_names_without_child_albums() {
+    let dir = common::workspace_tempdir();
+    let pictures = dir.path().join("Pictures");
+    let sub = pictures.join("Sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("public")
+        .join("assets")
+        .join("icon");
+    std::fs::write(
+        pictures.join("root.png"),
+        std::fs::read(icon.join("app24.png")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        sub.join("nested.png"),
+        std::fs::read(icon.join("app48.png")).unwrap(),
+    )
+    .unwrap();
+    let (dir, state) = library_state(
+        vec![MediaSourceConfig {
+            id: "pictures".to_string(),
+            path: pictures.clone(),
+            kind: "folder".to_string(),
+            enabled: true,
+            virtual_parent: String::new(),
+        }],
+        "Library",
+    )
+    .await;
+    let _ = dir;
+    let album_id: i64 = sqlx::query_scalar("SELECT id FROM albums WHERE path_name = 'Pictures'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE album_sources SET flat = 1 WHERE album_id = ?1")
+        .bind(album_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let album: Album = sqlx::query_as(
+        "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, rating_level, \
+                order_level, access, hidden, title, description, indexed_at, sort_name, \
+                created_at, updated_at FROM albums WHERE id = ?1",
+    )
+    .bind(album_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let since = Utc::now() - chrono::Duration::seconds(1);
+    indexer::start(
+        &state,
+        &album,
+        IndexOptions {
+            force: true,
+            nested: true,
+        },
+    );
+    wait_for_indexed(&state, album_id, since).await;
+    wait_for_media_count(&state, "Pictures", 2).await;
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM media WHERE album_id = ?1 ORDER BY name")
+            .bind(album_id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert!(names.contains(&"root.png".to_string()), "{names:?}");
+    assert!(names.contains(&"Sub/nested.png".to_string()), "{names:?}");
+    let child_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums WHERE parent_id = ?1")
+        .bind(album_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(child_count, 0);
+    let nested: wepics_server::models::Media = sqlx::query_as(
+        "SELECT id, name, hash, \"type\", album_id, width, height, duration_sec, framerate, \
+                frame_count, date, size, rating_level, sort_name, created_at, updated_at \
+         FROM media WHERE album_id = ?1 AND name = 'Sub/nested.png'",
+    )
+    .bind(album_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let path = state.media_path(&album, &nested).await.unwrap();
+    assert!(path.is_file(), "{}", path.display());
+    assert!(path.starts_with(&sub));
+}

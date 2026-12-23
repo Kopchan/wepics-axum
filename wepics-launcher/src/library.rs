@@ -64,9 +64,13 @@ pub fn enabled_sources_blocking(layout: &Layout) -> Vec<ComposeSource> {
 
 #[derive(Clone)]
 struct AlbumBinding {
+    id: i64,
     source_id: String,
     real_path: String,
     rel_path: String,
+    mode: String,
+    flat: bool,
+    effective: bool,
 }
 
 struct AlbumNode {
@@ -250,6 +254,90 @@ impl Store {
             Ok::<_, sqlx::Error>(())
         })
         .map_err(Into::into)
+    }
+
+    fn toggle_binding(&mut self, binding_id: i64) -> Result<()> {
+        self.block(async {
+            let albums = load_albums(&self.pool).await?;
+            let mut found = None;
+            for album in &albums {
+                for binding in &album.bindings {
+                    if binding.id == binding_id {
+                        found = Some((album.id, binding.effective));
+                    }
+                }
+            }
+            let Some((album_id, effective)) = found else {
+                bail!("media source not found");
+            };
+            let subtree = subtree_ids(album_id, &albums);
+            let mode = if effective { "off" } else { "on" };
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("UPDATE album_sources SET mode = ?1 WHERE id = ?2")
+                .bind(mode)
+                .bind(binding_id)
+                .execute(&mut *tx)
+                .await?;
+            reset_indexed(&mut tx, &subtree).await?;
+            tx.commit().await?;
+            reconcile(&self.pool).await?;
+            Ok(())
+        })
+    }
+
+    fn toggle_flat(&mut self, binding_id: i64) -> Result<bool> {
+        self.block(async {
+            let row: Option<(i64, String, String, bool)> = sqlx::query_as(
+                "SELECT album_id, source_id, rel_path, flat FROM album_sources WHERE id = ?1",
+            )
+            .bind(binding_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some((album_id, source_id, rel_path, current)) = row else {
+                bail!("media source not found");
+            };
+            let new_flat = !current;
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("UPDATE album_sources SET flat = ?1 WHERE id = ?2")
+                .bind(new_flat)
+                .bind(binding_id)
+                .execute(&mut *tx)
+                .await?;
+            if new_flat {
+                let albums = load_albums(&self.pool).await?;
+                let subtree = subtree_ids(album_id, &albums);
+                let prefix = if rel_path.is_empty() {
+                    String::new()
+                } else {
+                    format!("{rel_path}/")
+                };
+                for album in &albums {
+                    if album.id == album_id || !subtree.contains(&album.id) {
+                        continue;
+                    }
+                    let belongs = !album.bindings.is_empty()
+                        && album.bindings.iter().all(|binding| {
+                            binding.source_id == source_id
+                                && (rel_path.is_empty()
+                                    || binding.rel_path == rel_path
+                                    || binding.rel_path.starts_with(&prefix))
+                        });
+                    if belongs {
+                        sqlx::query("DELETE FROM albums WHERE id = ?1")
+                            .bind(album.id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
+            }
+            sqlx::query("UPDATE albums SET indexed_at = NULL WHERE id = ?1")
+                .bind(album_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            reconcile(&self.pool).await?;
+            Ok(new_flat)
+        })
     }
 
     fn create_album(&mut self, parent_id: i64, name: &str) -> Result<i64> {
@@ -874,8 +962,8 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
     )
     .fetch_all(pool)
     .await?;
-    let bindings: Vec<(i64, String, String, String, bool)> = sqlx::query_as(
-        "SELECT album_id, source_id, rel_path, mode, include_children \
+    let bindings: Vec<(i64, i64, String, String, String, bool, bool)> = sqlx::query_as(
+        "SELECT id, album_id, source_id, rel_path, mode, include_children, flat \
          FROM album_sources ORDER BY position, id",
     )
     .fetch_all(pool)
@@ -890,11 +978,11 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
         .collect();
     let mut binding_map: HashMap<i64, (String, String, String, bool)> = HashMap::new();
     let mut all_bindings: HashMap<i64, Vec<AlbumBinding>> = HashMap::new();
-    for (album_id, source_id, rel_path, mode, include_children) in bindings {
+    for (binding_id, album_id, source_id, rel_path, mode, include_children, flat) in bindings {
         binding_map.entry(album_id).or_insert((
             source_id.clone(),
             rel_path.clone(),
-            mode,
+            mode.clone(),
             include_children,
         ));
         let real_path = source_map
@@ -905,9 +993,13 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
             .entry(album_id)
             .or_default()
             .push(AlbumBinding {
+                id: binding_id,
                 source_id,
                 real_path,
                 rel_path,
+                mode,
+                flat,
+                effective: false,
             });
     }
     let parent_map: HashMap<i64, Option<i64>> = rows.iter().map(|row| (row.0, row.1)).collect();
@@ -986,7 +1078,25 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
     let mut nodes = Vec::with_capacity(rows.len());
     for (id, parent_id, path_name, path, order_level, sort_name) in rows {
         let effective = resolve(id, &parent_map, &binding_map, &source_map, &mut memo, 0);
-        let bindings = all_bindings.remove(&id).unwrap_or_default();
+        let mut bindings = all_bindings.remove(&id).unwrap_or_default();
+        let mut any_binding_active = false;
+        for binding in &mut bindings {
+            let enabled = source_map
+                .get(&binding.source_id)
+                .map(|(_, enabled)| *enabled)
+                .unwrap_or(false);
+            binding.effective = match binding.mode.as_str() {
+                "on" => enabled,
+                "off" => false,
+                _ => enabled && effective,
+            };
+            any_binding_active |= binding.effective;
+        }
+        let album_effective = if bindings.is_empty() {
+            effective
+        } else {
+            any_binding_active
+        };
         nodes.push(AlbumNode {
             id,
             parent_id,
@@ -995,7 +1105,7 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
             order_level,
             sort_name,
             bindings,
-            effective,
+            effective: album_effective,
         });
     }
     Ok(nodes)
@@ -1125,13 +1235,14 @@ async fn reconcile(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .await?;
     let mut tx = pool.begin().await?;
     for album in albums {
+        if Some(album.id) == root_id {
+            sqlx::query("UPDATE albums SET hidden = 0 WHERE id = ?1")
+                .bind(album.id)
+                .execute(&mut *tx)
+                .await?;
+            continue;
+        }
         if !album.is_source_backed() {
-            if Some(album.id) == root_id {
-                sqlx::query("UPDATE albums SET hidden = 0 WHERE id = ?1")
-                    .bind(album.id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
             continue;
         }
         let hidden = !album.effective;
@@ -1214,6 +1325,12 @@ pub fn default_media_dirs() -> Vec<PathBuf> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKey {
+    Album(i64),
+    Source(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MoveTarget {
     Album(i64),
     AddSource(i64),
@@ -1233,18 +1350,41 @@ struct MoveState {
 }
 
 struct TuiState {
-    selected_id: Option<i64>,
+    selected: RowKey,
     expanded: HashSet<i64>,
     message: String,
     moving: Option<MoveState>,
 }
 
+#[derive(Clone, Copy)]
+enum RowKind<'a> {
+    Album,
+    Source {
+        binding: &'a AlbumBinding,
+        ordinal: usize,
+    },
+}
+
 #[derive(Clone)]
 struct TreeRow<'a> {
     album: &'a AlbumNode,
+    kind: RowKind<'a>,
     prefix: String,
     continuation: String,
-    has_children: bool,
+    arrow: &'static str,
+}
+
+impl TreeRow<'_> {
+    fn key(&self) -> RowKey {
+        match self.kind {
+            RowKind::Album => RowKey::Album(self.album.id),
+            RowKind::Source { binding, .. } => RowKey::Source(binding.id),
+        }
+    }
+
+    fn is_album(&self) -> bool {
+        matches!(self.kind, RowKind::Album)
+    }
 }
 
 fn children_map(albums: &[AlbumNode]) -> HashMap<Option<i64>, Vec<&AlbumNode>> {
@@ -1263,10 +1403,21 @@ fn children_map(albums: &[AlbumNode]) -> HashMap<Option<i64>, Vec<&AlbumNode>> {
     children
 }
 
+fn row_arrow(expandable: bool, expanded: bool) -> &'static str {
+    if !expandable {
+        "─"
+    } else if expanded {
+        "▾"
+    } else {
+        "▸"
+    }
+}
+
 fn build_rows<'a>(
     albums: &'a [AlbumNode],
     root_id: i64,
     expanded: &HashSet<i64>,
+    expandable_targets: Option<&HashSet<i64>>,
 ) -> Vec<TreeRow<'a>> {
     let children = children_map(albums);
     let mut rows = Vec::new();
@@ -1274,25 +1425,44 @@ fn build_rows<'a>(
         return rows;
     };
     let root_children = children.get(&Some(root_id)).map(Vec::len).unwrap_or(0);
-    let arrow = if root_children == 0 {
-        "─"
-    } else if expanded.contains(&root_id) {
-        "▾"
-    } else {
-        "▸"
-    };
+    let root_expandable = root_children > 0
+        || root.bindings.len() > 1
+        || expandable_targets.is_some_and(|targets| targets.contains(&root_id));
+    let root_expanded = expanded.contains(&root_id);
+    let arrow = row_arrow(root_expandable, root_expanded);
     rows.push(TreeRow {
         album: root,
+        kind: RowKind::Album,
         prefix: format!("{arrow} "),
         continuation: String::new(),
-        has_children: root_children > 0,
+        arrow,
     });
+
+    fn push_sources<'a>(album: &'a AlbumNode, continuation: &str, rows: &mut Vec<TreeRow<'a>>) {
+        if album.bindings.len() <= 1 {
+            return;
+        }
+        let prefix = format!("{continuation}│  ");
+        for (index, binding) in album.bindings.iter().enumerate() {
+            rows.push(TreeRow {
+                album,
+                kind: RowKind::Source {
+                    binding,
+                    ordinal: index + 1,
+                },
+                prefix: prefix.clone(),
+                continuation: String::new(),
+                arrow: "",
+            });
+        }
+    }
 
     fn walk<'a>(
         id: i64,
         ancestor_last: &mut Vec<bool>,
         children: &HashMap<Option<i64>, Vec<&'a AlbumNode>>,
         expanded: &HashSet<i64>,
+        expandable_targets: Option<&HashSet<i64>>,
         rows: &mut Vec<TreeRow<'a>>,
     ) {
         let Some(list) = children.get(&Some(id)) else {
@@ -1300,10 +1470,12 @@ fn build_rows<'a>(
         };
         for (index, album) in list.iter().enumerate() {
             let is_last = index + 1 == list.len();
-            let has_children = children
-                .get(&Some(album.id))
-                .map(|value| !value.is_empty())
-                .unwrap_or(false);
+            let actual_children = children.get(&Some(album.id)).map(Vec::len).unwrap_or(0);
+            let expandable = actual_children > 0
+                || album.bindings.len() > 1
+                || expandable_targets.is_some_and(|targets| targets.contains(&album.id));
+            let is_expanded = expanded.contains(&album.id);
+            let arrow = row_arrow(expandable, is_expanded);
             let mut prefix = String::new();
             let mut continuation = String::new();
             for &ancestor_last in ancestor_last.iter() {
@@ -1311,34 +1483,57 @@ fn build_rows<'a>(
                 continuation.push(if ancestor_last { ' ' } else { '│' });
             }
             prefix.push(if is_last { '└' } else { '├' });
-            let arrow = if !has_children {
-                "─"
-            } else if expanded.contains(&album.id) {
-                "▾"
-            } else {
-                "▸"
-            };
             prefix.push_str(arrow);
             prefix.push(' ');
             continuation.push(if is_last { ' ' } else { '│' });
             rows.push(TreeRow {
                 album,
+                kind: RowKind::Album,
                 prefix,
-                continuation,
-                has_children,
+                continuation: continuation.clone(),
+                arrow,
             });
-            if has_children && expanded.contains(&album.id) {
-                ancestor_last.push(is_last);
-                walk(album.id, ancestor_last, children, expanded, rows);
-                ancestor_last.pop();
+            if is_expanded {
+                push_sources(album, &continuation, rows);
+                if actual_children > 0 {
+                    ancestor_last.push(is_last);
+                    walk(
+                        album.id,
+                        ancestor_last,
+                        children,
+                        expanded,
+                        expandable_targets,
+                        rows,
+                    );
+                    ancestor_last.pop();
+                }
             }
         }
     }
-    if expanded.contains(&root_id) {
-        let mut ancestor_last = Vec::new();
-        walk(root_id, &mut ancestor_last, &children, expanded, &mut rows);
+    if root_expanded {
+        push_sources(root, "", &mut rows);
+        if root_children > 0 {
+            let mut ancestor_last = Vec::new();
+            walk(
+                root_id,
+                &mut ancestor_last,
+                &children,
+                expanded,
+                expandable_targets,
+                &mut rows,
+            );
+        }
     }
     rows
+}
+
+fn move_target_albums(albums: &[AlbumNode], moving_id: i64) -> HashSet<i64> {
+    let subtree: HashSet<i64> = subtree_ids(moving_id, albums).into_iter().collect();
+    albums
+        .iter()
+        .filter(|album| !subtree.contains(&album.id))
+        .map(|album| album.id)
+        .collect()
 }
 
 fn move_sequence(
@@ -1346,6 +1541,7 @@ fn move_sequence(
     root_id: i64,
     expanded: &HashSet<i64>,
     moving_id: i64,
+    expandable_targets: &HashSet<i64>,
 ) -> Vec<MoveTarget> {
     let subtree: HashSet<i64> = subtree_ids(moving_id, albums).into_iter().collect();
     let can_add_source = albums
@@ -1354,22 +1550,25 @@ fn move_sequence(
         .map(|album| album.is_source_backed())
         .unwrap_or(false);
     let mut out = Vec::new();
-    for row in build_rows(albums, root_id, expanded) {
+    for row in build_rows(albums, root_id, expanded, Some(expandable_targets)) {
+        if !row.is_album() {
+            continue;
+        }
         let id = row.album.id;
         if subtree.contains(&id) {
             continue;
         }
         out.push(MoveTarget::Album(id));
-        if can_add_source {
+        if can_add_source && expanded.contains(&id) {
             out.push(MoveTarget::AddSource(id));
         }
     }
     out
 }
 
-fn selected_index(rows: &[TreeRow<'_>], selected_id: Option<i64>) -> usize {
-    selected_id
-        .and_then(|id| rows.iter().position(|row| row.album.id == id))
+fn selected_index(rows: &[TreeRow<'_>], selected: RowKey) -> usize {
+    rows.iter()
+        .position(|row| row.key() == selected)
         .unwrap_or(0)
 }
 
@@ -1395,6 +1594,22 @@ fn binding_real_path(binding: &AlbumBinding) -> PathBuf {
         path.push(part);
     }
     path
+}
+
+fn binding_display_path(binding: &AlbumBinding) -> String {
+    let mut text = tui::display_path(&binding_real_path(binding));
+    if binding.source_id == "internal" {
+        text.push_str(" (internal)");
+    }
+    text
+}
+
+fn binding_suffix(binding: &AlbumBinding) -> String {
+    let mut text = binding_display_path(binding);
+    if binding.flat {
+        text.push_str(" (flat)");
+    }
+    text
 }
 
 fn album_real_path(album: &AlbumNode) -> Option<PathBuf> {
@@ -1425,26 +1640,23 @@ fn same_name(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
 }
 
-/// Returns the path suffix shown to the right of an album name. It is omitted
-/// when the virtual name chain matches the real folder chain.
+/// Returns the path suffix shown to the right of an album name. Multi-source
+/// albums show their paths on the individual source rows instead.
 fn album_path_suffix(albums: &[AlbumNode], album: &AlbumNode, root_id: i64) -> Option<String> {
     if album.bindings.len() > 1 {
-        return Some(
-            album
-                .bindings
-                .iter()
-                .map(|binding| tui::display_path(&binding_real_path(binding)))
-                .collect::<Vec<_>>()
-                .join("  "),
-        );
+        return None;
     }
     let is_root = album.id == root_id;
-    let Some(real) = album_real_path(album) else {
+    let Some(binding) = album.primary_binding() else {
         if is_root {
             return None;
         }
         return Some("virtual".to_string());
     };
+    if album.parent_id == Some(root_id) {
+        return Some(binding_suffix(binding));
+    }
+    let real = binding_real_path(binding);
     let names = virtual_names(albums, album, root_id);
     let basename = real
         .file_name()
@@ -1457,7 +1669,7 @@ fn album_path_suffix(albums: &[AlbumNode], album: &AlbumNode, root_id: i64) -> O
     let parent_has_source = parent.map(|node| node.is_source_backed()).unwrap_or(false);
 
     if is_root {
-        return Some(tui::display_path(&real));
+        return Some(binding_suffix(binding));
     }
     if let Some(parent_real) = &parent_real
         && let Ok(relative) = real.strip_prefix(parent_real)
@@ -1477,36 +1689,85 @@ fn album_path_suffix(albums: &[AlbumNode], album: &AlbumNode, root_id: i64) -> O
         if components.len() == 1 && same_name(&components[0], &album.path_name) {
             return None;
         }
-    } else if album.parent_id == Some(root_id) && same_name(basename, &album.path_name) {
-        return None;
     }
 
-    if same_name(basename, &album.path_name) {
-        if let Some(parent_real) = &parent_real
-            && !real.starts_with(parent_real)
-            && parent_has_source
-            && let Some(parent_of_real) = real.parent()
-        {
-            return Some(format!("from \"{}\"", tui::display_path(parent_of_real)));
+    if same_name(basename, &album.path_name)
+        && let Some(parent_real) = &parent_real
+        && !real.starts_with(parent_real)
+        && parent_has_source
+        && let Some(parent_of_real) = real.parent()
+    {
+        let mut text = format!("from \"{}\"", tui::display_path(parent_of_real));
+        if binding.flat {
+            text.push_str(" (flat)");
         }
-        if parent.is_some_and(|node| node.id == root_id) {
-            return None;
-        }
+        return Some(text);
     }
-    Some(tui::display_path(&real))
+    Some(binding_display_path(binding))
 }
 
 fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
     let albums = store.albums()?;
-    let rows = build_rows(&albums, store.root_id, &state.expanded);
-    let selected = selected_index(&rows, state.selected_id);
     let moving_mode = state.moving.as_ref();
     let moving_album =
         moving_mode.and_then(|mode| albums.iter().find(|album| album.id == mode.album_id));
     let moving_can_add_source = moving_album
         .map(|album| album.is_source_backed())
         .unwrap_or(false);
+    let expandable_targets = if moving_mode.is_some() && moving_can_add_source {
+        moving_album.map(|album| move_target_albums(&albums, album.id))
+    } else {
+        None
+    };
+    let rows = build_rows(
+        &albums,
+        store.root_id,
+        &state.expanded,
+        expandable_targets.as_ref(),
+    );
+    let selected = selected_index(&rows, state.selected);
     let target_album_id = moving_mode.map(|mode| mode.target.album_id());
+
+    struct RowView {
+        left: String,
+        suffix: Option<String>,
+    }
+    let mut views: Vec<RowView> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let album = row.album;
+        let suffix = match row.kind {
+            RowKind::Album => album_path_suffix(&albums, album, store.root_id),
+            RowKind::Source { binding, .. } => Some(binding_suffix(binding)),
+        };
+        let left = match row.kind {
+            RowKind::Album => {
+                let is_moving = moving_mode.is_some_and(|mode| mode.album_id == album.id);
+                let mark = if is_moving {
+                    "↕"
+                } else if album.effective {
+                    "■"
+                } else {
+                    "□"
+                };
+                if album.id == store.root_id {
+                    format!("   {} {}", row.arrow, album.path_name)
+                } else {
+                    format!(" {} {}{}", mark, row.prefix, album.path_name)
+                }
+            }
+            RowKind::Source { binding, ordinal } => {
+                let mark = if binding.effective { "■" } else { "□" };
+                format!(" {} {}source {ordinal}", mark, row.prefix)
+            }
+        };
+        views.push(RowView { left, suffix });
+    }
+    let max_left = views
+        .iter()
+        .map(|view| view.left.chars().count())
+        .max()
+        .unwrap_or(0);
+
     let mut out = String::new();
     out.push_str("\x1b[2J\x1b[H");
     out.push_str(&format!(
@@ -1515,96 +1776,112 @@ fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
         tui::dim(env!("CARGO_PKG_VERSION"))
     ));
 
-    for (index, row) in rows.iter().enumerate() {
+    for (index, (row, view)) in rows.iter().zip(views.iter()).enumerate() {
         let album = row.album;
-        let is_root = album.id == store.root_id;
-        let is_moving = moving_mode.is_some_and(|mode| mode.album_id == album.id);
         let is_target_album = target_album_id == Some(album.id);
-        let suffix = album_path_suffix(&albums, album, store.root_id);
-        let suffix_text = suffix
-            .as_deref()
-            .map(|value| format!("  {value}"))
-            .unwrap_or_default();
-        if is_root {
-            let arrow = if row.has_children { "▾" } else { "─" };
-            let base = format!("   {arrow} {}{}", album.path_name, suffix_text);
-            if is_target_album && moving_mode.is_some() {
-                out.push_str(&format!("{}\r\n", tui::gold_bold(base)));
-            } else if index == selected && moving_mode.is_none() {
-                out.push_str(&format!("{}\r\n", tui::highlight(base)));
-            } else {
-                out.push_str(&format!("{base}\r\n"));
+        let is_moving = moving_mode.is_some_and(|mode| mode.album_id == album.id);
+        let pad = " ".repeat(max_left.saturating_sub(view.left.chars().count()) + 2);
+        let full_plain = match &view.suffix {
+            Some(suffix) => format!("{}{pad}{suffix}", view.left),
+            None => view.left.clone(),
+        };
+
+        match row.kind {
+            RowKind::Album if album.id == store.root_id => {
+                if is_target_album && moving_mode.is_some() {
+                    out.push_str(&format!("{}\r\n", tui::gold_bold(full_plain)));
+                } else if index == selected && moving_mode.is_none() {
+                    out.push_str(&format!("{}\r\n", tui::highlight(full_plain)));
+                } else {
+                    out.push_str(&format!("{full_plain}\r\n"));
+                }
             }
-        } else {
-            let mark_char = if is_moving {
-                "↕"
-            } else if album.effective {
-                "■"
-            } else {
-                "□"
-            };
-            let name = album.path_name.as_str();
-            if let Some(_mode) = moving_mode {
-                if is_target_album {
-                    out.push_str(&format!(
-                        " {} {}{}\r\n",
-                        tui::gold(mark_char),
-                        tui::gold_bold(format!("{}{}", row.prefix, name)),
-                        tui::gold(&suffix_text)
-                    ));
-                } else if is_moving {
-                    out.push_str(&format!(
-                        " {} {}{}\r\n",
-                        tui::cyan("↕"),
-                        tui::bold(format!("{}{}", row.prefix, name)),
-                        tui::dim(&suffix_text)
-                    ));
+            RowKind::Album => {
+                if let Some(_mode) = moving_mode {
+                    if is_target_album {
+                        out.push_str(&format!("{}\r\n", tui::gold_bold(full_plain)));
+                    } else if is_moving {
+                        let mark = tui::cyan("↕");
+                        let rest = format!(" {}{}", row.prefix, tui::bold(&album.path_name));
+                        let suffix_part = view
+                            .suffix
+                            .as_deref()
+                            .map(|suffix| format!("{pad}{}", tui::dim(suffix)))
+                            .unwrap_or_default();
+                        out.push_str(&format!(" {mark}{rest}{suffix_part}\r\n"));
+                    } else if index == selected && moving_mode.is_none() {
+                        out.push_str(&format!("{}\r\n", tui::highlight(full_plain)));
+                    } else {
+                        let mark = if album.effective {
+                            tui::green("■")
+                        } else {
+                            tui::dim("□")
+                        };
+                        out.push_str(&format!(
+                            " {} {}{}{}{}\r\n",
+                            mark,
+                            row.prefix,
+                            if album.effective {
+                                tui::bold(&album.path_name)
+                            } else {
+                                tui::dim(&album.path_name)
+                            },
+                            pad,
+                            view.suffix.as_deref().map(tui::dim).unwrap_or_default()
+                        ));
+                    }
+                } else if index == selected {
+                    out.push_str(&format!("{}\r\n", tui::highlight(full_plain)));
                 } else {
                     let mark = if album.effective {
                         tui::green("■")
                     } else {
                         tui::dim("□")
                     };
-                    let name_style = if album.effective {
-                        tui::bold(name)
-                    } else {
-                        tui::dim(name)
-                    };
-                    let suffix_style = suffix
-                        .as_deref()
-                        .map(|value| format!("  {}", tui::dim(value)))
-                        .unwrap_or_default();
                     out.push_str(&format!(
-                        " {} {}{}{}\r\n",
-                        mark, row.prefix, name_style, suffix_style
+                        " {} {}{}{}{}\r\n",
+                        mark,
+                        row.prefix,
+                        if album.effective {
+                            tui::bold(&album.path_name)
+                        } else {
+                            tui::dim(&album.path_name)
+                        },
+                        pad,
+                        view.suffix.as_deref().map(tui::dim).unwrap_or_default()
                     ));
                 }
-            } else if index == selected {
-                let plain = format!(" {} {}{}{}", mark_char, row.prefix, name, suffix_text);
-                out.push_str(&format!("{}\r\n", tui::highlight(plain)));
-            } else {
-                let mark = if album.effective {
-                    tui::green("■")
+            }
+            RowKind::Source { binding, ordinal } => {
+                if index == selected && moving_mode.is_none() {
+                    out.push_str(&format!("{}\r\n", tui::highlight(full_plain)));
                 } else {
-                    tui::dim("□")
-                };
-                let name_style = if album.effective {
-                    tui::bold(name)
-                } else {
-                    tui::dim(name)
-                };
-                let suffix_style = suffix
-                    .as_deref()
-                    .map(|value| format!("  {}", tui::dim(value)))
-                    .unwrap_or_default();
-                out.push_str(&format!(
-                    " {} {}{}{}\r\n",
-                    mark, row.prefix, name_style, suffix_style
-                ));
+                    let mark = if binding.effective {
+                        tui::green("■")
+                    } else {
+                        tui::dim("□")
+                    };
+                    let label = format!("source {ordinal}");
+                    out.push_str(&format!(
+                        " {} {}{}{}{}\r\n",
+                        mark,
+                        row.prefix,
+                        if binding.effective {
+                            tui::bold(label)
+                        } else {
+                            tui::dim(label)
+                        },
+                        pad,
+                        view.suffix.as_deref().map(tui::dim).unwrap_or_default()
+                    ));
+                }
             }
         }
+
         if let Some(mode) = moving_mode
             && moving_can_add_source
+            && row.is_album()
+            && state.expanded.contains(&album.id)
             && (album.id == store.root_id || is_target_album)
         {
             let selected_option =
@@ -1654,11 +1931,12 @@ fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
         ));
     } else {
         out.push_str(&format!(
-            "  {} select • {} collapse/expand • {} toggle • {} include children • {} move • {} add folder • {} new album • {} quit\r\n",
+            "  {} select • {} collapse/expand • {} toggle • {} include children • {} flat • {} move • {} add folder • {} new album • {} quit\r\n",
             tui::cyan("↑/↓"),
             tui::cyan("←/→"),
             tui::cyan("Space"),
             tui::cyan("c"),
+            tui::cyan("f"),
             tui::cyan("m"),
             tui::cyan("a"),
             tui::cyan("n"),
@@ -1666,18 +1944,26 @@ fn render_tui(store: &Store, state: &TuiState) -> Result<()> {
         ));
         if let Some(row) = rows.get(selected) {
             let album = row.album;
-            let detail = if !album.bindings.is_empty() {
-                let paths = album
-                    .bindings
-                    .iter()
-                    .map(|binding| tui::display_path(&binding_real_path(binding)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("real path: {paths}")
-            } else if album.id == store.root_id {
-                "virtual library root".to_string()
-            } else {
-                "virtual album".to_string()
+            let detail = match row.kind {
+                RowKind::Source { binding, ordinal } => format!(
+                    "source {ordinal}  path: {}  flat: {}",
+                    binding_display_path(binding),
+                    if binding.flat { "on" } else { "off" }
+                ),
+                RowKind::Album => {
+                    if let Some(binding) = album.primary_binding() {
+                        let flat = if binding.flat { "on" } else { "off" };
+                        if album.bindings.len() > 1 {
+                            format!("{} sources  flat: {flat}", album.bindings.len())
+                        } else {
+                            format!("real path: {}  flat: {flat}", binding_display_path(binding))
+                        }
+                    } else if album.id == store.root_id {
+                        "virtual library root".to_string()
+                    } else {
+                        "virtual album".to_string()
+                    }
+                }
             };
             out.push_str(&format!("  {}\r\n", tui::dim(detail)));
         }
@@ -1773,7 +2059,7 @@ fn start_move(store: &Store, albums: &[AlbumNode], album_id: i64) -> Option<Move
 
 fn tui_loop(store: &mut Store) -> Result<()> {
     let mut state = TuiState {
-        selected_id: Some(store.root_id()),
+        selected: RowKey::Album(store.root_id()),
         expanded: HashSet::new(),
         message: String::new(),
         moving: None,
@@ -1785,12 +2071,28 @@ fn tui_loop(store: &mut Store) -> Result<()> {
     let result = (|| -> Result<()> {
         loop {
             let albums = store.albums()?;
-            let rows = build_rows(&albums, store.root_id(), &state.expanded);
-            let selected = selected_index(&rows, state.selected_id);
-            if let Some(row) = rows.get(selected) {
-                state.selected_id = Some(row.album.id);
+            let moving_mode = state.moving.as_ref();
+            let moving_album =
+                moving_mode.and_then(|mode| albums.iter().find(|album| album.id == mode.album_id));
+            let moving_can_add_source = moving_album
+                .map(|album| album.is_source_backed())
+                .unwrap_or(false);
+            let expandable_targets = if moving_mode.is_some() && moving_can_add_source {
+                moving_album.map(|album| move_target_albums(&albums, album.id))
             } else {
-                state.selected_id = Some(store.root_id());
+                None
+            };
+            let rows = build_rows(
+                &albums,
+                store.root_id(),
+                &state.expanded,
+                expandable_targets.as_ref(),
+            );
+            let selected = selected_index(&rows, state.selected);
+            if let Some(row) = rows.get(selected) {
+                state.selected = row.key();
+            } else {
+                state.selected = RowKey::Album(store.root_id());
             }
             render_tui(store, &state)?;
             let Some(key) = read_key() else {
@@ -1798,8 +2100,23 @@ fn tui_loop(store: &mut Store) -> Result<()> {
             };
 
             if let Some(mut mode) = state.moving.take() {
-                let sequence =
-                    move_sequence(&albums, store.root_id(), &state.expanded, mode.album_id);
+                let moving_can_add = albums
+                    .iter()
+                    .find(|album| album.id == mode.album_id)
+                    .map(|album| album.is_source_backed())
+                    .unwrap_or(false);
+                let expandable_targets = if moving_can_add {
+                    move_target_albums(&albums, mode.album_id)
+                } else {
+                    HashSet::new()
+                };
+                let sequence = move_sequence(
+                    &albums,
+                    store.root_id(),
+                    &state.expanded,
+                    mode.album_id,
+                    &expandable_targets,
+                );
                 if sequence.is_empty() {
                     state.moving = Some(mode);
                     continue;
@@ -1808,6 +2125,13 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                     .iter()
                     .position(|target| *target == mode.target)
                     .unwrap_or_else(|| {
+                        if let MoveTarget::AddSource(id) = mode.target
+                            && let Some(position) = sequence
+                                .iter()
+                                .position(|target| *target == MoveTarget::Album(id))
+                        {
+                            return position;
+                        }
                         let parent = albums
                             .iter()
                             .find(|album| album.id == mode.album_id)
@@ -1818,6 +2142,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                             .position(|target| *target == MoveTarget::Album(parent))
                             .unwrap_or(0)
                     });
+                mode.target = sequence[index];
                 let mut keep_moving = true;
                 match key {
                     Key::CtrlC | Key::Char('q') | Key::Escape => {
@@ -1837,7 +2162,11 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                         mode.target = sequence[index];
                     }
                     Key::Left => {
-                        state.expanded.remove(&mode.target.album_id());
+                        let album_id = mode.target.album_id();
+                        state.expanded.remove(&album_id);
+                        if let MoveTarget::AddSource(_) = mode.target {
+                            mode.target = MoveTarget::Album(album_id);
+                        }
                         state.message.clear();
                     }
                     Key::Right => {
@@ -1848,6 +2177,9 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                         let album_id = mode.target.album_id();
                         if state.expanded.contains(&album_id) {
                             state.expanded.remove(&album_id);
+                            if let MoveTarget::AddSource(_) = mode.target {
+                                mode.target = MoveTarget::Album(album_id);
+                            }
                         } else {
                             state.expanded.insert(album_id);
                         }
@@ -1866,7 +2198,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                                             parent_id,
                                             &mut state.expanded,
                                         );
-                                        state.selected_id = Some(mode.album_id);
+                                        state.selected = RowKey::Album(mode.album_id);
                                         let moving_name = albums
                                             .iter()
                                             .find(|album| album.id == mode.album_id)
@@ -1894,7 +2226,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                                             target_id,
                                             &mut state.expanded,
                                         );
-                                        state.selected_id = Some(target_id);
+                                        state.selected = RowKey::Album(target_id);
                                         let target_name = albums
                                             .iter()
                                             .find(|album| album.id == target_id)
@@ -1921,40 +2253,64 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                 Key::CtrlC | Key::Char('q') => break,
                 Key::Up => {
                     if selected > 0 {
-                        state.selected_id = Some(rows[selected - 1].album.id);
+                        state.selected = rows[selected - 1].key();
                     }
                     state.message.clear();
                 }
                 Key::Down => {
                     if selected + 1 < rows.len() {
-                        state.selected_id = Some(rows[selected + 1].album.id);
+                        state.selected = rows[selected + 1].key();
                     }
                     state.message.clear();
                 }
                 Key::Right => {
-                    if let Some(row) = rows.get(selected) {
+                    if let Some(row) = rows.get(selected)
+                        && row.is_album()
+                    {
                         state.expanded.insert(row.album.id);
                     }
                     state.message.clear();
                 }
                 Key::Left => {
                     if let Some(row) = rows.get(selected).cloned() {
-                        if state.expanded.contains(&row.album.id) {
-                            state.expanded.remove(&row.album.id);
-                        } else if let Some(parent_id) = row.album.parent_id {
-                            state.selected_id = Some(parent_id);
+                        match row.kind {
+                            RowKind::Source { .. } => {
+                                state.selected = RowKey::Album(row.album.id);
+                            }
+                            RowKind::Album => {
+                                if state.expanded.contains(&row.album.id) {
+                                    state.expanded.remove(&row.album.id);
+                                } else if let Some(parent_id) = row.album.parent_id {
+                                    state.selected = RowKey::Album(parent_id);
+                                }
+                            }
                         }
                     }
                     state.message.clear();
                 }
                 Key::Space => {
                     if let Some(row) = rows.get(selected).cloned() {
-                        match store.toggle(row.album.id) {
-                            Ok(()) => {
-                                state.selected_id = Some(row.album.id);
-                                state.message = format!("Toggled {}", row.album.path_name);
+                        let selected_key = row.key();
+                        match row.kind {
+                            RowKind::Source { binding, ordinal } => {
+                                match store.toggle_binding(binding.id) {
+                                    Ok(()) => {
+                                        state.selected = selected_key;
+                                        state.message = format!(
+                                            "Toggled source {ordinal} of {}",
+                                            row.album.path_name
+                                        );
+                                    }
+                                    Err(err) => state.message = format!("error: {err:#}"),
+                                }
                             }
-                            Err(err) => state.message = format!("error: {err:#}"),
+                            RowKind::Album => match store.toggle(row.album.id) {
+                                Ok(()) => {
+                                    state.selected = selected_key;
+                                    state.message = format!("Toggled {}", row.album.path_name);
+                                }
+                                Err(err) => state.message = format!("error: {err:#}"),
+                            },
                         }
                     }
                 }
@@ -1962,13 +2318,38 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                     if let Some(row) = rows.get(selected).cloned() {
                         match store.include_children(row.album.id) {
                             Ok(()) => {
-                                state.selected_id = Some(row.album.id);
+                                state.selected = row.key();
                                 state.message = format!(
                                     "Enabled all nested folders of {}",
                                     row.album.path_name
                                 );
                             }
                             Err(err) => state.message = format!("error: {err:#}"),
+                        }
+                    }
+                }
+                Key::Char('f') => {
+                    if let Some(row) = rows.get(selected).cloned() {
+                        let binding_id = match row.kind {
+                            RowKind::Source { binding, .. } => Some(binding.id),
+                            RowKind::Album => row.album.primary_binding().map(|binding| binding.id),
+                        };
+                        match binding_id {
+                            Some(binding_id) => match store.toggle_flat(binding_id) {
+                                Ok(flat) => {
+                                    state.selected = row.key();
+                                    state.message = format!(
+                                        "{} flat folder for {}",
+                                        if flat { "Enabled" } else { "Disabled" },
+                                        row.album.path_name
+                                    );
+                                }
+                                Err(err) => state.message = format!("error: {err:#}"),
+                            },
+                            None => {
+                                state.message =
+                                    "Virtual albums have no source folder to flatten".to_string();
+                            }
                         }
                     }
                 }
@@ -1984,7 +2365,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                                 let albums_now = store.albums()?;
                                 state.expanded.insert(target);
                                 expand_ancestors(&albums_now, target, &mut state.expanded);
-                                state.selected_id = Some(new_id);
+                                state.selected = RowKey::Album(new_id);
                                 state.message = format!("Created album {}", name.trim());
                             }
                             Err(err) => state.message = format!("error: {err:#}"),
@@ -2010,7 +2391,7 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                                 let albums_now = store.albums()?;
                                 state.expanded.insert(target);
                                 expand_ancestors(&albums_now, target, &mut state.expanded);
-                                state.selected_id = Some(new_id);
+                                state.selected = RowKey::Album(new_id);
                                 state.message = format!("Added media source {}", path.trim());
                             }
                             Err(err) => state.message = format!("error: {err:#}"),
@@ -2021,10 +2402,14 @@ fn tui_loop(store: &mut Store) -> Result<()> {
                     let Some(row) = rows.get(selected).cloned() else {
                         continue;
                     };
+                    if !row.is_album() {
+                        state.message = "Select an album to move".to_string();
+                        continue;
+                    }
                     let album = row.album;
                     match start_move(store, &albums, album.id) {
                         Some(mode) => {
-                            state.selected_id = Some(album.id);
+                            state.selected = RowKey::Album(album.id);
                             state.moving = Some(mode);
                             state.message.clear();
                         }
@@ -2103,6 +2488,64 @@ mod tests {
     }
 
     #[test]
+    fn source_bindings_toggle_individually_and_flat_removes_nested_albums() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("Pictures");
+        let second = dir.path().join("Videos");
+        fs::create_dir_all(first.join("Trips/Day1")).unwrap();
+        fs::create_dir_all(second.join("Clips")).unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        cfg.native.media = dir.path().join("media");
+        let mut store = Store::open(&cfg).unwrap();
+        let root = store.root_id();
+        let pictures = store.add_source(root, &first).unwrap();
+        let videos = store.add_source(root, &second).unwrap();
+
+        let albums = store.albums().unwrap();
+        let pictures_binding = albums
+            .iter()
+            .find(|album| album.id == pictures)
+            .unwrap()
+            .bindings[0]
+            .id;
+        let flat = store.toggle_flat(pictures_binding).unwrap();
+        assert!(flat);
+        let albums = store.albums().unwrap();
+        assert!(!albums.iter().any(|album| album.path_name == "Trips"));
+        let pictures_album = albums.iter().find(|album| album.id == pictures).unwrap();
+        assert!(pictures_album.bindings[0].flat);
+        assert!(first.join("Trips/Day1").is_dir());
+
+        store.attach_additional_source(pictures, root).unwrap();
+        store.attach_additional_source(videos, root).unwrap();
+        let albums = store.albums().unwrap();
+        let root_album = albums.iter().find(|album| album.id == root).unwrap();
+        assert_eq!(root_album.bindings.len(), 2);
+        let video_binding = root_album
+            .bindings
+            .iter()
+            .find(|binding| binding.source_id == "videos")
+            .unwrap()
+            .id;
+        store.toggle_binding(video_binding).unwrap();
+        let albums = store.albums().unwrap();
+        let root_album = albums.iter().find(|album| album.id == root).unwrap();
+        let video_binding = root_album
+            .bindings
+            .iter()
+            .find(|binding| binding.id == video_binding)
+            .unwrap();
+        assert!(!video_binding.effective);
+        assert!(
+            root_album
+                .bindings
+                .iter()
+                .any(|binding| binding.id != video_binding.id && binding.effective)
+        );
+    }
+
+    #[test]
     fn move_targets_skip_collapsed_children_and_offer_additional_source() {
         let dir = tempfile::tempdir().unwrap();
         let media = dir.path().join("Pictures");
@@ -2122,17 +2565,22 @@ mod tests {
             .id;
         let mut expanded = HashSet::new();
         expanded.insert(root);
-        let sequence = move_sequence(&albums, root, &expanded, virtual_album);
+        let virtual_targets = move_target_albums(&albums, virtual_album);
+        let sequence = move_sequence(&albums, root, &expanded, virtual_album, &virtual_targets);
         assert!(sequence.contains(&MoveTarget::Album(root)));
         assert!(!sequence.contains(&MoveTarget::AddSource(root)));
         assert!(!sequence.contains(&MoveTarget::Album(trips)));
         expanded.insert(pictures);
-        let sequence = move_sequence(&albums, root, &expanded, virtual_album);
+        let sequence = move_sequence(&albums, root, &expanded, virtual_album, &virtual_targets);
         assert!(sequence.contains(&MoveTarget::Album(trips)));
-        let sequence = move_sequence(&albums, root, &expanded, pictures);
+        let picture_targets = move_target_albums(&albums, pictures);
+        let sequence = move_sequence(&albums, root, &expanded, pictures, &picture_targets);
         assert!(sequence.contains(&MoveTarget::AddSource(root)));
-        assert!(sequence.contains(&MoveTarget::AddSource(virtual_album)));
+        assert!(!sequence.contains(&MoveTarget::AddSource(virtual_album)));
         assert!(!sequence.contains(&MoveTarget::Album(trips)));
+        expanded.insert(virtual_album);
+        let sequence = move_sequence(&albums, root, &expanded, pictures, &picture_targets);
+        assert!(sequence.contains(&MoveTarget::AddSource(virtual_album)));
     }
 
     #[test]

@@ -35,6 +35,7 @@ pub struct AlbumSource {
     pub mode: String,
     pub include_children: bool,
     pub position: i64,
+    pub flat: bool,
 }
 
 /// Resolves the folder of a virtual album. `None` in legacy mode or for a
@@ -97,7 +98,7 @@ pub fn join_rel_path(parent: &str, name: &str) -> String {
 
 pub async fn album_source(pool: &SqlitePool, album_id: i64) -> Option<AlbumSource> {
     sqlx::query_as(
-        "SELECT id, album_id, source_id, rel_path, mode, include_children, position \
+        "SELECT id, album_id, source_id, rel_path, mode, include_children, position, flat \
          FROM album_sources WHERE album_id = ?1 ORDER BY position, id LIMIT 1",
     )
     .bind(album_id)
@@ -110,7 +111,7 @@ pub async fn album_source(pool: &SqlitePool, album_id: i64) -> Option<AlbumSourc
 /// All folders attached to an album. An album may combine several sources.
 pub async fn album_sources_for_album(pool: &SqlitePool, album_id: i64) -> Vec<AlbumSource> {
     sqlx::query_as(
-        "SELECT id, album_id, source_id, rel_path, mode, include_children, position \
+        "SELECT id, album_id, source_id, rel_path, mode, include_children, position, flat \
          FROM album_sources WHERE album_id = ?1 ORDER BY position, id",
     )
     .bind(album_id)
@@ -159,7 +160,7 @@ pub async fn album_dirs(pool: &SqlitePool, config: &AppConfig, album_id: i64) ->
 
 pub async fn album_source_for_source(pool: &SqlitePool, source_id: &str) -> Option<AlbumSource> {
     sqlx::query_as(
-        "SELECT id, album_id, source_id, rel_path, mode, include_children, position \
+        "SELECT id, album_id, source_id, rel_path, mode, include_children, position, flat \
          FROM album_sources WHERE source_id = ?1 ORDER BY position, id LIMIT 1",
     )
     .bind(source_id)
@@ -183,14 +184,14 @@ pub async fn album_active_map(pool: &SqlitePool) -> Result<HashMap<i64, bool>, s
         .await?;
     let source_enabled: HashMap<String, bool> = sources.into_iter().collect();
     let rows: Vec<AlbumSource> = sqlx::query_as(
-        "SELECT id, album_id, source_id, rel_path, mode, include_children, position \
+        "SELECT id, album_id, source_id, rel_path, mode, include_children, position, flat \
          FROM album_sources ORDER BY position, id",
     )
     .fetch_all(pool)
     .await?;
-    let mut by_album: HashMap<i64, AlbumSource> = HashMap::new();
+    let mut by_album: HashMap<i64, Vec<AlbumSource>> = HashMap::new();
     for row in rows {
-        by_album.entry(row.album_id).or_insert(row);
+        by_album.entry(row.album_id).or_default().push(row);
     }
     let mut parent_of: HashMap<i64, Option<i64>> = HashMap::new();
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -207,7 +208,7 @@ pub async fn album_active_map(pool: &SqlitePool) -> Result<HashMap<i64, bool>, s
     let mut stack: Vec<i64> = roots;
     while let Some(id) = stack.pop() {
         let value = match by_album.get(&id) {
-            Some(row) => {
+            Some(bindings) if !bindings.is_empty() => bindings.iter().any(|row| {
                 let enabled = source_enabled.get(&row.source_id).copied().unwrap_or(false);
                 if !enabled {
                     false
@@ -225,8 +226,8 @@ pub async fn album_active_map(pool: &SqlitePool) -> Result<HashMap<i64, bool>, s
                         ),
                     }
                 }
-            }
-            None => match parent_of.get(&id).copied().flatten() {
+            }),
+            _ => match parent_of.get(&id).copied().flatten() {
                 Some(parent) => active.get(&parent).copied().unwrap_or(true),
                 None => true,
             },
@@ -243,7 +244,7 @@ fn inherit_value(
     album_id: i64,
     source_id: &str,
     parent_of: &HashMap<i64, Option<i64>>,
-    by_album: &HashMap<i64, AlbumSource>,
+    by_album: &HashMap<i64, Vec<AlbumSource>>,
     active: &mut HashMap<i64, bool>,
     fallback: bool,
 ) -> bool {
@@ -254,8 +255,8 @@ fn inherit_value(
         if guard > 512 {
             break;
         }
-        if let Some(row) = by_album.get(&parent)
-            && row.source_id == source_id
+        if let Some(bindings) = by_album.get(&parent)
+            && let Some(row) = bindings.iter().find(|row| row.source_id == source_id)
         {
             let parent_active = active.get(&parent).copied().unwrap_or(fallback);
             return parent_active && row.include_children;
