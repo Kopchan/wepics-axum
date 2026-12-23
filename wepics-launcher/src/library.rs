@@ -668,7 +668,7 @@ impl Store {
         })
     }
 
-    fn delete_virtual_album(&mut self, album_id: i64) -> Result<()> {
+    fn unlink_virtual_album(&mut self, album_id: i64) -> Result<()> {
         if album_id == self.root_id {
             bail!("the root album cannot be deleted");
         }
@@ -679,7 +679,7 @@ impl Store {
                 bail!("album not found");
             };
             if album.is_source_backed() {
-                bail!("only virtual albums can be deleted");
+                bail!("only virtual folders can be unlinked");
             }
             let target_parent = album.parent_id.unwrap_or(self.root_id);
             let parent_path = by_id
@@ -3216,7 +3216,7 @@ fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<()> {
                         }
                     }
                 }
-                Key::Char('d') => {
+                Key::Char('u') => {
                     let Some(row) = rows.get(selected).cloned() else {
                         continue;
                     };
@@ -3224,18 +3224,21 @@ fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<()> {
                         || row.album.is_source_backed()
                         || row.album.id == store.root_id()
                     {
-                        state.message = "Only virtual albums can be deleted".to_string();
+                        state.message = "Only virtual folders can be unlinked".to_string();
                         continue;
                     }
-                    let label = format!("Delete virtual album \"{}\"?", row.album.path_name);
+                    let label = format!(
+                        "Unlink virtual folder \"{}\"? Its albums move to the parent; files stay untouched.",
+                        row.album.path_name
+                    );
                     if let Some(true) = prompt_confirm(&raw, &label, true)? {
                         let parent_id = row.album.parent_id.unwrap_or(store.root_id());
                         let name = row.album.path_name.clone();
-                        match store.delete_virtual_album(row.album.id) {
+                        match store.unlink_virtual_album(row.album.id) {
                             Ok(()) => {
                                 state.selected = RowKey::Album(parent_id);
                                 state.dirty = true;
-                                state.message = format!("Deleted virtual album {name}");
+                                state.message = format!("Unlinked virtual folder {name}");
                             }
                             Err(err) => state.message = format!("error: {err:#}"),
                         }
@@ -3377,7 +3380,7 @@ mod tests {
         assert_eq!(renamed, "Alpha renamed");
         let virtual_album = store.create_album(root, "Virtual").unwrap();
         store.create_album(root, "Temp").unwrap();
-        store.delete_virtual_album(virtual_album).unwrap();
+        store.unlink_virtual_album(virtual_album).unwrap();
         let albums = store.albums().unwrap();
         assert!(albums.iter().all(|a| a.id != virtual_album));
         assert!(albums.iter().any(|a| a.path_name == "Temp"));
@@ -3622,6 +3625,31 @@ mod tests {
         assert_eq!(day_album.parent_id, Some(root));
         assert!(day.is_dir());
         assert!(albums.iter().any(|album| album.id == source_album));
+    }
+
+    #[test]
+    fn unlink_virtual_folder_moves_children_to_parent_and_keeps_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pictures = dir.path().join("Pictures");
+        fs::create_dir_all(&pictures).unwrap();
+        fs::write(pictures.join("photo.jpg"), b"image").unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        cfg.native.media = dir.path().join("media");
+        let mut store = Store::open(&cfg).unwrap();
+        let root = store.root_id();
+        let pictures_album = store.add_source(root, &pictures).unwrap();
+        let parent = store.create_album(root, "Collection").unwrap();
+        store.move_album(pictures_album, parent).unwrap();
+        store.unlink_virtual_album(parent).unwrap();
+        let albums = store.albums().unwrap();
+        assert!(albums.iter().all(|album| album.id != parent));
+        let moved = albums
+            .iter()
+            .find(|album| album.id == pictures_album)
+            .unwrap();
+        assert_eq!(moved.parent_id, Some(root));
+        assert!(pictures.join("photo.jpg").is_file());
     }
 
     #[test]

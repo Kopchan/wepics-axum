@@ -145,8 +145,9 @@ virtual_parent = ""       # optional virtual album path under the root
   folders, `Ctrl+Up`/`Ctrl+Down` (or `j`/`k`) changes order, `m` moves an album to another virtual parent or adds a folder as an
   additional source of the hovered album, `f` toggles a flat folder (nested
   files are indexed as `sub/file.jpg` without child albums), `c` toggles
-  include-children inheritance for the source, `r` renames an album, `d`
-  deletes a virtual album, `s` resets to the saved state, `Space` on a
+  include-children inheritance for the source, `r` renames an album, `u`
+  unlinks a virtual folder (moves its children to the parent, never touches
+  files), `s` resets to the saved state, `Space` on a
   `source N` row toggles that source individually, `a` adds a source folder
   and `n` creates a virtual album. Exiting with changes asks whether to save
   or discard them.
