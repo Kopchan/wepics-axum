@@ -24,8 +24,11 @@ resolution model used by the launcher and the server.
 - The old "everything in one folder" layout stays supported. In that layout
   the launcher config is `<root>/data/config/launcher.toml`.
 - `public/` is no longer used as a directory name. The default site files are
-  `site/` (or `Site/` per OS convention); user overrides live in
-  `site-override/` (`SiteOverride/`).
+  `site/` (or `Site/` in installed Windows/macOS layouts); user overrides live
+  in `site-override/` (`SiteOverride/` in installed Windows/macOS layouts).
+- Installed layouts use UpperCamelCase folder names on Windows and macOS and
+  kebab-case on Linux. The all-in-one/portable layout uses lowercase
+  kebab-case folder names on every OS, including `shims/`.
 
 ## Windows — user installation
 
@@ -159,8 +162,8 @@ Linux notes:
         Contents/
             Info.plist
             MacOS/{wepics-server,wepics-launcher}
-            Helpers/tools/{ffmpeg,vips,LICENSES}
-            Resources/site/             default site resources
+            Helpers/Tools/{ffmpeg,vips,LICENSES}
+            Resources/Site/             default site resources
     Wepics.app/                         future GUI application
 
 ~/Library/LaunchAgents/<bundle-id>.wepics-server.plist   optional LaunchAgent
@@ -190,12 +193,12 @@ Linux notes:
     Server/
     App/{...}
 
-$TMPDIR/wepics-server/                  run time/pid files, 0700
+$TMPDIR/WepicsServer/                   run time/pid files, 0700
 ```
 
 macOS notes:
 
-- The launcher and server resolve `Helpers/tools` and `Resources/site` inside
+- The launcher and server resolve `Helpers/Tools` and `Resources/Site` inside
   the `.app` bundle.
 - The default installation is a user `.app` under `~/Applications`; macOS has
   no global uninstall list, so removal uses `wepics-launcher uninstall` (or
@@ -288,8 +291,8 @@ Linux system notes:
     Wepics Server.app/Contents/
         Info.plist
         MacOS/{wepics-server,wepics-launcher}
-        Helpers/tools/{ffmpeg,vips,LICENSES}
-        Resources/site/
+        Helpers/Tools/{ffmpeg,vips,LICENSES}
+        Resources/Site/
     Wepics.app/
 
 /Library/LaunchDaemons/<bundle-id>.wepics-server.plist   UserName=_wepics
@@ -316,29 +319,37 @@ macOS system notes:
 ## All-in-one / portable layout (backward compatible)
 
 Both the server and launcher support an entire install packed into one folder.
-Relative paths resolve against that application root.
+Relative paths resolve against that application root. Folder names in this
+layout are lowercase kebab-case on every OS.
 
 ```text
 <app-root>/
     wepics-server(.exe)
     wepics-launcher(.exe)       legacy name: wepics.exe
     site/                       default site resources
+    site-override/              user overrides of default site files
     tools/                      ffmpeg/vips/LICENSES
+    shims/                      optional PATH integration
+        # Windows:
+        wepics-launcher.cmd     runs ..\wepics-launcher.exe
+        wepics.cmd              alias; future App CLI takes precedence
+        # Linux/macOS:
+        wepics-server -> ../wepics-server
+        wepics -> ../wepics-launcher
     data/
         config/
             launcher.toml       launcher configuration
             server.toml         server configuration (legacy: config.toml)
         database/
             wepics.db (-wal, -shm)
-            Libraries/index-<id>.db
+            libraries/index-<id>.db
         media/                  default internal media root
             .wepics/index.db
-            Users/<id>/.wepics/index.db
-        SiteOverride/           user overrides of default site files
-        Certificate/{cert,key}.pem
-        Cache/{Thumbs,Transc,Frames,Site}/
-        Logs/
-        Run/
+            users/<id>/.wepics/index.db
+        certificate/{cert,key}.pem
+        cache/{thumbs,transc,frames,site}/
+        logs/
+        run/
     media/                      legacy default media location
 ```
 
@@ -356,6 +367,9 @@ Backward compatibility:
   `<exe_dir>/data/config/launcher.toml` (or legacy markers) next to the
   executable; the server looks for `<exe_dir>/data/config/server.toml`
   (fallback `config.toml`) before OS config paths.
+- On Linux/macOS the links in `shims/` are relative symlinks; on Windows they
+  are `.cmd` wrappers. Only `shims/` is added to PATH when PATH integration is
+  enabled.
 
 ## Path resolution order
 
@@ -457,8 +471,9 @@ struct AppPaths {
 - Library database exports (`Libraries/index-<id>.db` and
   `Media/**/.wepics/index.db`) are portable index/tag files for moving or
   importing media folders into other instances, not separate runtime shards.
-- `.wepics` and `Users` are reserved names under the media root and must be
-  rejected as album/folder names.
+- `.wepics` and `Users`/`users` are reserved names under the media root and
+  must be rejected as album/folder names (case-insensitively where the
+  filesystem is case-insensitive).
 
 ## Implementation plan
 
@@ -492,6 +507,9 @@ struct AppPaths {
    - System layouts for NSIS/MSI/DEB/AppImage/DMG use the same `paths.rs`
      fields, including system PATH `Shims`/`/usr/bin/wepics` and Task
      Scheduler/LaunchDaemon/systemd system units.
+   - The all-in-one/portable archives keep lowercase folder names and ship a
+     `shims/` directory (`.cmd` wrappers on Windows, relative symlinks on
+     Linux/macOS).
 5. **Uninstall**
    - Add `wepics-launcher uninstall [--purge]` and register it with each OS
      uninstall mechanism (Windows Apps & Features, Linux package/desktop,
