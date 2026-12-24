@@ -371,6 +371,8 @@ pub fn apply(
         fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
+    fs::create_dir_all(&layout.site_override_dir)
+        .with_context(|| format!("cannot create {}", layout.site_override_dir.display()))?;
     if scope == InstallScope::System {
         platform::prepare_system_dirs(&layout.data_dir, &layout.media_dir)?;
     }

@@ -75,6 +75,16 @@ Var InstallAllUsers
 Var InstallConfigDir
 Var InstallShimDir
 Var InstallPortable
+Var InstallDataDir
+Var InstallInternalMediaDir
+Var InstallInternalDatabaseDir
+Var InstallOverrideDir
+Var InstallPortableMode
+Var InstallPortableDir
+Var PortableCheckbox
+Var PortableDirEdit
+Var PortableBrowseButton
+Var PassiveMode
 Var FinishLibraryCheckbox
 
 Name "${PRODUCTNAME}"
@@ -330,11 +340,7 @@ Function PageLeaveReinstall
   reinst_done:
 FunctionEnd
 
-; 5. Choose install directoy page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!insertmacro MUI_PAGE_DIRECTORY
-
-; 6. Engine and install options
+; 5. Engine and install options
 Function DetectDocker
   StrCpy $DockerAvailable "0"
   nsExec::ExecToStack 'cmd /C where docker >NUL 2>NUL'
@@ -361,6 +367,26 @@ Function CheckDockerClick
     EnableWindow $CheckDockerButton 0
   ${Else}
     MessageBox MB_ICONINFORMATION "Docker is still not available. Finish installing Docker Desktop, start it, then click Check again."
+  ${EndIf}
+FunctionEnd
+
+Function BrowsePortableClick
+  ${NSD_GetText} $PortableDirEdit $0
+  nsDialogs::SelectFolderDialog "Select the portable installation folder" "$0"
+  Pop $0
+  ${If} $0 != "error"
+    ${NSD_SetText} $PortableDirEdit "$0"
+  ${EndIf}
+FunctionEnd
+
+Function PortableToggleClick
+  ${NSD_GetState} $PortableCheckbox $0
+  ${If} $0 == ${BST_CHECKED}
+    EnableWindow $PortableDirEdit 1
+    EnableWindow $PortableBrowseButton 1
+  ${Else}
+    EnableWindow $PortableDirEdit 0
+    EnableWindow $PortableBrowseButton 0
   ${EndIf}
 FunctionEnd
 
@@ -396,12 +422,21 @@ Function PageOptions
     ${NSD_OnClick} $CheckDockerButton CheckDockerClick
   ${EndIf}
 
-  ${NSD_CreateCheckbox} 0 86u 100% 12u "Add wepics to PATH"
+  ${NSD_CreateCheckbox} 0 80u 100% 12u "Add wepics to PATH"
   Pop $PathCheckbox
-  ${NSD_CreateCheckbox} 0 102u 100% 12u "Start Wepics Server automatically"
+  ${NSD_CreateCheckbox} 0 94u 100% 12u "Start Wepics Server automatically"
   Pop $AutostartCheckbox
-  ${NSD_CreateCheckbox} 0 118u 100% 12u "Trust the local self-signed HTTPS certificate"
+  ${NSD_CreateCheckbox} 0 108u 100% 12u "Trust the local self-signed HTTPS certificate"
   Pop $TrustCertCheckbox
+
+  ${NSD_CreateCheckbox} 0 124u 100% 12u "Install to my own folder (portable, all-in-one)"
+  Pop $PortableCheckbox
+  ${NSD_CreateText} 10u 140u 200u 12u "$InstallPortableDir"
+  Pop $PortableDirEdit
+  ${NSD_CreateButton} 215u 139u 50u 14u "Browse..."
+  Pop $PortableBrowseButton
+  ${NSD_OnClick} $PortableCheckbox PortableToggleClick
+  ${NSD_OnClick} $PortableBrowseButton BrowsePortableClick
 
   ${If} $OptionsPageVisited == "1"
     ${If} $InstallEngine == "docker"
@@ -418,14 +453,29 @@ Function PageOptions
     ${If} $InstallTrustCert == "1"
       SendMessage $TrustCertCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
     ${EndIf}
+    ${If} $InstallPortableMode == "1"
+      SendMessage $PortableCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+      EnableWindow $PortableDirEdit 1
+      EnableWindow $PortableBrowseButton 1
+    ${Else}
+      EnableWindow $PortableDirEdit 0
+      EnableWindow $PortableBrowseButton 0
+    ${EndIf}
   ${Else}
     StrCpy $InstallEngine "native"
     StrCpy $InstallAddPath "1"
     StrCpy $InstallAutostart "1"
     StrCpy $InstallTrustCert "0"
+    ${If} $InstallPortableMode != "1"
+      StrCpy $InstallPortableMode "0"
+      StrCpy $InstallPortableDir "$LOCALAPPDATA\Wepics\Portable"
+    ${EndIf}
+    ${NSD_SetText} $PortableDirEdit "$InstallPortableDir"
     SendMessage $NativeRadio ${BM_SETCHECK} ${BST_CHECKED} 0
     SendMessage $PathCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
     SendMessage $AutostartCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+    EnableWindow $PortableDirEdit 0
+    EnableWindow $PortableBrowseButton 0
   ${EndIf}
 
   nsDialogs::Show
@@ -444,10 +494,34 @@ Function PageOptionsLeave
   ${Else}
     StrCpy $InstallEngine "native"
   ${EndIf}
+  ${NSD_GetState} $PortableCheckbox $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $InstallPortableMode "1"
+    ${NSD_GetText} $PortableDirEdit $InstallPortableDir
+    ${If} $InstallPortableDir == ""
+      StrCpy $InstallPortableDir "$LOCALAPPDATA\Wepics\Portable"
+    ${EndIf}
+    StrCpy $INSTDIR "$InstallPortableDir"
+  ${Else}
+    StrCpy $InstallPortableMode "0"
+  ${EndIf}
   StrCpy $OptionsPageVisited "1"
 FunctionEnd
 
 Page custom PageOptions PageOptionsLeave
+
+; 6. Choose install directory (skipped when installing to a portable folder)
+Function SkipDirectoryIfPortable
+  ${If} $PassiveMode == 1
+    Abort
+  ${EndIf}
+  ${If} $InstallPortableMode == "1"
+    Abort
+  ${EndIf}
+FunctionEnd
+
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipDirectoryIfPortable
+!insertmacro MUI_PAGE_DIRECTORY
 
 Function ComputeInstallAllUsers
   !if "${INSTALLMODE}" == "perMachine"
@@ -461,6 +535,44 @@ Function ComputeInstallAllUsers
       StrCpy $InstallAllUsers "0"
     ${EndIf}
   !endif
+FunctionEnd
+
+Function ComputeInstallLayout
+  Call ComputeInstallAllUsers
+  ${If} $InstallPortableMode == "1"
+    StrCpy $InstallPortable "1"
+  ${Else}
+    ${If} $InstallAllUsers == "1"
+      StrCpy $R8 "$PROGRAMFILES64\Wepics\Server"
+    ${Else}
+      StrCpy $R8 "$LOCALAPPDATA\Programs\Wepics\Server"
+    ${EndIf}
+    StrCpy $InstallPortable "0"
+    StrCmp $INSTDIR $R8 +2 0
+      StrCpy $InstallPortable "1"
+  ${EndIf}
+  ${If} $InstallPortable == "1"
+    StrCpy $InstallConfigDir "$INSTDIR\data\config"
+    StrCpy $InstallShimDir "$INSTDIR\shims"
+    StrCpy $InstallDataDir "$INSTDIR\data"
+    StrCpy $InstallInternalMediaDir "$INSTDIR\data\media"
+    StrCpy $InstallInternalDatabaseDir "$INSTDIR\data\database"
+    StrCpy $InstallOverrideDir "$INSTDIR\site-override"
+  ${ElseIf} $InstallAllUsers == "1"
+    StrCpy $InstallConfigDir "$PROGRAMDATA\Wepics\Server\Configs"
+    StrCpy $InstallShimDir "$PROGRAMFILES64\Wepics\Shims"
+    StrCpy $InstallDataDir "$PROGRAMDATA\Wepics\Server"
+    StrCpy $InstallInternalMediaDir "$PROGRAMDATA\Wepics\Server\Media"
+    StrCpy $InstallInternalDatabaseDir "$PROGRAMDATA\Wepics\Server\Database"
+    StrCpy $InstallOverrideDir "$PROGRAMDATA\Wepics\Server\SiteOverride"
+  ${Else}
+    StrCpy $InstallConfigDir "$APPDATA\Wepics\Server\Configs"
+    StrCpy $InstallShimDir "$LOCALAPPDATA\Programs\Wepics\Shims"
+    StrCpy $InstallDataDir "$LOCALAPPDATA\Wepics\Server"
+    StrCpy $InstallInternalMediaDir "$LOCALAPPDATA\Wepics\Server\Media"
+    StrCpy $InstallInternalDatabaseDir "$LOCALAPPDATA\Wepics\Server\Database"
+    StrCpy $InstallOverrideDir "$LOCALAPPDATA\Wepics\Server\SiteOverride"
+  ${EndIf}
 FunctionEnd
 
 Function MediaInternalClick
@@ -490,14 +602,9 @@ Function PageStorage
     Abort
   ${EndIf}
 
-  Call ComputeInstallAllUsers
-  ${If} $InstallAllUsers == "1"
-    StrCpy $R0 "C:\ProgramData\Wepics\media"
-    StrCpy $R1 "C:\ProgramData\Wepics\data"
-  ${Else}
-    StrCpy $R0 "$INSTDIR\media"
-    StrCpy $R1 "$INSTDIR\data"
-  ${EndIf}
+  Call ComputeInstallLayout
+  StrCpy $R0 "$InstallInternalMediaDir"
+  StrCpy $R1 "$InstallInternalDatabaseDir"
 
   ${NSD_CreateLabel} 0 0 100% 10u "Where should the media library live?"
   Pop $0
@@ -522,7 +629,7 @@ Function PageStorage
 
   ${NSD_CreateLabel} 0 58u 100% 10u "Where should the database (metadata) live?"
   Pop $0
-  ${NSD_CreateRadioButton} 10u 70u 100% 12u "Internal ($R1\database\wepics.db)"
+  ${NSD_CreateRadioButton} 10u 70u 100% 12u "Internal ($R1\wepics.db)"
   Pop $DatabaseInternalRadio
   System::Call 'user32::GetWindowLongW(p$DatabaseInternalRadio, i -16) i .s'
   Pop $2
@@ -691,7 +798,6 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-Var PassiveMode
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   IfErrors +2 0
@@ -711,6 +817,14 @@ Function .onInit
   StrCpy $InstallMediaDir "$PROFILE\Pictures\Wepics"
   StrCpy $InstallDatabaseMode "internal"
   StrCpy $StoragePageVisited "0"
+  StrCpy $InstallPortableMode "0"
+  StrCpy $InstallPortableDir "$LOCALAPPDATA\Wepics\Portable"
+  ${GetOptions} $CMDLINE "/PORTABLE" $R0
+  IfErrors portable_cli_done 0
+    StrCpy $InstallPortableMode "1"
+    StrCpy $InstallPortableDir "$R0"
+    StrCpy $INSTDIR "$R0"
+  portable_cli_done:
   ${GetOptions} $CMDLINE "/DOCKER" $R0
   IfErrors +2 0
     StrCpy $InstallEngine "docker"
@@ -804,29 +918,10 @@ SectionEnd
 !macroend
 
 Function WriteLauncherConfig
-  Call ComputeInstallAllUsers
+  Call ComputeInstallLayout
   StrCpy $R9 "$InstallAllUsers"
-
-  ${If} $R9 == "1"
-    StrCpy $R8 "$PROGRAMFILES64\Wepics\Server"
-    StrCpy $InstallConfigDir "$PROGRAMDATA\Wepics\Server\Configs"
-    StrCpy $InstallShimDir "$PROGRAMFILES64\Wepics\Shims"
-    StrCpy $R7 "C:/ProgramData/Wepics/Server"
-  ${Else}
-    StrCpy $R8 "$LOCALAPPDATA\Programs\Wepics\Server"
-    StrCpy $InstallConfigDir "$APPDATA\Wepics\Server\Configs"
-    StrCpy $InstallShimDir "$LOCALAPPDATA\Programs\Wepics\Shims"
-    StrCpy $R7 "$LOCALAPPDATA/Wepics/Server"
-  ${EndIf}
-
-  StrCpy $InstallPortable "0"
-  StrCmp $INSTDIR $R8 +2 0
-    StrCpy $InstallPortable "1"
-  ${If} $InstallPortable == "1"
-    StrCpy $InstallConfigDir "$INSTDIR\data\config"
-    StrCpy $InstallShimDir "$INSTDIR\shims"
-  ${EndIf}
   CreateDirectory "$InstallConfigDir"
+  CreateDirectory "$InstallOverrideDir"
 
   FileOpen $0 "$InstallConfigDir\launcher.toml" w
   FileWrite $0 "[engine]$\r$\n"
@@ -849,10 +944,10 @@ Function WriteLauncherConfig
   FileWrite $0 "engine = $\"$InstallEngine$\"$\r$\n"
   FileClose $0
 
-  ${If} $R9 == "1"
-    CreateDirectory "C:\ProgramData\Wepics\Server"
-    CreateDirectory "C:\ProgramData\Wepics\Server\Database"
-    CreateDirectory "C:\ProgramData\Wepics\Server\Media"
+  ${If} $InstallPortable == "0"
+    CreateDirectory "$InstallDataDir"
+    CreateDirectory "$InstallInternalMediaDir"
+    CreateDirectory "$InstallInternalDatabaseDir"
   ${EndIf}
 
   ; Let the launcher resolve and write the storage paths into launcher.toml
@@ -987,11 +1082,14 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning
   !insertmacro CheckIfServerIsRunning
+  Call ComputeInstallLayout
 
-  ; Remove previous resource trees (the release archive ships lowercase names,
-  ; installed Windows layouts use UpperCamelCase).
+  ; Remove previous resource trees. Portable/all-in-one installs keep the
+  ; archive's lowercase snake_case names; installed layouts use UpperCamelCase.
   RMDir /r "$INSTDIR\Site"
   RMDir /r "$INSTDIR\Tools"
+  RMDir /r "$INSTDIR\site"
+  RMDir /r "$INSTDIR\tools"
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -1011,11 +1109,13 @@ Section Install
     File /a "/oname={{this}}" "{{@key}}"
   {{/each}}
 
-  ${If} ${FileExists} "$INSTDIR\site\*.*"
-    Rename "$INSTDIR\site" "$INSTDIR\Site"
-  ${EndIf}
-  ${If} ${FileExists} "$INSTDIR\tools\*.*"
-    Rename "$INSTDIR\tools" "$INSTDIR\Tools"
+  ${If} $InstallPortable == "0"
+    ${If} ${FileExists} "$INSTDIR\site\*.*"
+      Rename "$INSTDIR\site" "$INSTDIR\Site"
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\tools\*.*"
+      Rename "$INSTDIR\tools" "$INSTDIR\Tools"
+    ${EndIf}
   ${EndIf}
 
   ; Write launcher.toml only after the user has confirmed the installation

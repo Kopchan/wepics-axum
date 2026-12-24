@@ -297,6 +297,11 @@ jobs:
           Set-Content -LiteralPath (Join-Path $shims "wepics.cmd") -Value $aliasShim -NoNewline -Encoding ascii
 
           Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = (Resolve-Path "dist/$name.zip").Path
+          $zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Update')
+          $null = $zip.CreateEntry('site-override/')
+          $zip.Dispose()
           Copy-Item "target/release/wepics-get.exe" "dist/wepics-get_windows_${{ matrix.arch }}.exe" -Force
 
           $setup = Get-ChildItem "target/release" -File |
@@ -328,6 +333,7 @@ jobs:
           chmod +x "dist/${name}/wepics-launcher"
           cp -a "site" "dist/${name}/site"
           cp -a "runtime/tools" "dist/${name}/tools"
+          mkdir -p "dist/${name}/site-override"
           mkdir -p "dist/${name}/shims"
           ( cd "dist/${name}/shims" && ln -s "../wepics-launcher" "wepics" && ln -s "../wepics-server" "wepics-server" )
 

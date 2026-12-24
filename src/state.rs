@@ -152,6 +152,9 @@ impl AppState {
     /// album row exist. Requests never create them.
     pub async fn initialize(&self) -> Result<(), Box<dyn std::error::Error>> {
         tokio::fs::create_dir_all(&self.config.path.media).await?;
+        // Keep the user override directory present even when it is empty so
+        // the installation layout is discoverable and ready for customization.
+        tokio::fs::create_dir_all(&self.config.path.site_override).await?;
         // Previews live in the cache root, never inside the media tree, so the
         // indexer cannot mistake them for albums or media.
         tokio::fs::create_dir_all(self.thumb_dir()).await?;

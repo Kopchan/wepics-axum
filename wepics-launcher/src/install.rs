@@ -73,6 +73,8 @@ pub fn run(cfg: &mut LauncherConfig, opts: &InstallOptions) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
+    fs::create_dir_all(&layout.site_override_dir)
+        .with_context(|| format!("cannot create {}", layout.site_override_dir.display()))?;
     crate::setup::write_server_config(cfg, &layout)?;
 
     let saved = cfg.save_to(&layout.config_path)?;
@@ -216,6 +218,7 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
         copy_archive(&root, layout)?;
         fs::create_dir_all(&layout.media_dir)?;
         fs::create_dir_all(&layout.logs_dir)?;
+        fs::create_dir_all(&layout.site_override_dir)?;
         Ok(())
     })();
 
