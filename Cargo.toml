@@ -1,5 +1,5 @@
 [workspace]
-members = ["wepics-launcher"]
+members = ["wepics-paths", "wepics-launcher"]
 default-members = ["."]
 resolver = "3"
 
