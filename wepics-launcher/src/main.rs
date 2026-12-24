@@ -10,7 +10,7 @@ use wepics_launcher::cert;
 use wepics_launcher::cli::{Cli, Command as CliCommand};
 use wepics_launcher::config::{self, LauncherConfig, Layout, MediaLocation};
 use wepics_launcher::install::{self, InstallOptions};
-use wepics_launcher::{engine, library, menu, platform, setup, storage, tray, ui};
+use wepics_launcher::{engine, library, menu, platform, ports, setup, storage, tray, ui};
 
 fn main() {
     wepics_launcher::tui::enable_ansi();
@@ -50,7 +50,7 @@ fn run(has_console: bool) -> Result<()> {
         ),
         CliCommand::Start { tray, wait } => {
             let layout = Layout::new(&cfg);
-            engine::start(&cfg, &layout)?;
+            engine::start(&mut cfg, &layout)?;
             if tray {
                 return tray::run(cfg);
             }
@@ -65,7 +65,7 @@ fn run(has_console: bool) -> Result<()> {
         }
         CliCommand::Restart { tray } => {
             let layout = Layout::new(&cfg);
-            engine::restart(&cfg, &layout)?;
+            engine::restart(&mut cfg, &layout)?;
             if tray {
                 return tray::run(cfg);
             }
@@ -117,6 +117,13 @@ fn run(has_console: bool) -> Result<()> {
             }
             println!("Database: {}", paths.database.display());
             println!("Restart the server to apply the new locations.");
+            Ok(())
+        }
+        CliCommand::Ports { http, https } => {
+            let layout = Layout::new(&cfg);
+            ports::write_ports(&mut cfg, &layout, http, https)?;
+            println!("HTTP port:  {http}");
+            println!("HTTPS port: {https}");
             Ok(())
         }
         CliCommand::Uninstall { purge, yes } => {

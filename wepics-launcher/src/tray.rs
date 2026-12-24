@@ -225,9 +225,9 @@ impl TrayUi {
     fn handle_menu(&mut self, id: &str) -> bool {
         let action = match id {
             "open" => engine::open(&self.cfg, &self.layout),
-            "start" => engine::start(&self.cfg, &self.layout),
+            "start" => engine::start_from_tray(&mut self.cfg, &self.layout),
             "stop" => engine::stop(&self.cfg, &self.layout),
-            "restart" => engine::restart(&self.cfg, &self.layout),
+            "restart" => engine::restart_from_tray(&mut self.cfg, &self.layout),
             "logs" => {
                 let target = if self.layout.console_log.is_file() {
                     self.layout.console_log.clone()

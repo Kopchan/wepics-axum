@@ -1393,6 +1393,285 @@ pub fn command_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Owner of a listening TCP port, when the OS can report it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PortOwner {
+    pub pid: u32,
+    pub name: String,
+    pub path: Option<PathBuf>,
+}
+
+impl PortOwner {
+    pub fn is_wepics_server(&self) -> bool {
+        let name = self.name.to_ascii_lowercase();
+        if name.contains("wepics-server") {
+            return true;
+        }
+        self.path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("wepics-server"))
+    }
+
+    pub fn describe(&self) -> String {
+        let mut value = format!(
+            "PID {} ({})",
+            self.pid,
+            if self.name.is_empty() {
+                "?"
+            } else {
+                &self.name
+            }
+        );
+        if let Some(path) = &self.path
+            && !path.as_os_str().is_empty()
+        {
+            value.push_str(&format!(", {}", path.display()));
+        }
+        value
+    }
+}
+
+/// Checks whether a local TCP port is currently occupied.
+pub fn port_in_use(port: u16) -> bool {
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let local: SocketAddr = ([127, 0, 0, 1], port).into();
+    if TcpStream::connect_timeout(&local, Duration::from_millis(200)).is_ok() {
+        return true;
+    }
+    let bind_addr: SocketAddr = ([0, 0, 0, 0], port).into();
+    match TcpListener::bind(bind_addr) {
+        Ok(listener) => {
+            drop(listener);
+            false
+        }
+        Err(err) => matches!(
+            err.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+        ),
+    }
+}
+
+/// Finds the process listening on `port`. Returns `None` when the port is
+/// free or the OS cannot report the owner.
+pub fn port_owner(port: u16) -> Option<PortOwner> {
+    #[cfg(windows)]
+    {
+        let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$port = [int]$env:WEPICS_PORT
+$pidValue = $null
+$conn = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($conn) { $pidValue = $conn.OwningProcess }
+if (-not $pidValue) {
+    $line = netstat -ano -p TCP | Select-String -Pattern ":$port\s" | Select-Object -First 1
+    if ($line) { $pidValue = ($line.Line -split '\s+')[-1] }
+}
+if ($pidValue) {
+    $p = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+    if ($p) {
+        $path = ''
+        try { $path = $p.Path } catch { }
+        Write-Output ("{0}`t{1}`t{2}" -f $p.Id, $p.ProcessName, $path)
+    } else {
+        Write-Output ("{0}`t`t" -f $pidValue)
+    }
+}
+"#;
+        let output = hidden("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .env("WEPICS_PORT", port.to_string())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = text.lines().find(|line| !line.trim().is_empty())?;
+        let mut parts = line.trim().splitn(3, '\t');
+        let pid = parts.next()?.trim().parse::<u32>().ok()?;
+        let name = parts.next().unwrap_or("").trim().to_string();
+        let path = parts
+            .next()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        Some(PortOwner { pid, name, path })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let output = hidden("lsof")
+            .args(["-nP", "-iTCP", &port.to_string(), "-sTCP:LISTEN", "-t"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let pid = if output.status.success() {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find_map(|line| line.trim().parse::<u32>().ok())?
+        } else {
+            return None;
+        };
+        let name = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "?".to_string());
+        let path = {
+            #[cfg(target_os = "linux")]
+            {
+                std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = pid;
+                None
+            }
+        };
+        Some(PortOwner { pid, name, path })
+    }
+}
+
+/// Native warning dialog used by the tray (where no console is available).
+#[cfg(windows)]
+pub fn show_warning(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+
+/// Native Yes/No warning dialog used by the tray.
+#[cfg(windows)]
+pub fn confirm_warning(title: &str, message: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    };
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    let result = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    result == IDYES
+}
+
+#[cfg(target_os = "macos")]
+pub fn show_warning(title: &str, message: &str) {
+    let script = format!(
+        "display alert \"{}\" message \"{}\" as warning",
+        title.replace('"', "\\\""),
+        message.replace('"', "\\\"")
+    );
+    let _ = hidden("osascript")
+        .args(["-e", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "macos")]
+pub fn confirm_warning(title: &str, message: &str) -> bool {
+    let script = format!(
+        "display dialog \"{}\" with title \"{}\" buttons {{\"No\", \"Yes\"}} default button \"Yes\" with icon caution",
+        message.replace('"', "\\\""),
+        title.replace('"', "\\\"")
+    );
+    let output = hidden("osascript")
+        .args(["-e", &script])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    output.ok().is_some_and(|out| {
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Yes")
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn show_warning(title: &str, message: &str) {
+    if command_exists("zenity") {
+        let _ = hidden("zenity")
+            .args(["--warning", "--title", title, "--text", message])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    } else if command_exists("kdialog") {
+        let _ = hidden("kdialog")
+            .args(["--title", title, "--warning", message])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    } else {
+        eprintln!("warning: {title}: {message}");
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn confirm_warning(title: &str, message: &str) -> bool {
+    if command_exists("zenity") {
+        return hidden("zenity")
+            .args([
+                "--question",
+                "--title",
+                title,
+                "--text",
+                message,
+                "--ok-label",
+                "Yes",
+                "--cancel-label",
+                "No",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+    }
+    if command_exists("kdialog") {
+        return hidden("kdialog")
+            .args(["--title", title, "--yesno", message])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+    }
+    eprintln!("warning: {title}: {message}");
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

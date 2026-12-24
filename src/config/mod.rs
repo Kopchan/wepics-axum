@@ -126,7 +126,7 @@ pub const DEFAULT_DATABASE_DIR: &str = "database";
 pub const DEFAULT_LIBRARY_EXPORTS_DIR: &str = "libraries";
 pub const DEFAULT_HTTP_PORT: u16 = 33680;
 pub const DEFAULT_HTTPS_PORT: u16 = 33643;
-pub const DEFAULT_BIND_ATTEMPTS: u16 = 100;
+pub const DEFAULT_BIND_ATTEMPTS: u16 = 1;
 pub const DEFAULT_TRANSCODE_SECONDS: u32 = 10;
 pub const DEFAULT_STATIC_RECHECK_MS: u64 = 5000;
 

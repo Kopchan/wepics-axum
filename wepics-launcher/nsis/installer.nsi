@@ -41,7 +41,8 @@ ${StrLoc}
 !define PLUGINSPATH "{{additional_plugins_path}}"
 !define ALLOWDOWNGRADES "{{allow_downgrades}}"
 !define DISPLAYLANGUAGESELECTOR "{{display_language_selector}}"
-!define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCTNAME}"
+!define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Wepics.Server"
+!define LEGACYUNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCTNAME}"
 !define MANUPRODUCTKEY "Software\${MANUFACTURER}\${PRODUCTNAME}"
 !define UNINSTALLERSIGNCOMMAND "{{uninstaller_sign_cmd}}"
 !define ESTIMATEDSIZE "{{estimated_size}}"
@@ -85,6 +86,14 @@ Var PortableCheckbox
 Var PortableDirEdit
 Var PortableBrowseButton
 Var PassiveMode
+Var ExistingUninstallKey
+Var UnInstallPortable
+Var HttpPortEdit
+Var HttpsPortEdit
+Var InstallHttpPort
+Var InstallHttpsPort
+Var PortCheckExit
+Var PortCheckOutput
 Var FinishLibraryCheckbox
 
 Name "${PRODUCTNAME}"
@@ -177,6 +186,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 Var ReinstallPageCheck
 Page custom PageReinstall PageLeaveReinstall
 Function PageReinstall
+  StrCpy $ExistingUninstallKey "${UNINSTKEY}"
   ; Uninstall previous WiX installation if exists.
   ;
   ; A WiX installer stores the isntallation info in registry
@@ -208,6 +218,13 @@ Function PageReinstall
   ; Check if there is an existing installation, if not, abort the reinstall page
   ReadRegStr $R0 SHCTX "${UNINSTKEY}" ""
   ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+  ${If} "$R0$R1" == ""
+    ReadRegStr $R0 SHCTX "${LEGACYUNINSTKEY}" ""
+    ReadRegStr $R1 SHCTX "${LEGACYUNINSTKEY}" "UninstallString"
+    ${If} "$R0$R1" != ""
+      StrCpy $ExistingUninstallKey "${LEGACYUNINSTKEY}"
+    ${EndIf}
+  ${EndIf}
   ${IfThen} "$R0$R1" == "" ${|} Abort ${|}
 
   ; Compare this installar version with the existing installation
@@ -217,7 +234,7 @@ Function PageReinstall
   ${If} $R7 == "wix"
     ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
   ${Else}
-    ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
+    ReadRegStr $R0 SHCTX "$ExistingUninstallKey" "DisplayVersion"
   ${EndIf}
   ${IfThen} $R0 == "" ${|} StrCpy $R4 "$(unknown)" ${|}
 
@@ -314,7 +331,7 @@ Function PageLeaveReinstall
       ExecWait '$R1' $0
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+      ReadRegStr $R1 SHCTX "$ExistingUninstallKey" "UninstallString"
       ExecWait '$R1 /P _?=$4' $0
     ${EndIf}
 
@@ -384,9 +401,15 @@ Function PortableToggleClick
   ${If} $0 == ${BST_CHECKED}
     EnableWindow $PortableDirEdit 1
     EnableWindow $PortableBrowseButton 1
+    EnableWindow $PathCheckbox 0
+    EnableWindow $AutostartCheckbox 0
+    SendMessage $PathCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
+    SendMessage $AutostartCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
   ${Else}
     EnableWindow $PortableDirEdit 0
     EnableWindow $PortableBrowseButton 0
+    EnableWindow $PathCheckbox 1
+    EnableWindow $AutostartCheckbox 1
     Call GetDefaultInstallDir
     StrCpy $InstallPortableDir "$R0"
     ${NSD_SetText} $PortableDirEdit "$InstallPortableDir"
@@ -470,6 +493,10 @@ Function PageOptions
       SendMessage $PortableCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
       EnableWindow $PortableDirEdit 1
       EnableWindow $PortableBrowseButton 1
+      EnableWindow $PathCheckbox 0
+      EnableWindow $AutostartCheckbox 0
+      SendMessage $PathCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
+      SendMessage $AutostartCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
     ${Else}
       EnableWindow $PortableDirEdit 0
       EnableWindow $PortableBrowseButton 0
@@ -556,6 +583,113 @@ Function DirectoryPageLeave
     StrCpy $INSTDIR "$R0"
     StrCpy $InstallPortableDir "$INSTDIR"
   ${EndIf}
+FunctionEnd
+
+; 7. Server ports
+Page custom PagePorts PagePortsLeave
+
+Function WritePortsScript
+  InitPluginsDir
+  FileOpen $0 "$PLUGINSDIR\wepics-ports.ps1" w
+  FileWrite $0 '$$ErrorActionPreference = "SilentlyContinue"$\r$\n'
+  FileWrite $0 '$$h = $$env:WEPICS_HTTP_PORT$\r$\n'
+  FileWrite $0 '$$s = $$env:WEPICS_HTTPS_PORT$\r$\n'
+  FileWrite $0 'if ($$h -notmatch "^\d+$$" -or $$s -notmatch "^\d+$$") { Write-Output "invalid"; exit 1 }$\r$\n'
+  FileWrite $0 '$$hp = [int]$$h$\r$\n'
+  FileWrite $0 '$$sp = [int]$$s$\r$\n'
+  FileWrite $0 'if ($$hp -lt 1 -or $$hp -gt 65535 -or $$sp -lt 1 -or $$sp -gt 65535 -or $$hp -eq $$sp) { Write-Output "invalid"; exit 1 }$\r$\n'
+  FileWrite $0 'Add-Type -AssemblyName System.Windows.Forms | Out-Null$\r$\n'
+  FileWrite $0 'function Get-PortOwner([int]$$port) {$\r$\n'
+  FileWrite $0 '  $$p = $$null$\r$\n'
+  FileWrite $0 '  $$c = Get-NetTCPConnection -State Listen -LocalPort $$port -ErrorAction SilentlyContinue | Select-Object -First 1$\r$\n'
+  FileWrite $0 '  if ($$c) { $$p = $$c.OwningProcess }$\r$\n'
+  FileWrite $0 '  else {$\r$\n'
+  FileWrite $0 '    $$l = netstat -ano -p TCP | Select-String -Pattern ":$$port\s" | Select-Object -First 1$\r$\n'
+  FileWrite $0 '    if ($$l) { $$p = ($$l.Line -split "\s+")[-1] }$\r$\n'
+  FileWrite $0 '  }$\r$\n'
+  FileWrite $0 '  if (-not $$p) { return $$null }$\r$\n'
+  FileWrite $0 '  $$proc = Get-Process -Id $$p -ErrorAction SilentlyContinue$\r$\n'
+  FileWrite $0 '  if ($$proc) {$\r$\n'
+  FileWrite $0 '    $$path = ""$\r$\n'
+  FileWrite $0 '    try { $$path = $$proc.Path } catch { }$\r$\n'
+  FileWrite $0 '    return [pscustomobject]@{ Port = $$port; Pid = [int]$$p; Name = $$proc.ProcessName; Path = $$path }$\r$\n'
+  FileWrite $0 '  }$\r$\n'
+  FileWrite $0 '  return [pscustomobject]@{ Port = $$port; Pid = [int]$$p; Name = "?"; Path = "" }$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileWrite $0 'while ($$true) {$\r$\n'
+  FileWrite $0 '  $$owner = $$null$\r$\n'
+  FileWrite $0 '  foreach ($$port in @($$hp, $$sp)) {$\r$\n'
+  FileWrite $0 '    $$o = Get-PortOwner $$port$\r$\n'
+  FileWrite $0 '    if ($$o) { $$owner = $$o; break }$\r$\n'
+  FileWrite $0 '  }$\r$\n'
+  FileWrite $0 '  if (-not $$owner) { exit 0 }$\r$\n'
+  FileWrite $0 '  $$isWepics = ($$owner.Name -like "*wepics-server*") -or ([IO.Path]::GetFileName($$owner.Path) -like "wepics-server*")$\r$\n'
+  FileWrite $0 '  if ($$isWepics) {$\r$\n'
+  FileWrite $0 '    $$msg = "Port $$($$owner.Port) is used by another Wepics Server.`nPID: $$($$owner.Pid)`nName: $$($$owner.Name)`nPath: $$($$owner.Path)`n`nYes = stop that server and continue.`nNo = choose different ports on this page.`nCancel = abort installation."$\r$\n'
+  FileWrite $0 '    $$r = [System.Windows.Forms.MessageBox]::Show($$msg, "Wepics Server", [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Warning)$\r$\n'
+  FileWrite $0 '    if ($$r -eq [System.Windows.Forms.DialogResult]::Yes) {$\r$\n'
+  FileWrite $0 '      Stop-Process -Id $$owner.Pid -Force -ErrorAction SilentlyContinue$\r$\n'
+  FileWrite $0 '      Start-Sleep -Milliseconds 600$\r$\n'
+  FileWrite $0 '      continue$\r$\n'
+  FileWrite $0 '    } elseif ($$r -eq [System.Windows.Forms.DialogResult]::No) {$\r$\n'
+  FileWrite $0 '      exit 2$\r$\n'
+  FileWrite $0 '    } else {$\r$\n'
+  FileWrite $0 '      exit 3$\r$\n'
+  FileWrite $0 '    }$\r$\n'
+  FileWrite $0 '  } else {$\r$\n'
+  FileWrite $0 '    $$msg = "Port $$($$owner.Port) is used by another process.`nPID: $$($$owner.Pid)`nName: $$($$owner.Name)`nPath: $$($$owner.Path)`n`nChoose different ports on this page."$\r$\n'
+  FileWrite $0 '    [System.Windows.Forms.MessageBox]::Show($$msg, "Wepics Server", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null$\r$\n'
+  FileWrite $0 '    exit 4$\r$\n'
+  FileWrite $0 '  }$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileClose $0
+FunctionEnd
+
+Function CheckPorts
+  Call WritePortsScript
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_HTTP_PORT", t "$InstallHttpPort")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_HTTPS_PORT", t "$InstallHttpsPort")'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\wepics-ports.ps1"'
+  Pop $PortCheckExit
+  Pop $PortCheckOutput
+FunctionEnd
+
+Function PagePorts
+  Call SkipIfPassive
+  !insertmacro MUI_HEADER_TEXT "Server Ports" "Choose the HTTP and HTTPS ports for Wepics Server."
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 10u "HTTP port"
+  Pop $0
+  ${NSD_CreateText} 0 12u 80u 12u "$InstallHttpPort"
+  Pop $HttpPortEdit
+  ${NSD_CreateLabel} 0 34u 100% 10u "HTTPS port"
+  Pop $0
+  ${NSD_CreateText} 0 46u 80u 12u "$InstallHttpsPort"
+  Pop $HttpsPortEdit
+  ${NSD_CreateLabel} 0 72u 100% 34u "Defaults: HTTP 33680, HTTPS 33643. If a port is occupied, you can stop another Wepics Server or choose different ports."
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function PagePortsLeave
+  ${NSD_GetText} $HttpPortEdit $InstallHttpPort
+  ${NSD_GetText} $HttpsPortEdit $InstallHttpsPort
+  Call CheckPorts
+  StrCmp $PortCheckExit "0" ports_ok
+  StrCmp $PortCheckExit "2" ports_change
+  StrCmp $PortCheckExit "3" ports_cancel
+  StrCmp $PortCheckExit "4" ports_change
+  MessageBox MB_OK|MB_ICONEXCLAMATION "HTTP and HTTPS ports must be numbers from 1 to 65535 and must be different."
+  Abort
+  ports_change:
+    Abort
+  ports_cancel:
+    Quit
+  ports_ok:
 FunctionEnd
 
 Function ComputeInstallAllUsers
@@ -855,6 +989,16 @@ Function .onInit
   StrCpy $StoragePageVisited "0"
   StrCpy $InstallPortableMode "0"
   StrCpy $InstallPortableDir "$LOCALAPPDATA\Programs\Wepics\Server"
+  StrCpy $InstallHttpPort "33680"
+  StrCpy $InstallHttpsPort "33643"
+  ${GetOptions} $CMDLINE "/HTTPPORT" $R0
+  IfErrors http_cli_done 0
+    StrCpy $InstallHttpPort "$R0"
+  http_cli_done:
+  ${GetOptions} $CMDLINE "/HTTPSPORT" $R0
+  IfErrors https_cli_done 0
+    StrCpy $InstallHttpsPort "$R0"
+  https_cli_done:
   ${GetOptions} $CMDLINE "/PORTABLE" $R0
   IfErrors portable_cli_done 0
     StrCpy $InstallPortableMode "1"
@@ -962,6 +1106,9 @@ Function WriteLauncherConfig
   FileOpen $0 "$InstallConfigDir\launcher.toml" w
   FileWrite $0 "[engine]$\r$\n"
   FileWrite $0 "mode = $\"$InstallEngine$\"$\r$\n"
+  FileWrite $0 "$\r$\n[server]$\r$\n"
+  FileWrite $0 "http_port = $InstallHttpPort$\r$\n"
+  FileWrite $0 "https_port = $InstallHttpsPort$\r$\n"
   FileWrite $0 "$\r$\n[native]$\r$\n"
   ${If} $InstallPortable == "1"
     FileWrite $0 "install_dir = '$INSTDIR'$\r$\n"
@@ -1000,6 +1147,13 @@ Function WriteLauncherConfig
   Pop $1
   ${If} $0 != 0
     MessageBox MB_ICONEXCLAMATION "Wepics could not configure the storage folders:$\r$\n$1"
+  ${EndIf}
+  StrCpy $R0 '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" ports --http $InstallHttpPort --https $InstallHttpsPort'
+  nsExec::ExecToStack $R0
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    MessageBox MB_ICONEXCLAMATION "Wepics could not write the server ports:$\r$\n$1"
   ${EndIf}
 
   ${If} $R9 == "1"
@@ -1157,68 +1311,74 @@ Section Install
   ; Write launcher.toml only after the user has confirmed the installation
   Call WriteLauncherConfig
   Call WriteShims
-  ${If} $InstallAddPath == "1"
-    Call AddInstallToPath
+  ${If} $InstallPortable == "0"
+    ${If} $InstallAddPath == "1"
+      Call AddInstallToPath
+    ${EndIf}
+    ${If} $InstallAutostart == "1"
+      Call WriteAutostart
+    ${EndIf}
   ${EndIf}
-  ${If} $InstallAutostart == "1"
-    Call WriteAutostart
-  ${EndIf}
 
-  ; Create file associations
-  {{#each file_associations as |association| ~}}
-    {{#each association.extensions as |ext| ~}}
-       !insertmacro APP_ASSOCIATE "{{ext}}" "{{or association.name ext}}" "{{association-description association.description ext}}" "$INSTDIR\${MAINBINARYNAME}.exe,0" "Open with ${PRODUCTNAME}" "$INSTDIR\${MAINBINARYNAME}.exe $\"%1$\""
-    {{/each}}
-  {{/each}}
-
-  ; Register deep links
-  {{#each deep_link_protocols as |protocol| ~}}
-    WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "URL Protocol" ""
-    WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "" "URL:${BUNDLEID} protocol"
-    WriteRegStr SHCTX "Software\Classes\\{{protocol}}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
-    WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
-  {{/each}}
-
-  ; Create uninstaller
+  ; Create uninstaller (a portable folder keeps its own local uninstaller,
+  ; without registering itself as the machine-wide Wepics Server).
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  ; Save $INSTDIR in registry for future installations
-  WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
+  ${If} $InstallPortable == "0"
+    ; Create file associations
+    {{#each file_associations as |association| ~}}
+      {{#each association.extensions as |ext| ~}}
+         !insertmacro APP_ASSOCIATE "{{ext}}" "{{or association.name ext}}" "{{association-description association.description ext}}" "$INSTDIR\${MAINBINARYNAME}.exe,0" "Open with ${PRODUCTNAME}" "$INSTDIR\${MAINBINARYNAME}.exe $\"%1$\""
+      {{/each}}
+    {{/each}}
 
-  !if "${INSTALLMODE}" == "both"
-    ; Save install mode to be selected by default for the next installation such as updating
-    ; or when uninstalling
-    WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
-  !endif
+    ; Register deep links
+    {{#each deep_link_protocols as |protocol| ~}}
+      WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "URL Protocol" ""
+      WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "" "URL:${BUNDLEID} protocol"
+      WriteRegStr SHCTX "Software\Classes\\{{protocol}}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
+      WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+    {{/each}}
 
-  ; Registry information for add/remove programs
-  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
-  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\""
-  WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "${MANUFACTURER}"
-  WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$\"$INSTDIR$\""
-  WriteRegStr SHCTX "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
-  WriteRegDWORD SHCTX "${UNINSTKEY}" "NoModify" "1"
-  WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
-  WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "${ESTIMATEDSIZE}"
+    ; Save $INSTDIR in registry for future installations
+    WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
 
-  ; Create start menu shortcut (GUI)
-  !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
-    Call CreateStartMenuShortcut
-  !insertmacro MUI_STARTMENU_WRITE_END
+    !if "${INSTALLMODE}" == "both"
+      ; Save install mode to be selected by default for the next installation such as updating
+      ; or when uninstalling
+      WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
+    !endif
 
-  ; Create shortcuts for silent and passive installers, which
-  ; can be disabled by passing `/NS` flag
-  ; GUI installer has buttons for users to control creating them
-  IfSilent check_ns_flag 0
-  ${IfThen} $PassiveMode == 1 ${|} Goto check_ns_flag ${|}
-  Goto shortcuts_done
-  check_ns_flag:
-    ${GetOptions} $CMDLINE "/NS" $R0
-    IfErrors 0 shortcuts_done
-      Call CreateDesktopShortcut
+    ; Registry information for add/remove programs
+    WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
+    WriteRegStr SHCTX "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\""
+    WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
+    WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "${MANUFACTURER}"
+    WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$\"$INSTDIR$\""
+    WriteRegStr SHCTX "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
+    WriteRegDWORD SHCTX "${UNINSTKEY}" "NoModify" "1"
+    WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
+    WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "${ESTIMATEDSIZE}"
+    DeleteRegKey SHCTX "${LEGACYUNINSTKEY}"
+
+    ; Create start menu shortcut (GUI)
+    !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
       Call CreateStartMenuShortcut
-  shortcuts_done:
+    !insertmacro MUI_STARTMENU_WRITE_END
+
+    ; Create shortcuts for silent and passive installers, which
+    ; can be disabled by passing `/NS` flag
+    ; GUI installer has buttons for users to control creating them
+    IfSilent check_ns_flag 0
+    ${IfThen} $PassiveMode == 1 ${|} Goto check_ns_flag ${|}
+    Goto shortcuts_done
+    check_ns_flag:
+      ${GetOptions} $CMDLINE "/NS" $R0
+      IfErrors 0 shortcuts_done
+        Call CreateDesktopShortcut
+        Call CreateStartMenuShortcut
+    shortcuts_done:
+  ${EndIf}
 
   ; Auto close this page for passive mode
   ${IfThen} $PassiveMode == 1 ${|} SetAutoClose true ${|}
@@ -1243,6 +1403,13 @@ Function un.onInit
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_UNINIT
   !endif
+
+  StrCpy $UnInstallPortable "1"
+  ${If} $INSTDIR == "$LOCALAPPDATA\Programs\Wepics\Server"
+    StrCpy $UnInstallPortable "0"
+  ${ElseIf} $INSTDIR == "$PROGRAMFILES64\Wepics\Server"
+    StrCpy $UnInstallPortable "0"
+  ${EndIf}
 
   !insertmacro MUI_UNGETLANGUAGE
 FunctionEnd
@@ -1293,20 +1460,22 @@ Section Uninstall
     Delete "$INSTDIR\\{{this}}"
   {{/each}}
 
-  ; Delete app associations
-  {{#each file_associations as |association| ~}}
-    {{#each association.extensions as |ext| ~}}
-      !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
+  ${If} $UnInstallPortable == "0"
+    ; Delete app associations
+    {{#each file_associations as |association| ~}}
+      {{#each association.extensions as |ext| ~}}
+        !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
+      {{/each}}
     {{/each}}
-  {{/each}}
 
-  ; Delete deep links
-  {{#each deep_link_protocols as |protocol| ~}}
-    ReadRegStr $R7 SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
-    !if $R7 == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
-      DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
-    !endif
-  {{/each}}
+    ; Delete deep links
+    {{#each deep_link_protocols as |protocol| ~}}
+      ReadRegStr $R7 SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
+      !if $R7 == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+        DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
+      !endif
+    {{/each}}
+  ${EndIf}
 
   ; Delete launcher config, shims and uninstaller
   Delete "$INSTDIR\launcher.toml"
@@ -1323,46 +1492,50 @@ Section Uninstall
   RMDir /r "$INSTDIR\Shims"
   RMDir /r "$INSTDIR\shims"
   RMDir /r "$INSTDIR\data\config"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Wepics"
-  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "Wepics"
-  nsExec::ExecToStack 'schtasks /Delete /TN "Wepics Server" /F'
-  Pop $0
-  Pop $1
+  ${If} $UnInstallPortable == "0"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Wepics"
+    DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "Wepics"
+    nsExec::ExecToStack 'schtasks /Delete /TN "Wepics Server" /F'
+    Pop $0
+    Pop $1
+  ${EndIf}
 
   {{#each resources_dirs}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}
   RMDir "$INSTDIR"
 
-  ; Remove start menu shortcut
-  !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
-  Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-  Delete "$SMPROGRAMS\$AppStartMenuFolder\Wepics.lnk"
-  RMDir "$SMPROGRAMS\$AppStartMenuFolder"
+  ${If} $UnInstallPortable == "0"
+    ; Remove start menu shortcut
+    !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
+    Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+    Delete "$SMPROGRAMS\$AppStartMenuFolder\Wepics.lnk"
+    RMDir "$SMPROGRAMS\$AppStartMenuFolder"
 
-  ; Remove desktop shortcuts
-  Delete "$DESKTOP\${PRODUCTNAME}.lnk"
+    ; Remove desktop shortcuts
+    Delete "$DESKTOP\${PRODUCTNAME}.lnk"
 
-  ; Remove registry information for add/remove programs
-  !if "${INSTALLMODE}" == "both"
-    DeleteRegKey SHCTX "${UNINSTKEY}"
-  !else if "${INSTALLMODE}" == "perMachine"
-    DeleteRegKey HKLM "${UNINSTKEY}"
-  !else
-    DeleteRegKey HKCU "${UNINSTKEY}"
-  !endif
+    ; Remove registry information for add/remove programs
+    !if "${INSTALLMODE}" == "both"
+      DeleteRegKey SHCTX "${UNINSTKEY}"
+    !else if "${INSTALLMODE}" == "perMachine"
+      DeleteRegKey HKLM "${UNINSTKEY}"
+    !else
+      DeleteRegKey HKCU "${UNINSTKEY}"
+    !endif
 
-  DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
+    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
 
-  ; Delete app data
-  {{#if appdata_paths}}
-  ${If} $DeleteAppDataCheckboxState == 1
-      SetShellVarContext current
-      {{#each appdata_paths}}
-      RmDir /r "{{unescape_dollar_sign this}}"
-      {{/each}}
+    ; Delete app data
+    {{#if appdata_paths}}
+    ${If} $DeleteAppDataCheckboxState == 1
+        SetShellVarContext current
+        {{#each appdata_paths}}
+        RmDir /r "{{unescape_dollar_sign this}}"
+        {{/each}}
+    ${EndIf}
+    {{/if}}
   ${EndIf}
-  {{/if}}
 
   ${GetOptions} $CMDLINE "/P" $R0
   IfErrors +2 0

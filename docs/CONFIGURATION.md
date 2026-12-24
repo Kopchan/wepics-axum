@@ -216,13 +216,21 @@ folder is not indexed and they cannot be used as album names.
 | `host` | `0.0.0.0` | Bind IP address. Must be a valid IP such as `0.0.0.0`, `127.0.0.1` or `::`. |
 | `http_port` | `33680` | HTTP port, 1–65535. |
 | `https_port` | `33643` | HTTPS port, 1–65535. |
-| `bind_attempts` | `100` | How many ports to probe when the configured port is busy; the server tries port + 1, + 2, ... |
+| `bind_attempts` | `1` | How many ports to probe when the configured port is busy; the default is fixed ports, set higher to allow trying port + 1, + 2, ... |
 | `public_url` | unset | Canonical origin used for Open Graph/canonical URLs. A trailing slash is removed. When unset, the request host is used. |
 | `tls_cert` | unset | Certificate path. |
 | `tls_key` | unset | Private key path. |
 
 Custom TLS paths are used only when both files exist. Otherwise the server
 creates a self-signed pair under the certificate directory (`data/certificate` in the all-in-one layout) and uses that.
+Port `33680` and `33643` are fixed defaults (`bind_attempts = 1`). During
+`wepics-get`, `wepics setup` and `wepics start`, a busy port is reported with
+the owning process (PID/path when available): a Wepics Server owner can be
+stopped after confirmation, or you can enter different HTTP/HTTPS ports. The
+tray shows a native warning dialog for the same choice. Set
+`serve.bind_attempts` above `1` only if you explicitly want automatic
+port shifting.
+
 
 Examples:
 
@@ -240,7 +248,7 @@ The same values via environment:
 SERVE_HOST=0.0.0.0
 SERVE_HTTP_PORT=33680
 SERVE_HTTPS_PORT=33643
-SERVE_BIND_ATTEMPTS=100
+SERVE_BIND_ATTEMPTS=1
 SERVE_PUBLIC_URL=https://gallery.example.com
 SERVE_TLS_CERT=data/certificate/cert.pem
 SERVE_TLS_KEY=data/certificate/key.pem

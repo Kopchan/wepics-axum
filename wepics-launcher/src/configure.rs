@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use crate::config::{
     DatabaseLocation, EngineMode, LauncherConfig, Layout, MediaLocation, internal_media_dir,
 };
-use crate::{cert, engine, library, platform, storage, tui};
+use crate::{cert, engine, library, platform, ports, storage, tui};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
 pub enum InstallScope {
@@ -246,8 +246,15 @@ pub fn prompt(
     cfg.engine.mode = engine;
     cfg.startup.engine = engine;
 
+    let port_layout = Layout::new(cfg);
+    let effective = ports::effective_ports(cfg, &port_layout);
+    cfg.server.http_port = effective.http;
+    cfg.server.https_port = effective.https;
+    ports::resolve_for_configure(cfg, &port_layout)?;
+
     let (media, media_dir, database) = choose_storage(cfg, overrides)?;
     let layout = Layout::new(cfg);
+    let portable = layout.paths.portable;
 
     let path_label = format!(
         "Add {} to {} PATH?",
@@ -257,7 +264,10 @@ pub fn prompt(
             InstallScope::System => "system",
         }
     );
-    let add_path = if overrides.no_path {
+    let add_path = if portable {
+        show_choice(&path_label, "No (portable)");
+        false
+    } else if overrides.no_path {
         show_choice(&path_label, "No");
         false
     } else {
@@ -270,7 +280,10 @@ pub fn prompt(
         }
         InstallScope::User => "Start Wepics Server when you log in?",
     };
-    let autostart = if overrides.no_autostart {
+    let autostart = if portable {
+        show_choice(autostart_label, "No (portable)");
+        false
+    } else if overrides.no_autostart {
         show_choice(autostart_label, "No");
         false
     } else {
@@ -377,39 +390,44 @@ pub fn apply(
         platform::prepare_system_dirs(&layout.data_dir, &layout.media_dir)?;
     }
     storage::write_server_storage(cfg, &layout)?;
+    ports::sync_server_ports(cfg, &layout, cfg.server.http_port, cfg.server.https_port)?;
     if answers.media == MediaLocation::Library {
         library::initialize_library(cfg, &[])?;
     }
 
+    let portable = layout.paths.portable;
     platform::install_shims(&layout, launcher)?;
-    platform::install_os_integration(&layout, launcher, scope == InstallScope::System)?;
-
-    if answers.add_path {
-        platform::add_shims_to_path(&layout, scope == InstallScope::System)?;
-        println!(
-            "{}  Added {} to PATH.",
-            tui::bar(),
-            tui::display_path(&layout.shim_dir)
-        );
+    if !portable {
+        platform::install_os_integration(&layout, launcher, scope == InstallScope::System)?;
+        if answers.add_path {
+            platform::add_shims_to_path(&layout, scope == InstallScope::System)?;
+            println!(
+                "{}  Added {} to PATH.",
+                tui::bar(),
+                tui::display_path(&layout.shim_dir)
+            );
+        }
     }
 
-    cfg.startup.enabled = answers.autostart;
+    cfg.startup.enabled = !portable && answers.autostart;
     cfg.startup.engine = answers.engine;
-    cfg.startup.with_tray = answers.with_tray;
-    match (scope, answers.autostart) {
-        (InstallScope::System, true) => {
-            platform::enable_system_autostart(launcher)?;
-            println!("{}  Installed system startup task/unit.", tui::bar());
-        }
-        (InstallScope::System, false) => {
-            let _ = platform::disable_system_autostart();
-        }
-        (InstallScope::User, true) => {
-            platform::enable_autostart(launcher, answers.with_tray)?;
-            println!("{}  Installed login autostart.", tui::bar());
-        }
-        (InstallScope::User, false) => {
-            let _ = platform::disable_autostart();
+    cfg.startup.with_tray = !portable && answers.with_tray;
+    if !portable {
+        match (scope, answers.autostart) {
+            (InstallScope::System, true) => {
+                platform::enable_system_autostart(launcher)?;
+                println!("{}  Installed system startup task/unit.", tui::bar());
+            }
+            (InstallScope::System, false) => {
+                let _ = platform::disable_system_autostart();
+            }
+            (InstallScope::User, true) => {
+                platform::enable_autostart(launcher, answers.with_tray)?;
+                println!("{}  Installed login autostart.", tui::bar());
+            }
+            (InstallScope::User, false) => {
+                let _ = platform::disable_autostart();
+            }
         }
     }
 
@@ -440,7 +458,7 @@ pub fn apply(
             tui::note("Run `wepics start` when you are ready.");
         }
         tui::note(&format!(
-            "Web UI: {} (unless that port is busy; `wepics status` shows the real one).",
+            "Web UI: {}",
             engine::https_url_for(cfg.server.https_port)
         ));
         Ok(false)

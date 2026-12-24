@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::{EngineMode, LauncherConfig, Layout};
 use crate::platform;
+use crate::ports;
 
 #[derive(Clone, Debug)]
 pub enum Status {
@@ -50,11 +51,30 @@ fn native_status(cfg: &LauncherConfig, layout: &Layout) -> Status {
         let _ = fs::remove_file(&layout.pid_file);
     }
 
-    if health_ok(cfg.server.http_port) {
-        return Status::Running {
-            url: https_url_for(cfg.server.https_port),
-            pid: None,
-        };
+    let ports = ports::effective_ports(cfg, layout);
+    if platform::port_in_use(ports.http) {
+        match platform::port_owner(ports.http) {
+            Some(owner) => {
+                if owner.is_wepics_server()
+                    && ports::owner_matches_layout(&owner, layout)
+                    && health_ok(ports.http)
+                {
+                    return Status::Running {
+                        url: https_url_for(ports.https),
+                        pid: Some(owner.pid),
+                    };
+                }
+            }
+            None => {
+                // Older/unsupported systems may not expose the owner process.
+                if health_ok(ports.http) {
+                    return Status::Running {
+                        url: https_url_for(ports.https),
+                        pid: None,
+                    };
+                }
+            }
+        }
     }
 
     Status::Stopped
@@ -96,14 +116,34 @@ fn docker_status(cfg: &LauncherConfig, layout: &Layout) -> Status {
     }
 }
 
-pub fn start(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
+pub fn start(cfg: &mut LauncherConfig, layout: &Layout) -> Result<()> {
+    start_with_mode(cfg, layout, false)
+}
+
+/// Start requested from the tray/menu-less process: port conflicts are
+/// resolved with native warning dialogs instead of terminal prompts.
+pub fn start_from_tray(cfg: &mut LauncherConfig, layout: &Layout) -> Result<()> {
+    start_with_mode(cfg, layout, true)
+}
+
+fn start_with_mode(cfg: &mut LauncherConfig, layout: &Layout, tray: bool) -> Result<()> {
     match cfg.engine.mode {
-        EngineMode::Native => start_native(cfg, layout),
-        EngineMode::Docker => start_docker(cfg, layout),
+        EngineMode::Native => start_native(cfg, layout, tray),
+        EngineMode::Docker => {
+            let proceed = if tray {
+                ports::resolve_for_tray(cfg, layout)?
+            } else {
+                ports::resolve_for_start(cfg, layout)?
+            };
+            if !proceed {
+                return Ok(());
+            }
+            start_docker(cfg, layout)
+        }
     }
 }
 
-fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
+fn start_native(cfg: &mut LauncherConfig, layout: &Layout, tray: bool) -> Result<()> {
     match native_status(cfg, layout) {
         Status::Running { url, .. } => {
             println!("Wepics Server is already running at {url}");
@@ -114,6 +154,24 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
         }
         Status::Stopped => {}
     }
+
+    if let Some(conflict) = ports::check_conflicts(cfg, layout)
+        .into_iter()
+        .find(|conflict| conflict.kind == ports::ConflictKind::OwnServer)
+    {
+        println!("Wepics Server is already running ({})", conflict.headline());
+        return Ok(());
+    }
+
+    let proceed = if tray {
+        ports::resolve_for_tray(cfg, layout)?
+    } else {
+        ports::resolve_for_start(cfg, layout)?
+    };
+    if !proceed {
+        return Ok(());
+    }
+    let effective_ports = ports::effective_ports(cfg, layout);
 
     layout.ensure_runtime_dirs()?;
     let log_offset = fs::metadata(&layout.console_log)
@@ -132,9 +190,9 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
         command
             .current_dir(&layout.install_dir)
             .arg("--serve-http-port")
-            .arg(cfg.server.http_port.to_string())
+            .arg(effective_ports.http.to_string())
             .arg("--serve-https-port")
-            .arg(cfg.server.https_port.to_string());
+            .arg(effective_ports.https.to_string());
         // `server.toml` is the source of truth when it explicitly sets path
         // keys. Only fall back to the launcher paths for older configs that do
         // not define them yet.
@@ -282,8 +340,14 @@ pub fn stop(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
 }
 
 fn stop_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
+    let effective = ports::effective_ports(cfg, layout);
     let Some(pid) = read_pid(layout) else {
-        if port_open(cfg.server.http_port) || port_open(cfg.server.https_port) {
+        let own_on_port = [effective.http, effective.https].into_iter().any(|port| {
+            platform::port_owner(port).is_some_and(|owner| {
+                owner.is_wepics_server() && ports::owner_matches_layout(&owner, layout)
+            })
+        });
+        if own_on_port {
             bail!(
                 "the server is running but its PID file is missing; stop it from the process list"
             );
@@ -323,10 +387,16 @@ pub fn wait_until_stopped(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     Ok(())
 }
 
-pub fn restart(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
+pub fn restart(cfg: &mut LauncherConfig, layout: &Layout) -> Result<()> {
     let _ = stop(cfg, layout);
     thread::sleep(Duration::from_millis(500));
     start(cfg, layout)
+}
+
+pub fn restart_from_tray(cfg: &mut LauncherConfig, layout: &Layout) -> Result<()> {
+    let _ = stop(cfg, layout);
+    thread::sleep(Duration::from_millis(500));
+    start_from_tray(cfg, layout)
 }
 
 pub fn open(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
@@ -405,10 +475,11 @@ pub fn https_url_for(port: u16) -> String {
 }
 
 fn running_ports(cfg: &LauncherConfig, layout: &Layout) -> (u16, u16) {
+    let effective = ports::effective_ports(cfg, layout);
     let text = read_log_from(&layout.console_log, 0).unwrap_or_default();
     (
-        parse_http_port(&text).unwrap_or(cfg.server.http_port),
-        parse_https_port(&text).unwrap_or(cfg.server.https_port),
+        parse_http_port(&text).unwrap_or(effective.http),
+        parse_https_port(&text).unwrap_or(effective.https),
     )
 }
 
@@ -422,7 +493,8 @@ fn wait_for_start(
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         let text = read_log_from(&layout.console_log, log_offset).unwrap_or_default();
-        let http_port = parse_http_port(&text).unwrap_or(cfg.server.http_port);
+        let effective = ports::effective_ports(cfg, layout);
+        let http_port = parse_http_port(&text).unwrap_or(effective.http);
         if health_ok(http_port) {
             return Wait::Ready;
         }

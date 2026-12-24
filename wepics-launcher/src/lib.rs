@@ -10,6 +10,7 @@ pub mod install;
 pub mod library;
 pub mod menu;
 pub mod platform;
+pub mod ports;
 pub mod setup;
 pub mod storage;
 pub mod tray;

@@ -80,7 +80,7 @@ pub fn write_server_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> 
 host = "0.0.0.0"
 http_port = {http}
 https_port = {https}
-bind_attempts = 100
+bind_attempts = 1
 # public_url = "https://gallery.example.com"
 
 [path]
@@ -194,7 +194,7 @@ pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     println!("  serve.host            0.0.0.0");
     println!("  serve.http_port       {}", cfg.server.http_port);
     println!("  serve.https_port      {}", cfg.server.https_port);
-    println!("  serve.bind_attempts   100");
+    println!("  serve.bind_attempts   1");
     println!(
         "  path.data             {}",
         tui::display_path(&layout.data_dir)

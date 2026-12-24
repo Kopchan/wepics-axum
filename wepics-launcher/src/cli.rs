@@ -85,6 +85,13 @@ pub enum Command {
         #[arg(long, value_enum)]
         database: Option<DatabaseLocation>,
     },
+    /// Set HTTP/HTTPS ports in launcher.toml and server.toml
+    Ports {
+        #[arg(long)]
+        http: u16,
+        #[arg(long)]
+        https: u16,
+    },
     /// Stop, remove program files and OS integration; keeps data/media unless --purge
     Uninstall {
         /// Also remove databases, media, caches, logs and configuration
