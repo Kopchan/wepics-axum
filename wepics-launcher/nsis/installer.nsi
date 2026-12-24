@@ -404,6 +404,7 @@ FunctionEnd
 
 Function PageOptions
   Call SkipIfPassive
+  !insertmacro MUI_HEADER_TEXT "Installation Options" "Choose the engine, PATH, startup and portable folder options."
   Call DetectDocker
   nsDialogs::Create 1018
   Pop $0
@@ -630,6 +631,7 @@ FunctionEnd
 
 Function PageStorage
   Call SkipIfPassive
+  !insertmacro MUI_HEADER_TEXT "Storage Options" "Choose where the media library and database will be stored."
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
@@ -650,28 +652,28 @@ Function PageStorage
   System::Call 'user32::SetWindowLongW(p$MediaInternalRadio, i -16, i $2)'
   ${NSD_CreateRadioButton} 10u 26u 100% 12u "External folder:"
   Pop $MediaExternalRadio
-  ${NSD_CreateText} 70u 25u 145u 12u "$InstallMediaDir"
+  ${NSD_CreateText} 30u 40u 190u 12u "$InstallMediaDir"
   Pop $MediaFolderEdit
-  ${NSD_CreateButton} 220u 24u 45u 14u "Browse..."
+  ${NSD_CreateButton} 225u 38u 50u 14u "Browse..."
   Pop $MediaBrowseButton
-  ${NSD_CreateRadioButton} 10u 40u 100% 12u "Virtual Library (Pictures, Videos, Music; edit with wepics library)"
+  ${NSD_CreateRadioButton} 10u 58u 100% 12u "Virtual Library (Pictures, Videos, Music; edit with wepics library)"
   Pop $MediaLibraryRadio
   ${NSD_OnClick} $MediaBrowseButton BrowseMediaClick
   ${NSD_OnClick} $MediaInternalRadio MediaInternalClick
   ${NSD_OnClick} $MediaExternalRadio MediaExternalClick
   ${NSD_OnClick} $MediaLibraryRadio MediaInternalClick
 
-  ${NSD_CreateLabel} 0 58u 100% 10u "Where should the database (metadata) live?"
+  ${NSD_CreateLabel} 0 76u 100% 10u "Where should the database (metadata) live?"
   Pop $0
-  ${NSD_CreateRadioButton} 10u 70u 100% 12u "Internal ($R1\wepics.db)"
+  ${NSD_CreateRadioButton} 10u 88u 100% 12u "Internal ($R1\wepics.db)"
   Pop $DatabaseInternalRadio
   System::Call 'user32::GetWindowLongW(p$DatabaseInternalRadio, i -16) i .s'
   Pop $2
   IntOp $2 $2 | ${WS_GROUP}
   System::Call 'user32::SetWindowLongW(p$DatabaseInternalRadio, i -16, i $2)'
-  ${NSD_CreateRadioButton} 10u 84u 100% 12u "Inside the media folder (<media>\.wepics\wepics.db)"
+  ${NSD_CreateRadioButton} 10u 101u 100% 12u "Inside the media folder (<media>\.wepics\wepics.db)"
   Pop $DatabaseInsideRadio
-  ${NSD_CreateRadioButton} 10u 98u 100% 12u "Beside the media folder (<parent>\<media>.wepics\wepics.db)"
+  ${NSD_CreateRadioButton} 10u 114u 100% 12u "Beside the media folder (<parent>\<media>.wepics\wepics.db)"
   Pop $DatabaseBesideRadio
 
   ${If} $StoragePageVisited == "1"
