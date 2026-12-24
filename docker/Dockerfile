@@ -43,7 +43,8 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY .cargo ./.cargo
 COPY src ./src
 COPY migrations ./migrations
-COPY public ./public
+COPY site ./site
+COPY wepics-paths ./wepics-paths
 # The workspace lists the launcher even though the server image does not build
 # it; Cargo needs the member manifest to resolve the workspace.
 COPY wepics-launcher/Cargo.toml ./wepics-launcher/Cargo.toml
@@ -77,19 +78,19 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=build /src/target/release/wepics-server /app/wepics-server
-COPY --from=build /src/public /app/public
+COPY --from=build /src/site /app/site
 COPY --from=build /src/runtime/tools /app/tools
 
 RUN mkdir -p /home/wepics /data /media \
     && chown -R wepics:wepics /home/wepics /data /media
 
 # Container layout. The media library lives at /media; everything the server
-# writes (config.toml, SQLite database, cache, generated certificates) lives
+# writes (server.toml, SQLite database, cache, generated certificates) lives
 # at /data. Every value can be overridden with the same environment variable.
 ENV HOME=/home/wepics \
     PATH_DATA=/data \
     PATH_MEDIA=/media \
-    PATH_PUBLIC=/app/public \
+    PATH_SITE=/app/site \
     SERVE_HOST=0.0.0.0 \
     SERVE_HTTP_PORT=80 \
     SERVE_HTTPS_PORT=443 \

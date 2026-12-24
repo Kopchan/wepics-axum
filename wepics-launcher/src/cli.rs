@@ -67,7 +67,7 @@ pub enum Command {
     },
     /// Show current settings and the server defaults
     Config {
-        /// Write a server config.toml when it does not exist
+        /// Write a server config server.toml when it does not exist
         #[arg(long)]
         write: bool,
     },
@@ -84,6 +84,15 @@ pub enum Command {
         /// Database location: internal, inside or beside the media folder
         #[arg(long, value_enum)]
         database: Option<DatabaseLocation>,
+    },
+    /// Stop, remove program files and OS integration; keeps data/media unless --purge
+    Uninstall {
+        /// Also remove databases, media, caches, logs and configuration
+        #[arg(long)]
+        purge: bool,
+        /// Do not ask for confirmation
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Trust the local HTTPS certificate in the browser certificate store
     TrustCert {

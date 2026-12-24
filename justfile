@@ -58,7 +58,7 @@ cli-dev *args:
 
 # --- Build & Distribution ---
 
-# Build release binaries and copy the wepics wrappers next to them
+# Build release binaries (server + launcher)
 [group: 'Build & Distribution']
 [arg("WEPICS_DATA_DIR", long="data-dir")]
 build $WEPICS_DATA_DIR="":
@@ -72,7 +72,7 @@ launcher:
 # Run the built launcher without rebuilding; arguments are passed through
 [group: 'Development & Run']
 wepics *args:
-  @{{ if os_family() == "windows" { "& '" + target_release + "/wepics.exe'" + (if args == "" { "" } else { " " + args }) } else { "'" + target_release + "/wepics'" + (if args == "" { "" } else { " " + args }) } }}
+  @{{ if os_family() == "windows" { "& '" + target_release + "/wepics-launcher.exe'" + (if args == "" { "" } else { " " + args }) } else { "'" + target_release + "/wepics-launcher'" + (if args == "" { "" } else { " " + args }) } }}
 
 # Run the built interactive installer without rebuilding
 [group: 'Development & Run']

@@ -104,9 +104,8 @@ Windows notes:
     app/{...}                          future GUI application
 
 ~/.local/bin/                          optional PATH integration
-    wepics-server -> ../opt/wepics/server/wepics-server
     wepics -> ../opt/wepics/server/wepics-launcher
-    # future App CLI may replace the wepics symlink target
+    # the single CLI symlink; a future App CLI may replace its target
 
 ~/.local/share/applications/wepics-app.desktop          future App menu entry
 ~/.local/share/icons/hicolor/.../wepics.png
@@ -457,8 +456,8 @@ struct AppPaths {
 - PATH integration exposes only command shims:
   - Windows: `Shims\{wepics-launcher.cmd,wepics.cmd}` and only the `Shims`
     directory is added to user/system PATH.
-  - Linux: `~/.local/bin/wepics` and `wepics-server` symlinks (only when the
-    user enables PATH integration).
+  - Linux: a single `~/.local/bin/wepics` symlink (only when the user enables
+    PATH integration).
   - macOS: optional `~/bin` links; `.app` is the primary launch path.
 - Start Menu shortcuts, `.desktop` entries/LaunchAgents/systemd units, and
   Windows Uninstall registry entries are created according to the selected

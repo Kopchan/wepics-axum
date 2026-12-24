@@ -10,7 +10,7 @@ docker compose up -d --build
 ```
 
 Open `http://127.0.0.1:33680` or `https://127.0.0.1:33643`. The HTTPS
-certificate is self-signed and generated on first start under `/data/cert`, so
+certificate is self-signed and generated on first start under `/data/certificate`, so
 the browser shows a warning until you provide a real certificate.
 
 ## Published image
@@ -65,9 +65,9 @@ so users can pull it anonymously, or have them run `docker login ghcr.io`.
 | Path | Contents |
 | --- | --- |
 | `/app/wepics-server` | Server binary |
-| `/app/public` | Frontend (read-only) |
+| `/app/site` | Frontend (read-only) |
 | `/app/tools` | Bundled FFmpeg and libvips |
-| `/data` | `config.toml`, SQLite database, preview/transcode cache, TLS certs |
+| `/data` | `server.toml`, SQLite database, preview/transcode cache, TLS certs |
 | `/media` | Media library (read by the indexer) |
 
 `/data` is a named volume in `compose.yaml`; `/media` is a bind mount to
@@ -93,7 +93,7 @@ The image pins the container layout with environment variables:
 | --- | --- |
 | `PATH_DATA` | `/data` |
 | `PATH_MEDIA` | `/media` |
-| `PATH_PUBLIC` | `/app/public` |
+| `PATH_SITE` | `/app/site` |
 | `SERVE_HOST` | `0.0.0.0` |
 | `SERVE_HTTP_PORT` | `80` |
 | `SERVE_HTTPS_PORT` | `443` |
@@ -108,11 +108,11 @@ environment:
 ```
 
 Other settings (indexer extensions/codecs, preview sizes, transcode time,
-cache) live in `/data/config/config.toml`. The file is created with documented
+cache) live in `/data/config/server.toml`. The file is created with documented
 defaults on first start; edit it and restart the container.
 
 Because `SERVE_HTTP_PORT` and `SERVE_HTTPS_PORT` are set by the image, changing
-the ports in `config.toml` has no effect. Change the environment variables and
+the ports in `server.toml` has no effect. Change the environment variables and
 the `ports:` mapping in `compose.yaml` together instead.
 
 ### Logging
@@ -203,5 +203,5 @@ rm token.txt
   the host"*, allow the folder in Settings → Resources → File Sharing, or
   replace the mount with a named volume:
   `- wepics-media:/media`.
-- To use real TLS certificates, mount them into `/data/cert` or set
+- To use real TLS certificates, mount them into `/data/certificate` or set
   `SERVE_TLS_CERT` / `SERVE_TLS_KEY`.

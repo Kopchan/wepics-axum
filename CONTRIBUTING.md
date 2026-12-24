@@ -69,7 +69,7 @@ Mark a breaking change with `!` before the colon and a `BREAKING CHANGE:` footer
 | `release` | Version bump and release bookkeeping. |
 
 `feat`, `fix` and `perf` describe changes under `src/` (Rust handlers,
-configuration, indexer, logging) and the frontend bundle in `public/`. A fix
+configuration, indexer, logging) and the frontend bundle in `site/`. A fix
 that lives outside the application source keeps the type of its area and
 mentions the fix in the summary, for example `ci(build): fix the application
 icon` or `chore: normalize line endings to fix sqlx migrations`.
@@ -78,7 +78,7 @@ icon` or `chore: normalize line endings to fix sqlx migrations`.
 
 | Path | Type |
 | --- | --- |
-| `src/**`, `public/**` | `feat`, `fix`, `perf`, `refactor`, `style` |
+| `src/**`, `site/**` | `feat`, `fix`, `perf`, `refactor`, `style` |
 | `migrations/**` | `feat(db)`, `fix(db)`, `refactor(db)` |
 | `tests/**` | `test` |
 | `README.md`, `docs/**`, `*.md` | `docs` |
@@ -155,6 +155,6 @@ and a collapsed verification note follow.
 ## Local data
 
 Do not commit local runtime data: `data/`, `tools/`, `runtime/`, `target/` and
-the packaged applications are ignored on purpose. The `public/` directory is the
+the packaged applications are ignored on purpose. The `site/` directory is the
 built SPA/PWA bundle and is tracked; frontend changes arrive as a rebuilt
 bundle, not as hand edits to the hashed asset names.

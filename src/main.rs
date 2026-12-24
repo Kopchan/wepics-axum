@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Build the config before the runtime exists so a bundled libvips can be
     // located through `VIPSHOME` while writing the environment is still
-    // single-threaded. `AppConfig::load` merges config.toml, the environment
+    // single-threaded. `AppConfig::load` merges server.toml, the environment
     // and the command line, in that order.
     let cfg = Arc::new(AppConfig::load()?);
     let _log_guards = logging::init(&cfg.log)?;
@@ -63,7 +63,7 @@ async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
 
     // Готовим сжатые копии фронтенда до открытия портов: первый посетитель
     // должен получить `.br`/`.gz` уже с диска.
-    let written = layers::static_cache::precompress_public(cfg.clone()).await?;
+    let written = layers::static_cache::precompress_site(cfg.clone()).await?;
 
     let app = routes::app(state.clone());
     let (tls_config, tls_info) = config::tls::load(&cfg).await?;

@@ -18,7 +18,7 @@ use crate::common::{
 
 fn sample_png() -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("public")
+        .join("site")
         .join("assets")
         .join("icon")
         .join("app24.png");
@@ -294,7 +294,7 @@ async fn album_with_additional_source_indexes_and_serves_both_folders() {
     std::fs::create_dir_all(&first).unwrap();
     std::fs::create_dir_all(&second).unwrap();
     let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("public")
+        .join("site")
         .join("assets")
         .join("icon");
     std::fs::write(
@@ -392,7 +392,7 @@ async fn flat_folder_indexes_nested_files_into_names_without_child_albums() {
     let sub = pictures.join("Sub");
     std::fs::create_dir_all(&sub).unwrap();
     let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("public")
+        .join("site")
         .join("assets")
         .join("icon");
     std::fs::write(
@@ -480,7 +480,7 @@ async fn missing_media_is_soft_deleted_and_restored_with_relations() {
     let pictures = dir.path().join("Pictures");
     std::fs::create_dir_all(&pictures).unwrap();
     let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("public")
+        .join("site")
         .join("assets")
         .join("icon");
     let file = pictures.join("a.png");
@@ -608,7 +608,7 @@ async fn missing_album_folder_soft_deletes_subtree_and_revives_it() {
     let sub = pictures.join("Sub");
     std::fs::create_dir_all(&sub).unwrap();
     let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("public")
+        .join("site")
         .join("assets")
         .join("icon");
     let bytes = std::fs::read(icon.join("app24.png")).unwrap();

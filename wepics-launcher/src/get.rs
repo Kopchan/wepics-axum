@@ -2,9 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 
-use crate::config::{
-    EngineMode, LauncherConfig, Layout, MediaLocation, binary_name, launcher_name,
-};
+use crate::config::{EngineMode, LauncherConfig, Layout, MediaLocation, binary_name};
 pub use crate::configure::InstallScope;
 use crate::configure::{self, ConfigureOverrides};
 use crate::engine;
@@ -93,8 +91,9 @@ fn run_inner(opts: &GetOptions) -> Result<bool> {
         )?;
         match action {
             0 => {
-                let mut old_cfg = LauncherConfig::load_from(&install_dir.join("launcher.toml"))
-                    .unwrap_or_default();
+                let old_layout = existing_layout(&install_dir);
+                let mut old_cfg =
+                    LauncherConfig::load_from(&old_layout.config_path).unwrap_or_default();
                 old_cfg.native.install_dir = install_dir.clone();
                 let old_layout = Layout::new(&old_cfg);
                 let old_status = engine::status(&old_cfg, &old_layout);
@@ -114,8 +113,9 @@ fn run_inner(opts: &GetOptions) -> Result<bool> {
                 already_confirmed = true;
             }
             1 => {
-                let mut old_cfg = LauncherConfig::load_from(&install_dir.join("launcher.toml"))
-                    .unwrap_or_default();
+                let old_layout = existing_layout(&install_dir);
+                let mut old_cfg =
+                    LauncherConfig::load_from(&old_layout.config_path).unwrap_or_default();
                 old_cfg.native.install_dir = install_dir.clone();
                 let old_layout = Layout::new(&old_cfg);
                 let _ = engine::stop(&old_cfg, &old_layout);
@@ -123,6 +123,7 @@ fn run_inner(opts: &GetOptions) -> Result<bool> {
                 platform::stop_installation_processes(&install_dir)?;
                 let _ = platform::disable_autostart();
                 let _ = platform::disable_system_autostart();
+                install::remove_shims_and_integration(&old_layout, scope == InstallScope::System)?;
                 install::remove_installed_files(&old_layout)?;
                 tui::done("Wepics Server was stopped and removed; data/ and media/ were kept.");
                 return Ok(false);
@@ -137,11 +138,7 @@ fn run_inner(opts: &GetOptions) -> Result<bool> {
     let updating = existing_cfg.is_some();
     let mut cfg = existing_cfg.unwrap_or_default();
     cfg.native.install_dir = install_dir.clone();
-    if !updating && scope == InstallScope::System {
-        let (data, media) = system_data_dirs();
-        cfg.native.data = data;
-        cfg.native.media = media;
-    }
+    let _ = updating;
 
     if !already_confirmed
         && !opts.yes
@@ -205,7 +202,8 @@ fn run_inner(opts: &GetOptions) -> Result<bool> {
     )?;
     println!("{}", tui::bar());
 
-    let launcher = install_dir.join(launcher_name());
+    let installed_layout = Layout::new(&cfg);
+    let launcher = installed_layout.launcher_binary_path.clone();
     if !launcher.is_file() {
         bail!(
             "installation finished but the launcher was not found at {}",
@@ -243,64 +241,14 @@ fn choose_scope(requested: Option<InstallScope>) -> Result<InstallScope> {
 fn scope_default_dir(scope: InstallScope) -> PathBuf {
     match scope {
         InstallScope::User => crate::config::default_install_dir(),
-        InstallScope::System => system_install_dir(),
+        InstallScope::System => crate::config::system_install_dir(),
     }
 }
 
-fn system_install_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(value) = std::env::var_os("ProgramFiles") {
-            PathBuf::from(value).join("Wepics").join("Server")
-        } else if let Some(value) = std::env::var_os("ProgramFiles(x86)") {
-            PathBuf::from(value).join("Wepics").join("Server")
-        } else {
-            PathBuf::from(r"C:\Program Files\Wepics\Server")
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        PathBuf::from("/usr/local/lib/wepics")
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        PathBuf::from("/opt/wepics")
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        PathBuf::from("wepics")
-    }
-}
-
-fn system_data_dirs() -> (PathBuf, PathBuf) {
-    #[cfg(windows)]
-    {
-        let base = std::env::var_os("ProgramData")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-            .join("Wepics");
-        (base.join("data"), base.join("media"))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let base = PathBuf::from("/Library/Application Support/Wepics");
-        (base.join("data"), base.join("media"))
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let base = PathBuf::from("/var/lib/wepics");
-        (base.join("data"), base.join("media"))
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        (PathBuf::from("data"), PathBuf::from("media"))
-    }
+fn existing_layout(install_dir: &std::path::Path) -> Layout {
+    let mut probe = LauncherConfig::default();
+    probe.native.install_dir = install_dir.to_path_buf();
+    Layout::new(&probe)
 }
 
 fn choose_dir(requested: Option<PathBuf>, default: &std::path::Path) -> Result<PathBuf> {

@@ -85,8 +85,13 @@ bind_attempts = 100
 
 [path]
 data = {data}
-public = {public}
 media = {media}
+cache = {cache}
+site = {site}
+site_override = {site_override}
+certificate = {certificate}
+logs = {logs}
+runtime = {runtime}
 database = {database}
 
 [auth]
@@ -106,8 +111,13 @@ time = 10
         http = cfg.server.http_port,
         https = cfg.server.https_port,
         data = toml_quote(&layout.data_dir.to_string_lossy()),
-        public = toml_quote(&layout.public_dir.to_string_lossy()),
         media = toml_quote(&layout.media_dir.to_string_lossy()),
+        cache = toml_quote(&layout.cache_dir.to_string_lossy()),
+        site = toml_quote(&layout.site_dir.to_string_lossy()),
+        site_override = toml_quote(&layout.site_override_dir.to_string_lossy()),
+        certificate = toml_quote(&layout.certificate_dir.to_string_lossy()),
+        logs = toml_quote(&layout.logs_dir.to_string_lossy()),
+        runtime = toml_quote(&layout.runtime_dir.to_string_lossy()),
         database = toml_quote(&layout.database_path.to_string_lossy()),
     );
     fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))
@@ -146,9 +156,16 @@ pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     println!("  data:     {}", tui::display_path(&layout.data_dir));
     println!("  media:    {}", tui::display_path(&layout.media_dir));
     println!("  database: {}", tui::display_path(&layout.database_path));
-    println!("  public:   {}", tui::display_path(&layout.public_dir));
-    println!("  tools:   {}", tui::display_path(&layout.tools_dir));
-    println!("  config:  {}", tui::display_path(&layout.server_config()));
+    println!("  site:     {}", tui::display_path(&layout.site_dir));
+    println!(
+        "  override: {}",
+        tui::display_path(&layout.site_override_dir)
+    );
+    println!("  cache:    {}", tui::display_path(&layout.cache_dir));
+    println!("  logs:     {}", tui::display_path(&layout.logs_dir));
+    println!("  runtime:  {}", tui::display_path(&layout.runtime_dir));
+    println!("  tools:    {}", tui::display_path(&layout.tools_dir));
+    println!("  config:   {}", tui::display_path(&layout.server_config()));
 
     println!();
     println!("Resolved paths (docker)");
@@ -173,7 +190,7 @@ pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     );
 
     println!();
-    println!("Server defaults (override in config.toml or with flags)");
+    println!("Server defaults (override in server.toml or with flags)");
     println!("  serve.host            0.0.0.0");
     println!("  serve.http_port       {}", cfg.server.http_port);
     println!("  serve.https_port      {}", cfg.server.https_port);
@@ -191,8 +208,8 @@ pub fn print_config(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
         tui::display_path(&layout.database_path)
     );
     println!(
-        "  path.public           {}",
-        tui::display_path(&layout.public_dir)
+        "  path.site             {}",
+        tui::display_path(&layout.site_dir)
     );
     println!("  auth.allow_signup     true");
     println!("  auth.token_days       30");

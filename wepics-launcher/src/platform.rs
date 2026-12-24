@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::config::Layout;
+
 /// Suppress the console window that Windows would otherwise create for a
 /// console child of a GUI process. This is important for frequent polling:
 /// without it every `tasklist` call flashes a console window.
@@ -384,6 +386,9 @@ pub fn elevate_self() -> Result<()> {
 
 /// Add an install folder to the machine-wide PATH.
 pub fn add_to_system_path(dir: &Path) -> Result<()> {
+    #[cfg(not(windows))]
+    let _ = dir;
+
     #[cfg(windows)]
     {
         let current = windows_path("Machine");
@@ -406,19 +411,367 @@ pub fn add_to_system_path(dir: &Path) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Install the command shims (or symlinks) in the layout's shim directory.
+///
+/// Only the shim directory is added to PATH. On Windows this writes `.cmd`
+/// wrappers so `wepics` can later point at the future GUI App CLI; on Unix it
+/// installs a single `wepics` symlink to the launcher.
+pub fn install_shims(layout: &Layout, launcher: &Path) -> Result<()> {
+    fs::create_dir_all(&layout.shim_dir)
+        .with_context(|| format!("cannot create {}", layout.shim_dir.display()))?;
+
+    #[cfg(windows)]
+    {
+        let launcher_rel = relative_path(&layout.shim_dir, launcher)
+            .unwrap_or_else(|| launcher.to_path_buf())
+            .to_string_lossy()
+            .replace('/', "\\");
+        let app = layout.paths.app_dir().join("wepics.exe");
+        let app_rel = relative_path(&layout.shim_dir, &app)
+            .unwrap_or(app)
+            .to_string_lossy()
+            .replace('/', "\\");
+
+        let launcher_shim = format!("@echo off\r\n\"%~dp0{launcher_rel}\" %*\r\n");
+        fs::write(layout.shim_dir.join("wepics-launcher.cmd"), launcher_shim)
+            .with_context(|| format!("cannot write shim in {}", layout.shim_dir.display()))?;
+
+        let alias = format!(
+            "@echo off\r\nsetlocal\r\nset \"APP=%~dp0{app_rel}\"\r\nif exist \"%APP%\" (\r\n  \"%APP%\" %*\r\n) else (\r\n  \"%~dp0{launcher_rel}\" %*\r\n)\r\n"
+        );
+        fs::write(layout.shim_dir.join("wepics.cmd"), alias)
+            .with_context(|| format!("cannot write shim in {}", layout.shim_dir.display()))?;
+    }
+
     #[cfg(unix)]
     {
-        let target = dir.join(crate::config::launcher_name());
-        let link = Path::new("/usr/local/bin/wepics");
-        if let Some(parent) = link.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let _ = fs::remove_file(link);
-        std::os::unix::fs::symlink(&target, link)
+        let _ = launcher;
+        let link = layout.shim_dir.join("wepics");
+        let target =
+            relative_path(&layout.shim_dir, launcher).unwrap_or_else(|| launcher.to_path_buf());
+        remove_link_or_file(&link);
+        std::os::unix::fs::symlink(&target, &link)
             .with_context(|| format!("cannot link {}", link.display()))?;
+
+        // Legacy releases also exposed `wepics-server`; remove a stale link.
+        let server_link = layout.shim_dir.join("wepics-server");
+        remove_link_or_file(&server_link);
+        if layout.paths.portable {
+            let server_target = relative_path(&layout.shim_dir, &layout.server_binary)
+                .unwrap_or_else(|| layout.server_binary.clone());
+            let _ = std::os::unix::fs::symlink(server_target, &server_link);
+        }
     }
 
     Ok(())
+}
+
+/// Add the shim directory to user or system PATH.
+pub fn add_shims_to_path(layout: &Layout, system: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if system {
+            add_to_system_path(&layout.shim_dir)
+        } else {
+            add_to_path(&layout.shim_dir)
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = system;
+        if system {
+            // The system shim lives in /usr/bin (or /usr/local/bin on macOS),
+            // which is already on PATH.
+            Ok(())
+        } else {
+            add_to_path(&layout.shim_dir)
+        }
+    }
+}
+
+/// Remove the command shims and PATH entry added by [`install_shims`].
+pub fn remove_shims(layout: &Layout, system: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        for name in ["wepics.cmd", "wepics-launcher.cmd"] {
+            let _ = fs::remove_file(layout.shim_dir.join(name));
+        }
+        let _ = remove_dir_if_empty(&layout.shim_dir);
+        if system {
+            remove_from_windows_path(&layout.shim_dir, "Machine")?;
+        } else {
+            remove_from_windows_path(&layout.shim_dir, "User")?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = system;
+        remove_link_or_file(&layout.shim_dir.join("wepics"));
+        remove_link_or_file(&layout.shim_dir.join("wepics-launcher"));
+        let _ = remove_dir_if_empty(&layout.shim_dir);
+        if !system {
+            remove_from_shell_rc(&layout.shim_dir);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_link_or_file(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+fn remove_dir_if_empty(path: &Path) -> std::io::Result<()> {
+    if fs::read_dir(path)?.next().is_none() {
+        fs::remove_dir(path)?;
+    }
+    Ok(())
+}
+
+/// Creates OS integration entries for a native install:
+/// Start Menu shortcuts + uninstall registration on Windows, a `.desktop`
+/// entry on Linux, and nothing extra on macOS (the `.app` bundle and
+/// LaunchAgent cover it).
+pub fn install_os_integration(layout: &Layout, launcher: &Path, system: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows_install_integration(layout, launcher, system)?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = (system, launcher);
+        if let Some(applications) = &layout.paths.applications_dir {
+            fs::create_dir_all(applications)?;
+            let desktop = applications.join("wepics-server.desktop");
+            let exec = format!("\"{}\"", launcher.display());
+            let contents = format!(
+                "[Desktop Entry]\nType=Application\nName=Wepics Server\nComment=Run Wepics Server\nExec={exec}\nTerminal=false\nCategories=Graphics;Viewer;\n"
+            );
+            fs::write(&desktop, contents)
+                .with_context(|| format!("cannot write {}", desktop.display()))?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (layout, launcher, system);
+    }
+    Ok(())
+}
+
+/// Removes Start Menu / desktop / uninstall registration entries.
+pub fn remove_os_integration(layout: &Layout, system: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows_remove_integration(layout, system)?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = system;
+        if let Some(applications) = &layout.paths.applications_dir {
+            let _ = fs::remove_file(applications.join("wepics-server.desktop"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (layout, system);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_install_integration(layout: &Layout, launcher: &Path, system: bool) -> Result<()> {
+    let start_menu = layout
+        .paths
+        .start_menu_dir
+        .clone()
+        .unwrap_or_else(|| layout.install_dir.clone());
+    fs::create_dir_all(&start_menu)?;
+    let shortcut_script = r#"
+$ws = New-Object -ComObject WScript.Shell
+$s = $ws.CreateShortcut($env:WEPICS_LNK)
+$s.TargetPath = $env:WEPICS_TARGET
+$s.Arguments = $env:WEPICS_ARGS
+$s.Save()
+"#;
+    for (name, target, args) in [
+        (
+            "Wepics Server.lnk".to_string(),
+            launcher.to_path_buf(),
+            String::new(),
+        ),
+        (
+            "Wepics.lnk".to_string(),
+            layout.launcher_binary_path.clone(),
+            String::new(),
+        ),
+    ] {
+        let mut command = hidden("powershell");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                shortcut_script,
+            ])
+            .env("WEPICS_LNK", start_menu.join(&name))
+            .env("WEPICS_TARGET", &target)
+            .env("WEPICS_ARGS", args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = command.status().context("cannot run powershell")?;
+        if !status.success() {
+            bail!("cannot create the Start Menu shortcut {name}");
+        }
+    }
+
+    let root = if system { "HKLM" } else { "HKCU" };
+    let key = format!(r"{root}\Software\Microsoft\Windows\CurrentVersion\Uninstall\Wepics.Server");
+    let uninstall = format!("\"{}\" uninstall", launcher.display());
+    let quiet = format!("\"{}\" uninstall --yes", launcher.display());
+    let icon = format!("{},0", launcher.display());
+    let entries = [
+        ("DisplayName", "Wepics Server".to_string()),
+        ("DisplayVersion", env!("CARGO_PKG_VERSION").to_string()),
+        ("Publisher", "Wepics".to_string()),
+        (
+            "InstallLocation",
+            layout.paths.install_root.display().to_string(),
+        ),
+        ("DisplayIcon", icon),
+        ("UninstallString", uninstall),
+        ("QuietUninstallString", quiet),
+    ];
+    for (name, value) in entries {
+        let _ = hidden("reg")
+            .args(["add", &key, "/v", name, "/t", "REG_SZ", "/d", &value, "/f"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    for (name, value) in [("NoModify", "1"), ("NoRepair", "1")] {
+        let _ = hidden("reg")
+            .args([
+                "add",
+                &key,
+                "/v",
+                name,
+                "/t",
+                "REG_DWORD",
+                "/d",
+                value,
+                "/f",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_remove_integration(layout: &Layout, system: bool) -> Result<()> {
+    if let Some(start_menu) = &layout.paths.start_menu_dir {
+        let _ = fs::remove_file(start_menu.join("Wepics Server.lnk"));
+        let _ = fs::remove_file(start_menu.join("Wepics.lnk"));
+        let _ = fs::remove_dir(start_menu);
+    }
+    let root = if system { "HKLM" } else { "HKCU" };
+    let key = format!(r"{root}\Software\Microsoft\Windows\CurrentVersion\Uninstall\Wepics.Server");
+    let _ = hidden("reg")
+        .args(["delete", &key, "/f"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_from_windows_path(dir: &Path, scope: &str) -> Result<()> {
+    let current = windows_path(scope);
+    if current.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<PathBuf> = std::env::split_paths(&current)
+        .filter(|entry| !same_path(entry, dir))
+        .collect();
+    let joined = std::env::join_paths(entries).context("cannot build the new PATH")?;
+    let script =
+        format!("[Environment]::SetEnvironmentVariable('Path', $env:WEPICS_NEW_PATH, '{scope}')");
+    let mut command = hidden("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    command.env("WEPICS_NEW_PATH", joined);
+    let status = command.status().context("cannot run powershell")?;
+    if !status.success() {
+        bail!("cannot update the Windows {scope} PATH");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_from_shell_rc(dir: &Path) {
+    let rc = shell_rc_file();
+    let Ok(existing) = fs::read_to_string(&rc) else {
+        return;
+    };
+    let dir_text = dir.display().to_string();
+    let mut out = String::new();
+    let mut skip = false;
+    for line in existing.lines() {
+        if line.contains("# >>> wepics >>>") {
+            skip = true;
+            continue;
+        }
+        if line.contains("# <<< wepics <<<") {
+            skip = false;
+            continue;
+        }
+        if !skip {
+            out.push_str(line);
+            out.push('\n');
+        }
+        let _ = dir_text;
+    }
+    let _ = fs::write(rc, out);
+}
+
+fn relative_path(from_dir: &Path, to: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let from: Vec<Component<'_>> = from_dir.components().collect();
+    let target: Vec<Component<'_>> = to.components().collect();
+    if from.first() != target.first() {
+        return None;
+    }
+    let mut common = 0;
+    while common < from.len() && common < target.len() {
+        let left = from[common].as_os_str().to_string_lossy();
+        let right = target[common].as_os_str().to_string_lossy();
+        if left.eq_ignore_ascii_case(&right) {
+            common += 1;
+        } else {
+            break;
+        }
+    }
+    let mut out = PathBuf::new();
+    for _ in common..from.len() {
+        out.push("..");
+    }
+    for component in &target[common..] {
+        out.push(component.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    Some(out)
 }
 
 /// Stop every Wepics process whose executable lives inside `dir`.
@@ -775,7 +1128,7 @@ pub fn enable_system_autostart(launcher: &Path) -> Result<()> {
             .stderr(Stdio::null())
             .status();
         let enable = hidden("systemctl")
-            .args(["enable", "wepics.service"])
+            .args(["enable", "wepics-server.service"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -825,7 +1178,7 @@ pub fn disable_system_autostart() -> Result<()> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = hidden("systemctl")
-            .args(["disable", "wepics.service"])
+            .args(["disable", "wepics-server.service"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -914,7 +1267,7 @@ fn linux_desktop_file() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"));
-    base.join("autostart").join("wepics.desktop")
+    base.join("autostart").join("wepics-launcher.desktop")
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -930,7 +1283,7 @@ fn linux_desktop_contents(exe: &Path, with_tray: bool) -> String {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn linux_system_unit_path() -> PathBuf {
-    PathBuf::from("/etc/systemd/system/wepics.service")
+    PathBuf::from("/etc/systemd/system/wepics-server.service")
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1054,5 +1407,51 @@ mod tests {
     fn same_path_resolves_relative_paths() {
         let cwd = std::env::current_dir().unwrap();
         assert!(same_path(&cwd, &cwd));
+    }
+
+    #[test]
+    fn relative_path_walks_up_from_the_shim_directory() {
+        let base = Path::new("/tmp/Wepics");
+        let shims = base.join("Shims");
+        let launcher = base.join("Server").join("wepics-launcher");
+        assert_eq!(
+            relative_path(&shims, &launcher).unwrap(),
+            PathBuf::from("../Server/wepics-launcher")
+        );
+    }
+
+    #[test]
+    fn installs_portable_shims() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        let layout = crate::config::Layout::new(&cfg);
+        let launcher = layout.install_dir.join(crate::config::launcher_name());
+        install_shims(&layout, &launcher).unwrap();
+        #[cfg(windows)]
+        {
+            let shim = std::fs::read_to_string(layout.shim_dir.join("wepics.cmd")).unwrap();
+            assert!(shim.contains("..\\wepics-launcher.exe"));
+            assert!(shim.contains("..\\App\\wepics.exe"));
+            assert!(layout.shim_dir.join("wepics-launcher.cmd").is_file());
+        }
+        #[cfg(unix)]
+        {
+            let link = layout.shim_dir.join("wepics");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                std::fs::read_link(&link).unwrap(),
+                PathBuf::from("../wepics-launcher")
+            );
+            assert_eq!(
+                std::fs::read_link(layout.shim_dir.join("wepics-server")).unwrap(),
+                PathBuf::from("../wepics-server")
+            );
+        }
     }
 }

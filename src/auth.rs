@@ -359,7 +359,12 @@ pub async fn admin_create_command(state: &AppState, args: &[String]) -> Result<(
             | "--path-data"
             | "--path-media"
             | "--path-cache"
+            | "--path-site"
             | "--path-public"
+            | "--path-site-override"
+            | "--path-certificate"
+            | "--path-logs"
+            | "--path-runtime"
             | "--path-database"
             | "--path-database-url" => {
                 // Consumed by the config loader; the admin command ignores it.

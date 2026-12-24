@@ -232,7 +232,7 @@ impl TrayUi {
                 let target = if self.layout.console_log.is_file() {
                     self.layout.console_log.clone()
                 } else {
-                    self.layout.data_dir.join("logs")
+                    self.layout.logs_dir.clone()
                 };
                 platform::open_path(&target)
             }

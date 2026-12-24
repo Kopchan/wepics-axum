@@ -72,6 +72,9 @@ Var InstallMediaDir
 Var InstallDatabaseMode
 Var StoragePageVisited
 Var InstallAllUsers
+Var InstallConfigDir
+Var InstallShimDir
+Var InstallPortable
 Var FinishLibraryCheckbox
 
 Name "${PRODUCTNAME}"
@@ -733,7 +736,7 @@ Function .onInit
         StrCpy $INSTDIR "$PROGRAMFILES\Wepics\Server"
       ${EndIf}
     !else if "${INSTALLMODE}" == "currentUser"
-      StrCpy $INSTDIR "$LOCALAPPDATA\Wepics\Server"
+      StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Wepics\Server"
     !endif
 
     Call RestorePreviousInstallLocation
@@ -804,13 +807,33 @@ Function WriteLauncherConfig
   Call ComputeInstallAllUsers
   StrCpy $R9 "$InstallAllUsers"
 
-  FileOpen $0 "$INSTDIR\launcher.toml" w
+  ${If} $R9 == "1"
+    StrCpy $R8 "$PROGRAMFILES64\Wepics\Server"
+    StrCpy $InstallConfigDir "$PROGRAMDATA\Wepics\Server\Configs"
+    StrCpy $InstallShimDir "$PROGRAMFILES64\Wepics\Shims"
+    StrCpy $R7 "C:/ProgramData/Wepics/Server"
+  ${Else}
+    StrCpy $R8 "$LOCALAPPDATA\Programs\Wepics\Server"
+    StrCpy $InstallConfigDir "$APPDATA\Wepics\Server\Configs"
+    StrCpy $InstallShimDir "$LOCALAPPDATA\Programs\Wepics\Shims"
+    StrCpy $R7 "$LOCALAPPDATA/Wepics/Server"
+  ${EndIf}
+
+  StrCpy $InstallPortable "0"
+  StrCmp $INSTDIR $R8 +2 0
+    StrCpy $InstallPortable "1"
+  ${If} $InstallPortable == "1"
+    StrCpy $InstallConfigDir "$INSTDIR\data\config"
+    StrCpy $InstallShimDir "$INSTDIR\shims"
+  ${EndIf}
+  CreateDirectory "$InstallConfigDir"
+
+  FileOpen $0 "$InstallConfigDir\launcher.toml" w
   FileWrite $0 "[engine]$\r$\n"
   FileWrite $0 "mode = $\"$InstallEngine$\"$\r$\n"
-  ${If} $R9 == "1"
-    FileWrite $0 "$\r$\n[native]$\r$\n"
-    FileWrite $0 "data = $\"C:/ProgramData/Wepics/data$\"$\r$\n"
-    FileWrite $0 "media = $\"C:/ProgramData/Wepics/media$\"$\r$\n"
+  FileWrite $0 "$\r$\n[native]$\r$\n"
+  ${If} $InstallPortable == "1"
+    FileWrite $0 "install_dir = '$INSTDIR'$\r$\n"
   ${EndIf}
   FileWrite $0 "$\r$\n[startup]$\r$\n"
   ${If} $InstallAutostart == "1"
@@ -827,12 +850,13 @@ Function WriteLauncherConfig
   FileClose $0
 
   ${If} $R9 == "1"
-    CreateDirectory "C:\ProgramData\Wepics\data"
-    CreateDirectory "C:\ProgramData\Wepics\media"
+    CreateDirectory "C:\ProgramData\Wepics\Server"
+    CreateDirectory "C:\ProgramData\Wepics\Server\Database"
+    CreateDirectory "C:\ProgramData\Wepics\Server\Media"
   ${EndIf}
 
   ; Let the launcher resolve and write the storage paths into launcher.toml
-  ; and into the server's config.toml.
+  ; and into the server's server.toml.
   ${If} $InstallMediaMode == "external"
     StrCpy $R0 '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" storage --media external --media-dir $\"$InstallMediaDir$\" --database $InstallDatabaseMode'
   ${ElseIf} $InstallMediaMode == "library"
@@ -864,35 +888,52 @@ Function WriteLauncherConfig
   ${EndIf}
 FunctionEnd
 
+Function WriteShims
+  CreateDirectory "$InstallShimDir"
+  ${If} $InstallPortable == "1"
+    StrCpy $R0 "..\wepics-launcher.exe"
+    StrCpy $R1 "..\app\wepics.exe"
+  ${Else}
+    StrCpy $R0 "..\Server\wepics-launcher.exe"
+    StrCpy $R1 "..\App\wepics.exe"
+  ${EndIf}
+  FileOpen $0 "$InstallShimDir\wepics-launcher.cmd" w
+  FileWrite $0 "@echo off$\r$\n$\"%~dp0$R0$\" %*$\r$\n"
+  FileClose $0
+  FileOpen $0 "$InstallShimDir\wepics.cmd" w
+  FileWrite $0 "@echo off$\r$\nsetlocal$\r$\nset $\"APP=%~dp0$R1$\"$\r$\nif exist $\"%APP%$\" ($\r$\n  $\"%APP%$\" %*$\r$\n) else ($\r$\n  $\"%~dp0$R0$\" %*$\r$\n)$\r$\n"
+  FileClose $0
+FunctionEnd
+
 Function AddInstallToPath
   !if "${INSTALLMODE}" == "perMachine"
     ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path"
     ${If} $0 == ""
-      WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$INSTDIR"
+      WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$InstallShimDir"
     ${Else}
-      WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$0;$INSTDIR"
+      WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$0;$InstallShimDir"
     ${EndIf}
   !else if "${INSTALLMODE}" == "currentUser"
     ReadRegStr $0 HKCU "Environment" "Path"
     ${If} $0 == ""
-      WriteRegExpandStr HKCU "Environment" "Path" "$INSTDIR"
+      WriteRegExpandStr HKCU "Environment" "Path" "$InstallShimDir"
     ${Else}
-      WriteRegExpandStr HKCU "Environment" "Path" "$0;$INSTDIR"
+      WriteRegExpandStr HKCU "Environment" "Path" "$0;$InstallShimDir"
     ${EndIf}
   !else
     ${If} $MultiUser.InstallMode == "AllUsers"
       ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path"
       ${If} $0 == ""
-        WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$INSTDIR"
+        WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$InstallShimDir"
       ${Else}
-        WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$0;$INSTDIR"
+        WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$0;$InstallShimDir"
       ${EndIf}
     ${Else}
       ReadRegStr $0 HKCU "Environment" "Path"
       ${If} $0 == ""
-        WriteRegExpandStr HKCU "Environment" "Path" "$INSTDIR"
+        WriteRegExpandStr HKCU "Environment" "Path" "$InstallShimDir"
       ${Else}
-        WriteRegExpandStr HKCU "Environment" "Path" "$0;$INSTDIR"
+        WriteRegExpandStr HKCU "Environment" "Path" "$0;$InstallShimDir"
       ${EndIf}
     ${EndIf}
   !endif
@@ -947,6 +988,11 @@ Section Install
   !insertmacro CheckIfAppIsRunning
   !insertmacro CheckIfServerIsRunning
 
+  ; Remove previous resource trees (the release archive ships lowercase names,
+  ; installed Windows layouts use UpperCamelCase).
+  RMDir /r "$INSTDIR\Site"
+  RMDir /r "$INSTDIR\Tools"
+
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
@@ -965,8 +1011,16 @@ Section Install
     File /a "/oname={{this}}" "{{@key}}"
   {{/each}}
 
+  ${If} ${FileExists} "$INSTDIR\site\*.*"
+    Rename "$INSTDIR\site" "$INSTDIR\Site"
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\tools\*.*"
+    Rename "$INSTDIR\tools" "$INSTDIR\Tools"
+  ${EndIf}
+
   ; Write launcher.toml only after the user has confirmed the installation
   Call WriteLauncherConfig
+  Call WriteShims
   ${If} $InstallAddPath == "1"
     Call AddInstallToPath
   ${EndIf}
@@ -1057,9 +1111,25 @@ Function un.onInit
   !insertmacro MUI_UNGETLANGUAGE
 FunctionEnd
 
+Function un.RemoveShimFromPath
+  StrCpy $0 ""
+  ${If} $INSTDIR == "$LOCALAPPDATA\Programs\Wepics\Server"
+    StrCpy $0 "$LOCALAPPDATA\Programs\Wepics\Shims"
+  ${ElseIf} $INSTDIR == "$PROGRAMFILES64\Wepics\Server"
+    StrCpy $0 "$PROGRAMFILES64\Wepics\Shims"
+  ${Else}
+    StrCpy $0 "$INSTDIR\shims"
+  ${EndIf}
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_REMOVE_PATH", t "$0")'
+  nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$env:WEPICS_REMOVE_PATH; foreach ($$s in @("User","Machine")) { $$p=[Environment]::GetEnvironmentVariable("Path",$$s); if ($$p) { $$n=((($$p -split ";") | Where-Object { $$_ -and $$_.TrimEnd("\\") -ne $$d.TrimEnd("\\") }) -join ";"); [Environment]::SetEnvironmentVariable("Path",$$n,$$s) } }"'
+  Pop $0
+  Pop $1
+FunctionEnd
+
 Section Uninstall
   !insertmacro CheckIfAppIsRunning
   !insertmacro CheckIfServerIsRunning
+  Call un.RemoveShimFromPath
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
@@ -1090,11 +1160,21 @@ Section Uninstall
     !endif
   {{/each}}
 
-  ; Delete launcher config and uninstaller
+  ; Delete launcher config, shims and uninstaller
   Delete "$INSTDIR\launcher.toml"
   Delete "$INSTDIR\wepics.cmd"
   Delete "$INSTDIR\wepics.sh"
+  Delete "$INSTDIR\wepics-launcher.cmd"
+  Delete "$INSTDIR\wepics-launcher.exe"
   Delete "$INSTDIR\uninstall.exe"
+  RMDir /r "$INSTDIR\Site"
+  RMDir /r "$INSTDIR\Tools"
+  RMDir /r "$INSTDIR\public"
+  RMDir /r "$INSTDIR\site"
+  RMDir /r "$INSTDIR\tools"
+  RMDir /r "$INSTDIR\Shims"
+  RMDir /r "$INSTDIR\shims"
+  RMDir /r "$INSTDIR\data\config"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Wepics"
   DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "Wepics"
   nsExec::ExecToStack 'schtasks /Delete /TN "Wepics Server" /F'
@@ -1109,6 +1189,7 @@ Section Uninstall
   ; Remove start menu shortcut
   !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
   Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+  Delete "$SMPROGRAMS\$AppStartMenuFolder\Wepics.lnk"
   RMDir "$SMPROGRAMS\$AppStartMenuFolder"
 
   ; Remove desktop shortcuts
@@ -1148,12 +1229,12 @@ Function RestorePreviousInstallLocation
     !if "${INSTALLMODE}" == "perMachine"
       StrCpy $INSTDIR "$PROGRAMFILES64\Wepics\Server"
     !else if "${INSTALLMODE}" == "currentUser"
-      StrCpy $INSTDIR "$LOCALAPPDATA\Wepics\Server"
+      StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Wepics\Server"
     !else
       ${If} $MultiUser.InstallMode == "AllUsers"
         StrCpy $INSTDIR "$PROGRAMFILES64\Wepics\Server"
       ${Else}
-        StrCpy $INSTDIR "$LOCALAPPDATA\Wepics\Server"
+        StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Wepics\Server"
       ${EndIf}
     !endif
   ${EndIf}
@@ -1172,4 +1253,6 @@ Function CreateStartMenuShortcut
   CreateDirectory "$SMPROGRAMS\$AppStartMenuFolder"
   CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
   ApplicationID::Set "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "${IDENTIFIER}"
+  CreateShortcut "$SMPROGRAMS\$AppStartMenuFolder\Wepics.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ApplicationID::Set "$SMPROGRAMS\$AppStartMenuFolder\Wepics.lnk" "${IDENTIFIER}"
 FunctionEnd

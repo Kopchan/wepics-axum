@@ -104,7 +104,7 @@ jobs:
           fi
 
           # Documentation and release housekeeping do not need the Rust suite.
-          paths=(src tests migrations public wepics-launcher .github/workflows Cargo.toml Cargo.lock build.rs scripts justfile .cargo)
+          paths=(src tests migrations site wepics-paths wepics-launcher .github/workflows Cargo.toml Cargo.lock build.rs scripts justfile .cargo)
           if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "${paths[@]}"; then
             echo "code=false" >> "$GITHUB_OUTPUT"
           else
@@ -285,10 +285,16 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item "target/release/wepics-server.exe" $dir
-          Copy-Item "target/release/wepics.exe" $dir
-          Copy-Item "target/release/wepics-get.exe" $dir
-          Copy-Item -Recurse "public" "$dir/public"
+          Copy-Item "target/release/wepics-launcher.exe" $dir
+          Copy-Item -Recurse "site" "$dir/site"
           Copy-Item -Recurse "runtime/tools" "$dir/tools"
+
+          $shims = Join-Path $dir "shims"
+          New-Item -ItemType Directory -Force -Path $shims | Out-Null
+          $launcherShim = "@echo off`r`n`"%~dp0..\wepics-launcher.exe`" %*`r`n"
+          Set-Content -LiteralPath (Join-Path $shims "wepics-launcher.cmd") -Value $launcherShim -NoNewline -Encoding ascii
+          $aliasShim = "@echo off`r`nsetlocal`r`nset `"APP=%~dp0..\App\wepics.exe`"`r`nif exist `"%APP%`" (`r`n  `"%APP%`" %*`r`n) else (`r`n  `"%~dp0..\wepics-launcher.exe`" %*`r`n)`r`n"
+          Set-Content -LiteralPath (Join-Path $shims "wepics.cmd") -Value $aliasShim -NoNewline -Encoding ascii
 
           Compress-Archive -Path "$dir/*" -DestinationPath "dist/$name.zip" -Force
           Copy-Item "target/release/wepics-get.exe" "dist/wepics-get_windows_${{ matrix.arch }}.exe" -Force
@@ -304,7 +310,7 @@ jobs:
           Get-ChildItem "target/release" -File |
             Where-Object { $_.Name -like "*.msi" } |
             ForEach-Object {
-              $new = $_.Name -replace '^wepics-server_([0-9.]+)_', 'wepics-server_$1_windows_'
+              $new = $_.Name -replace '^(wepics-server|wepics-launcher|wepics)_([0-9.]+)_', 'wepics-server_$2_windows_'
               Copy-Item $_.FullName "dist/$new" -Force
             }
 
@@ -318,11 +324,12 @@ jobs:
 
           mkdir -p "dist/${name}"
           cp "target/release/wepics-server" "dist/${name}/"
-          cp "target/release/wepics" "dist/${name}/"
-          cp "target/release/wepics-get" "dist/${name}/"
-          chmod +x "dist/${name}/wepics" "dist/${name}/wepics-get"
-          cp -a "public" "dist/${name}/public"
+          cp "target/release/wepics-launcher" "dist/${name}/"
+          chmod +x "dist/${name}/wepics-launcher"
+          cp -a "site" "dist/${name}/site"
           cp -a "runtime/tools" "dist/${name}/tools"
+          mkdir -p "dist/${name}/shims"
+          ( cd "dist/${name}/shims" && ln -s "../wepics-launcher" "wepics" && ln -s "../wepics-server" "wepics-server" )
 
           ( cd dist && tar -czf "${name}.tar.gz" "${name}" )
           cp "target/release/wepics-get" "dist/wepics-get_${{ matrix.platform }}_${{ matrix.arch }}"

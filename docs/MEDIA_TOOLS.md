@@ -4,7 +4,7 @@ The server ships everything it needs beside the executable:
 
 ```
 wepics-server[.exe]
-public/
+site/                  (legacy fallback: public/)
 tools/
   ffmpeg/
     ffmpeg[.exe]
@@ -57,7 +57,7 @@ that directory contains a libvips library, and otherwise leaves the system
 installation untouched. At runtime the server also prefers `tools/` and falls
 back to the system tools, resolving `ffmpeg`/`ffprobe` in this order:
 
-1. `TOOLS_FFMPEG` / `TOOLS_FFPROBE` (`[tools]` in `config.toml`, or
+1. `TOOLS_FFMPEG` / `TOOLS_FFPROBE` (`[tools]` in `server.toml`, or
    `--tools-ffmpeg` / `--tools-ffprobe`), when set.
 2. Next to the executable (`tools/ffmpeg/ffmpeg[.exe]`, `ffmpeg[.exe]`,
    `ffmpeg/ffmpeg[.exe]`, `bin/ffmpeg[.exe]`).

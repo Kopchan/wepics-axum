@@ -146,7 +146,9 @@ impl Env {
     }
 
     pub fn non_empty(&self, key: &str) -> Option<&str> {
-        self.get(key).map(str::trim).filter(|value| !value.is_empty())
+        self.get(key)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     }
 
     pub fn path(&self, key: &str) -> Option<PathBuf> {
@@ -278,16 +280,8 @@ pub fn portable_paths(root: &Path, host: HostOs) -> AppPaths {
         portable_root: Some(root.clone()),
         install_root: root.clone(),
         server_bin_dir: root.clone(),
-        server_binary: join(
-            host,
-            &root,
-            &[&format!("{SERVER_BINARY_STEM}{suffix}")],
-        ),
-        launcher_binary: join(
-            host,
-            &root,
-            &[&format!("{LAUNCHER_BINARY_STEM}{suffix}")],
-        ),
+        server_binary: join(host, &root, &[&format!("{SERVER_BINARY_STEM}{suffix}")]),
+        launcher_binary: join(host, &root, &[&format!("{LAUNCHER_BINARY_STEM}{suffix}")]),
         tools_dir: join(host, &root, &["tools"]),
         default_site_dir: site_dir,
         config_dir: config_dir.clone(),
@@ -324,7 +318,11 @@ pub fn installed_paths_with_backend(
         Backend::Portable => {
             let root = env
                 .path("WEPICS_PORTABLE_ROOT")
-                .or_else(|| std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)))
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                })
                 .unwrap_or_else(|| PathBuf::from("."));
             return portable_paths(&root, host);
         }
@@ -354,12 +352,7 @@ pub fn resolve_paths(exe_path: &Path, env: &Env) -> AppPaths {
 ///
 /// All-in-one markers beside the executable take precedence over OS config
 /// locations, exactly like the config discovery order.
-pub fn resolve_paths_for(
-    host: HostOs,
-    scope: Scope,
-    exe_path: &Path,
-    env: &Env,
-) -> AppPaths {
+pub fn resolve_paths_for(host: HostOs, scope: Scope, exe_path: &Path, env: &Env) -> AppPaths {
     let installed = installed_paths(host, scope, env);
     let exe_dir = exe_path
         .parent()
@@ -441,11 +434,7 @@ fn windows_paths(scope: Scope, env: &Env) -> AppPaths {
         Scope::User => (
             join(host, &local_app_data, &["Programs", APP_NAME]),
             join(host, &local_app_data, &[APP_NAME, SERVER_NAME]),
-            join(
-                host,
-                &roaming_app_data,
-                &[APP_NAME, SERVER_NAME, "Configs"],
-            ),
+            join(host, &roaming_app_data, &[APP_NAME, SERVER_NAME, "Configs"]),
             join(host, &local_app_data, &["Programs", APP_NAME, "Shims"]),
         ),
         Scope::System => (
@@ -463,48 +452,24 @@ fn windows_paths(scope: Scope, env: &Env) -> AppPaths {
         Scope::User => join(
             host,
             &roaming_app_data,
-            &[
-                "Microsoft",
-                "Windows",
-                "Start Menu",
-                "Programs",
-                APP_NAME,
-            ],
+            &["Microsoft", "Windows", "Start Menu", "Programs", APP_NAME],
         ),
         Scope::System => join(
             host,
             &program_data,
-            &[
-                "Microsoft",
-                "Windows",
-                "Start Menu",
-                "Programs",
-                APP_NAME,
-            ],
+            &["Microsoft", "Windows", "Start Menu", "Programs", APP_NAME],
         ),
     };
     let autostart_dir = match scope {
         Scope::User => join(
             host,
             &roaming_app_data,
-            &[
-                "Microsoft",
-                "Windows",
-                "Start Menu",
-                "Programs",
-                "Startup",
-            ],
+            &["Microsoft", "Windows", "Start Menu", "Programs", "Startup"],
         ),
         Scope::System => join(
             host,
             &program_data,
-            &[
-                "Microsoft",
-                "Windows",
-                "Start Menu",
-                "Programs",
-                "Startup",
-            ],
+            &["Microsoft", "Windows", "Start Menu", "Programs", "Startup"],
         ),
     };
     let uninstall_registration = Some(format!(
@@ -561,13 +526,7 @@ fn linux_paths(scope: Scope, env: &Env) -> AppPaths {
             let config_home = xdg_dir(host, env, "XDG_CONFIG_HOME", &home, &[".config"]);
             let data_home = xdg_dir(host, env, "XDG_DATA_HOME", &home, &[".local", "share"]);
             let cache_home = xdg_dir(host, env, "XDG_CACHE_HOME", &home, &[".cache"]);
-            let state_home = xdg_dir(
-                host,
-                env,
-                "XDG_STATE_HOME",
-                &home,
-                &[".local", "state"],
-            );
+            let state_home = xdg_dir(host, env, "XDG_STATE_HOME", &home, &[".local", "state"]);
             let bin_home = env
                 .path("XDG_BIN_HOME")
                 .filter(|path| unix_absolute(path))
@@ -700,9 +659,8 @@ fn macos_paths(scope: Scope, env: &Env) -> AppPaths {
             let config_dir = join(host, &support, &["Configs"]);
             let database_dir = join(host, &support, &["Database"]);
             paths.install_root = PathBuf::from("/Applications");
-            paths.default_site_dir = PathBuf::from(
-                "/Applications/Wepics Server.app/Contents/Resources/Site",
-            );
+            paths.default_site_dir =
+                PathBuf::from("/Applications/Wepics Server.app/Contents/Resources/Site");
             paths.tools_dir =
                 PathBuf::from("/Applications/Wepics Server.app/Contents/Helpers/Tools");
             paths.data_dir = support.clone();
@@ -881,7 +839,7 @@ fn snap_paths(scope: Scope, env: &Env) -> AppPaths {
 fn detect_portable(
     host: HostOs,
     _scope: Scope,
-    env: &Env,
+    _env: &Env,
     exe_dir: &Path,
     exe_path: &Path,
     installed: &AppPaths,
@@ -894,45 +852,26 @@ fn detect_portable(
     let marker_candidates = [
         join(host, exe_dir, &["data", CONFIG_DIR, LAUNCHER_CONFIG_FILE]),
         join(host, exe_dir, &["data", CONFIG_DIR, SERVER_CONFIG_FILE]),
-        join(host, exe_dir, &["data", CONFIG_DIR, LEGACY_SERVER_CONFIG_FILE]),
+        join(
+            host,
+            exe_dir,
+            &["data", CONFIG_DIR, LEGACY_SERVER_CONFIG_FILE],
+        ),
         join(host, exe_dir, &[LAUNCHER_CONFIG_FILE]),
     ];
     if marker_candidates.iter().any(|path| path.is_file()) {
         return true;
     }
 
-    // An installed layout that already has an OS config is not portable even
-    // if its resources use similar folder names.
-    let os_config_exists = installed.launcher_config.is_file()
-        || installed.server_config.is_file()
-        || installed
-            .server_config
-            .parent()
-            .map(|dir| dir.join(LEGACY_SERVER_CONFIG_FILE).is_file())
-            .unwrap_or(false);
-    if os_config_exists && env.non_empty("WEPICS_PORTABLE").is_none() {
-        return false;
-    }
-
     let suffix = host.exe_suffix();
-    let has_server = join(
-        host,
-        exe_dir,
-        &[&format!("{SERVER_BINARY_STEM}{suffix}")],
-    )
-    .is_file()
-        || join(
-            host,
-            exe_dir,
-            &[&format!("{LAUNCHER_BINARY_STEM}{suffix}")],
-        )
-    .is_file()
+    let has_server = join(host, exe_dir, &[&format!("{SERVER_BINARY_STEM}{suffix}")]).is_file()
+        || join(host, exe_dir, &[&format!("{LAUNCHER_BINARY_STEM}{suffix}")]).is_file()
         || join(
             host,
             exe_dir,
             &[&format!("{LEGACY_LAUNCHER_BINARY_STEM}{suffix}")],
         )
-    .is_file()
+        .is_file()
         || exe_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -964,13 +903,7 @@ fn is_macos_bundle_exe(host: HostOs, exe_dir: &Path) -> bool {
     macos_bundle_exe(host, exe_dir)
 }
 
-fn xdg_dir(
-    host: HostOs,
-    env: &Env,
-    variable: &str,
-    home: &Path,
-    fallback: &[&str],
-) -> PathBuf {
+fn xdg_dir(host: HostOs, env: &Env, variable: &str, home: &Path, fallback: &[&str]) -> PathBuf {
     if let Some(value) = env.path(variable)
         && unix_absolute(&value)
     {
@@ -988,7 +921,7 @@ fn unix_absolute(path: &Path) -> bool {
 fn join(host: HostOs, base: &Path, parts: &[&str]) -> PathBuf {
     let mut value = base.to_string_lossy().into_owned();
     for part in parts {
-        if !value.ends_with(['/', '\\']) {
+        if !value.is_empty() && !value.ends_with(['/', '\\']) {
             value.push(host.separator());
         }
         let trimmed = part.trim_start_matches(['/', '\\']);
@@ -1022,7 +955,10 @@ pub fn discover_launcher_config(paths: &AppPaths, env: &Env) -> (Option<PathBuf>
     }
     if paths.portable {
         if paths.launcher_config.is_file() {
-            return (Some(paths.launcher_config.clone()), paths.launcher_config.clone());
+            return (
+                Some(paths.launcher_config.clone()),
+                paths.launcher_config.clone(),
+            );
         }
         if let Some(legacy) = paths.legacy_launcher_config()
             && legacy.is_file()
@@ -1030,13 +966,6 @@ pub fn discover_launcher_config(paths: &AppPaths, env: &Env) -> (Option<PathBuf>
             return (Some(legacy.clone()), legacy);
         }
         return (None, paths.launcher_config.clone());
-    }
-    if paths.server_config.parent().is_some_and(|dir| {
-        dir.join(LEGACY_SERVER_CONFIG_FILE).is_file()
-    }) && !paths.launcher_config.is_file()
-    {
-        // Still keep the launcher target in the new config location; only the
-        // server has a legacy config.toml fallback.
     }
     let read = paths
         .launcher_config
@@ -1055,7 +984,10 @@ pub fn discover_launcher_config(paths: &AppPaths, env: &Env) -> (Option<PathBuf>
 pub fn discover_server_config(paths: &AppPaths) -> (Option<PathBuf>, PathBuf) {
     if paths.portable {
         if paths.server_config.is_file() {
-            return (Some(paths.server_config.clone()), paths.server_config.clone());
+            return (
+                Some(paths.server_config.clone()),
+                paths.server_config.clone(),
+            );
         }
         if let Some(legacy) = paths.legacy_server_config()
             && legacy.is_file()
@@ -1065,7 +997,10 @@ pub fn discover_server_config(paths: &AppPaths) -> (Option<PathBuf>, PathBuf) {
         return (None, paths.server_config.clone());
     }
     if paths.server_config.is_file() {
-        return (Some(paths.server_config.clone()), paths.server_config.clone());
+        return (
+            Some(paths.server_config.clone()),
+            paths.server_config.clone(),
+        );
     }
     if let Some(dir) = paths.server_config.parent() {
         let legacy = dir.join(LEGACY_SERVER_CONFIG_FILE);
@@ -1126,8 +1061,14 @@ mod tests {
             ("ProgramData", r"C:\ProgramData"),
         ]);
         let p = installed_paths(HostOs::Windows, Scope::System, &e);
-        assert_eq!(p.server_bin_dir, PathBuf::from(r"C:\Program Files\Wepics\Server"));
-        assert_eq!(p.config_dir, PathBuf::from(r"C:\ProgramData\Wepics\Server\Configs"));
+        assert_eq!(
+            p.server_bin_dir,
+            PathBuf::from(r"C:\Program Files\Wepics\Server")
+        );
+        assert_eq!(
+            p.config_dir,
+            PathBuf::from(r"C:\ProgramData\Wepics\Server\Configs")
+        );
         assert_eq!(p.data_dir, PathBuf::from(r"C:\ProgramData\Wepics\Server"));
         assert_eq!(p.shim_dir, PathBuf::from(r"C:\Program Files\Wepics\Shims"));
         assert!(p.uninstall_registration.unwrap().starts_with("HKLM\\"));
@@ -1146,9 +1087,18 @@ mod tests {
         ]);
         let p = installed_paths(HostOs::Linux, Scope::User, &e);
         assert_eq!(p.backend, Backend::Xdg);
-        assert_eq!(p.install_root, PathBuf::from("/home/alice/.local/opt/wepics"));
-        assert_eq!(p.server_bin_dir, PathBuf::from("/home/alice/.local/opt/wepics/server"));
-        assert_eq!(p.default_site_dir, PathBuf::from("/home/alice/.local/opt/wepics/server/site"));
+        assert_eq!(
+            p.install_root,
+            PathBuf::from("/home/alice/.local/opt/wepics")
+        );
+        assert_eq!(
+            p.server_bin_dir,
+            PathBuf::from("/home/alice/.local/opt/wepics/server")
+        );
+        assert_eq!(
+            p.default_site_dir,
+            PathBuf::from("/home/alice/.local/opt/wepics/server/site")
+        );
         assert_eq!(p.config_dir, PathBuf::from("/tmp/cfg/wepics/server"));
         assert_eq!(p.data_dir, PathBuf::from("/tmp/data/wepics/server"));
         assert_eq!(p.media_dir, PathBuf::from("/tmp/data/wepics/server/media"));
@@ -1170,11 +1120,26 @@ mod tests {
             ("XDG_BIN_HOME", "relative/bin"),
         ]);
         let p = installed_paths(HostOs::Linux, Scope::User, &e);
-        assert_eq!(p.config_dir, PathBuf::from("/home/alice/.config/wepics/server"));
-        assert_eq!(p.data_dir, PathBuf::from("/home/alice/.local/share/wepics/server"));
-        assert_eq!(p.cache_dir, PathBuf::from("/home/alice/.cache/wepics/server"));
-        assert_eq!(p.logs_dir, PathBuf::from("/home/alice/.local/state/wepics/server/logs"));
-        assert_eq!(p.runtime_dir, PathBuf::from("/home/alice/.local/state/wepics/run/server"));
+        assert_eq!(
+            p.config_dir,
+            PathBuf::from("/home/alice/.config/wepics/server")
+        );
+        assert_eq!(
+            p.data_dir,
+            PathBuf::from("/home/alice/.local/share/wepics/server")
+        );
+        assert_eq!(
+            p.cache_dir,
+            PathBuf::from("/home/alice/.cache/wepics/server")
+        );
+        assert_eq!(
+            p.logs_dir,
+            PathBuf::from("/home/alice/.local/state/wepics/server/logs")
+        );
+        assert_eq!(
+            p.runtime_dir,
+            PathBuf::from("/home/alice/.local/state/wepics/run/server")
+        );
         assert_eq!(p.shim_dir, PathBuf::from("/home/alice/.local/bin"));
     }
 
@@ -1195,7 +1160,10 @@ mod tests {
         let e = env(&[("HOME", "/Users/alice"), ("TMPDIR", "/var/folders/aa/T/")]);
         let p = installed_paths(HostOs::MacOs, Scope::User, &e);
         assert_eq!(p.backend, Backend::MacLibrary);
-        assert_eq!(p.install_root, PathBuf::from("/Users/alice/Applications/Wepics Server.app"));
+        assert_eq!(
+            p.install_root,
+            PathBuf::from("/Users/alice/Applications/Wepics Server.app")
+        );
         assert_eq!(
             p.server_bin_dir,
             PathBuf::from("/Users/alice/Applications/Wepics Server.app/Contents/MacOS")
@@ -1220,18 +1188,27 @@ mod tests {
             p.logs_dir,
             PathBuf::from("/Users/alice/Library/Logs/Wepics/Server")
         );
-        assert_eq!(p.runtime_dir, PathBuf::from("/var/folders/aa/T/WepicsServer"));
+        assert_eq!(
+            p.runtime_dir,
+            PathBuf::from("/var/folders/aa/T/WepicsServer")
+        );
     }
 
     #[test]
     fn macos_system_layout() {
         let p = installed_paths(HostOs::MacOs, Scope::System, &env(&[]));
-        assert_eq!(p.server_bin_dir, PathBuf::from("/Applications/Wepics Server.app/Contents/MacOS"));
+        assert_eq!(
+            p.server_bin_dir,
+            PathBuf::from("/Applications/Wepics Server.app/Contents/MacOS")
+        );
         assert_eq!(
             p.default_site_dir,
             PathBuf::from("/Applications/Wepics Server.app/Contents/Resources/Site")
         );
-        assert_eq!(p.config_dir, PathBuf::from("/Library/Application Support/Wepics/Server/Configs"));
+        assert_eq!(
+            p.config_dir,
+            PathBuf::from("/Library/Application Support/Wepics/Server/Configs")
+        );
         assert_eq!(p.cache_dir, PathBuf::from("/Library/Caches/Wepics/Server"));
         assert_eq!(p.logs_dir, PathBuf::from("/Library/Logs/Wepics/Server"));
         assert_eq!(p.runtime_dir, PathBuf::from("/private/var/run/wepics"));
@@ -1243,8 +1220,19 @@ mod tests {
         for host in [HostOs::Windows, HostOs::Linux, HostOs::MacOs] {
             let p = portable_paths(dir.path(), host);
             assert!(p.portable);
-            assert!(p.server_binary.ends_with("wepics-server.exe".to_string().trim_end_matches(".exe").to_string() + host.exe_suffix()));
-            assert!(p.launcher_binary.ends_with(format!("wepics-launcher{}", host.exe_suffix())));
+            assert!(
+                p.server_binary.ends_with(
+                    "wepics-server.exe"
+                        .to_string()
+                        .trim_end_matches(".exe")
+                        .to_string()
+                        + host.exe_suffix()
+                )
+            );
+            assert!(
+                p.launcher_binary
+                    .ends_with(format!("wepics-launcher{}", host.exe_suffix()))
+            );
             assert!(p.config_dir.ends_with("data/config"));
             assert!(p.server_config.ends_with("data/config/server.toml"));
             assert!(p.shim_dir.ends_with("shims"));
@@ -1281,7 +1269,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe_dir = dir.path().join("wepics");
         fs::create_dir_all(exe_dir.join("data").join("config")).unwrap();
-        fs::write(exe_dir.join("data").join("config").join("launcher.toml"), "").unwrap();
+        fs::write(
+            exe_dir.join("data").join("config").join("launcher.toml"),
+            "",
+        )
+        .unwrap();
         let exe = exe_dir.join("wepics-server");
         let e = env(&[("HOME", "/home/alice")]);
         let p = resolve_paths_for(HostOs::Linux, Scope::User, &exe, &e);
@@ -1298,7 +1290,10 @@ mod tests {
         let e = env(&[("HOME", "/home/alice")]);
         let p = resolve_paths_for(HostOs::Linux, Scope::User, &exe, &e);
         assert!(!p.portable);
-        assert_eq!(p.data_dir, PathBuf::from("/home/alice/.local/share/wepics/server"));
+        assert_eq!(
+            p.data_dir,
+            PathBuf::from("/home/alice/.local/share/wepics/server")
+        );
     }
 
     #[test]
@@ -1345,10 +1340,14 @@ mod tests {
             ("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"),
             ("APPDATA", r"C:\Users\alice\AppData\Roaming"),
         ]);
-        let flatpak = installed_paths_with_backend(HostOs::Linux, Scope::User, &e, Backend::Flatpak);
+        let flatpak =
+            installed_paths_with_backend(HostOs::Linux, Scope::User, &e, Backend::Flatpak);
         assert_eq!(flatpak.backend, Backend::Flatpak);
         assert!(flatpak.backend.is_sandboxed());
-        assert_eq!(flatpak.data_dir, PathBuf::from("/home/alice/.local/share/wepics/server"));
+        assert_eq!(
+            flatpak.data_dir,
+            PathBuf::from("/home/alice/.local/share/wepics/server")
+        );
 
         let snap = installed_paths_with_backend(HostOs::Linux, Scope::User, &e, Backend::Snap);
         assert_eq!(snap.backend, Backend::Snap);
@@ -1357,8 +1356,12 @@ mod tests {
             PathBuf::from("/home/alice/snap/wepics/common/data")
         );
 
-        let msix = installed_paths_with_backend(HostOs::Windows, Scope::User, &e, Backend::MsixAppx);
+        let msix =
+            installed_paths_with_backend(HostOs::Windows, Scope::User, &e, Backend::MsixAppx);
         assert_eq!(msix.backend, Backend::MsixAppx);
-        assert!(msix.data_dir.to_string_lossy().ends_with("Wepics/Server") || msix.data_dir.to_string_lossy().ends_with(r"Wepics\Server"));
+        assert!(
+            msix.data_dir.to_string_lossy().ends_with("Wepics/Server")
+                || msix.data_dir.to_string_lossy().ends_with(r"Wepics\Server")
+        );
     }
 }

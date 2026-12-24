@@ -622,8 +622,8 @@ impl Report<'_> {
 
         lines.push(path_line(
             palette,
-            "Public",
-            &display_path(&cfg.path.public),
+            "Site",
+            &display_path(&cfg.path.site),
             None,
         ));
         lines.push(path_line(
@@ -665,7 +665,7 @@ impl Report<'_> {
         lines.push(path_line(
             palette,
             "Static",
-            &display_path(&cfg.compressed_public_dir()),
+            &display_path(&cfg.compressed_site_dir()),
             Some(static_note),
         ));
         lines.push(path_line(
@@ -974,7 +974,7 @@ mod tests {
             "Thumbnail:",
             "Transcode:",
             "Tools:",
-            "Public:",
+            "Site:",
             "Data:",
             "Config:",
             "TLS:",

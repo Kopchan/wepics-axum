@@ -119,6 +119,27 @@ fn run(has_console: bool) -> Result<()> {
             println!("Restart the server to apply the new locations.");
             Ok(())
         }
+        CliCommand::Uninstall { purge, yes } => {
+            let layout = Layout::new(&cfg);
+            let prompt = if purge {
+                format!(
+                    "Uninstall Wepics Server and remove data in {}?",
+                    wepics_launcher::tui::display_path(&layout.data_dir)
+                )
+            } else {
+                format!(
+                    "Uninstall Wepics Server from {}? Data and media are kept.",
+                    wepics_launcher::tui::display_path(&layout.install_dir)
+                )
+            };
+            if !yes && ui::interactive() && !ui::confirm(&prompt, false) {
+                println!("Cancelled. Nothing was changed.");
+                return Ok(());
+            }
+            install::uninstall(&cfg, &layout, purge)?;
+            println!("Wepics Server was uninstalled.");
+            Ok(())
+        }
         CliCommand::TrustCert { system } => {
             let layout = Layout::new(&cfg);
             let cert = cert::trust_certificate(&layout, system)?;
@@ -202,12 +223,26 @@ fn run_server_cli(cfg: &LauncherConfig, layout: &Layout, args: &[String]) -> Res
     let admin_create = args.first().map(String::as_str) == Some("admin")
         && args.get(1).map(String::as_str) == Some("create");
     let regular = args.first().map(String::as_str) != Some("admin");
+    let has_path_config = args
+        .iter()
+        .any(|arg| arg == "--path-config" || arg.starts_with("--path-config="))
+        || std::env::var_os("PATH_CONFIG").is_some();
+    if (admin_create || regular) && !has_path_config {
+        command.arg("--path-config").arg(layout.server_config());
+    }
     let has_path_data = args
         .iter()
         .any(|arg| arg == "--path-data" || arg.starts_with("--path-data="))
         || std::env::var_os("PATH_DATA").is_some();
     if (admin_create || regular) && !has_path_data {
         command.arg("--path-data").arg(&layout.data_dir);
+    }
+    if admin_create
+        && !args
+            .iter()
+            .any(|arg| arg == "--path-runtime" || arg.starts_with("--path-runtime="))
+    {
+        command.arg("--path-runtime").arg(&layout.runtime_dir);
     }
 
     status(command, "wepics-server")

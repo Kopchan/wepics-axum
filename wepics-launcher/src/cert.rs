@@ -10,11 +10,11 @@ use crate::config::Layout;
 use crate::platform;
 
 pub fn certificate_path(layout: &Layout) -> PathBuf {
-    layout.data_dir.join("cert").join("cert.pem")
+    layout.certificate_dir.join("cert.pem")
 }
 
 pub fn key_path(layout: &Layout) -> PathBuf {
-    layout.data_dir.join("cert").join("key.pem")
+    layout.certificate_dir.join("key.pem")
 }
 
 /// Generate the same localhost certificate the server would generate on first

@@ -131,21 +131,42 @@ fn start_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
         let mut command = Command::new(&layout.server_binary);
         command
             .current_dir(&layout.install_dir)
-            .arg("--path-data")
-            .arg(&layout.data_dir)
-            .arg("--path-public")
-            .arg(&layout.public_dir)
             .arg("--serve-http-port")
             .arg(cfg.server.http_port.to_string())
             .arg("--serve-https-port")
             .arg(cfg.server.https_port.to_string());
-        // `config.toml` is the source of truth when it sets path.media or
-        // path.database. Only fall back to the launcher paths for older
-        // installs that have not written those keys yet.
+        // `server.toml` is the source of truth when it explicitly sets path
+        // keys. Only fall back to the launcher paths for older configs that do
+        // not define them yet.
+        if !explicit.data {
+            command.arg("--path-data").arg(&layout.data_dir);
+        }
         if !explicit.media {
             command.arg("--path-media").arg(&layout.media_dir);
         }
-        if !explicit.database && cfg.storage.database != crate::config::DatabaseLocation::Internal {
+        if !explicit.cache {
+            command.arg("--path-cache").arg(&layout.cache_dir);
+        }
+        if !explicit.site {
+            command.arg("--path-site").arg(&layout.site_dir);
+        }
+        if !explicit.site_override {
+            command
+                .arg("--path-site-override")
+                .arg(&layout.site_override_dir);
+        }
+        if !explicit.certificate {
+            command
+                .arg("--path-certificate")
+                .arg(&layout.certificate_dir);
+        }
+        if !explicit.logs {
+            command.arg("--path-logs").arg(&layout.logs_dir);
+        }
+        if !explicit.runtime {
+            command.arg("--path-runtime").arg(&layout.runtime_dir);
+        }
+        if !explicit.database {
             command.arg("--path-database").arg(&layout.database_path);
         }
 
@@ -533,7 +554,7 @@ pub fn write_compose(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let media_arg = serde_json::to_string(&media.to_string_lossy())?;
-    let cert_dir = layout.data_dir.join("cert");
+    let cert_dir = layout.certificate_dir.clone();
     let cert_arg = serde_json::to_string(&cert_dir.to_string_lossy())?;
 
     let mut environment: Vec<(String, String)> = Vec::new();
@@ -679,7 +700,7 @@ fn native_log_file(layout: &Layout) -> Option<PathBuf> {
     if layout.console_log.is_file() {
         return Some(layout.console_log.clone());
     }
-    let dir = layout.data_dir.join("logs");
+    let dir = layout.logs_dir.clone();
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(dir)
         .ok()?
         .flatten()

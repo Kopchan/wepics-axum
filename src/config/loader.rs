@@ -1,4 +1,4 @@
-//! The three configuration layers: `config.toml`, environment, command line.
+//! The three configuration layers: `server.toml`, environment, command line.
 //!
 //! Every layer is parsed into the same [`Overrides`] shape, so a key has one
 //! name everywhere. Layers are merged from lowest to highest priority and then
@@ -16,11 +16,16 @@ use serde::Deserialize;
 use super::log::{self, LogOverrides};
 use super::support::MediaSupport;
 use super::{
-    AppConfig, AuthConfig, BootstrapAdmin, CacheConfig, DEFAULT_BIND_ATTEMPTS, DEFAULT_CONFIG_FILE,
-    DEFAULT_DATA_DIR, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_PREVIEW_SIZES,
-    DEFAULT_PUBLIC_DIR, DEFAULT_STATIC_RECHECK_MS, DEFAULT_TRANSCODE_SECONDS, IndexerConfig,
-    LibraryMode, MediaConfig, MediaSourceConfig, PathConfig, PreviewConfig, ServeConfig,
-    ToolsConfig, TranscodeConfig,
+    AppConfig, AuthConfig, BootstrapAdmin, CONFIG_DIR, CacheConfig, DEFAULT_BIND_ATTEMPTS,
+    DEFAULT_CACHE_DIR, DEFAULT_CERTIFICATE_DIR, DEFAULT_CONFIG_FILE, DEFAULT_DATABASE_DIR,
+    DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_LOGS_DIR, DEFAULT_PREVIEW_SIZES,
+    DEFAULT_RUNTIME_DIR, DEFAULT_SITE_DIR, DEFAULT_SITE_OVERRIDE_DIR, DEFAULT_STATIC_RECHECK_MS,
+    DEFAULT_TRANSCODE_SECONDS, IndexerConfig, LEGACY_CONFIG_FILE, LEGACY_SITE_DIR, LibraryMode,
+    MediaConfig, MediaSourceConfig, PathConfig, PreviewConfig, ServeConfig, ToolsConfig,
+    TranscodeConfig,
+};
+use wepics_paths::{
+    AppPaths, Env, HostOs, Scope, detect_scope, installed_paths, portable_paths, resolve_paths_for,
 };
 
 /// Partial values from one layer. `None` means "not set here".
@@ -57,7 +62,12 @@ struct PathOverrides {
     data: Option<PathBuf>,
     media: Option<PathBuf>,
     cache: Option<PathBuf>,
-    public: Option<PathBuf>,
+    #[serde(alias = "public")]
+    site: Option<PathBuf>,
+    site_override: Option<PathBuf>,
+    certificate: Option<PathBuf>,
+    logs: Option<PathBuf>,
+    runtime: Option<PathBuf>,
     database: Option<PathBuf>,
     database_url: Option<String>,
 }
@@ -144,6 +154,56 @@ struct AuthOverrides {
     bootstrap_admin_nickname: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct PathDefaults {
+    data: PathBuf,
+    media: PathBuf,
+    cache: PathBuf,
+    site: PathBuf,
+    site_override: PathBuf,
+    database: PathBuf,
+    certificate: PathBuf,
+    logs: PathBuf,
+    runtime: PathBuf,
+    uppercase_dirs: bool,
+}
+
+impl PathDefaults {
+    fn from_app_paths(paths: &AppPaths) -> Self {
+        Self {
+            data: paths.data_dir.clone(),
+            media: paths.media_dir.clone(),
+            cache: paths.cache_dir.clone(),
+            site: paths.default_site_dir.clone(),
+            site_override: paths.site_override_dir.clone(),
+            database: paths.database_file.clone(),
+            certificate: paths.certificate_dir.clone(),
+            logs: paths.logs_dir.clone(),
+            runtime: paths.runtime_dir.clone(),
+            uppercase_dirs: !paths.portable
+                && matches!(paths.host, HostOs::Windows | HostOs::MacOs),
+        }
+    }
+
+    /// Relative defaults used by unit tests and standalone helpers.
+    #[cfg(test)]
+    fn relative(base: &Path) -> Self {
+        let data = resolve_path(base, PathBuf::from(super::DEFAULT_DATA_DIR));
+        Self {
+            media: data.join("media"),
+            cache: data.join(DEFAULT_CACHE_DIR),
+            site: resolve_path(base, PathBuf::from(DEFAULT_SITE_DIR)),
+            site_override: data.join(DEFAULT_SITE_OVERRIDE_DIR),
+            database: data.join(DEFAULT_DATABASE_DIR).join("wepics.db"),
+            certificate: data.join(DEFAULT_CERTIFICATE_DIR),
+            logs: data.join(DEFAULT_LOGS_DIR),
+            runtime: data.join(DEFAULT_RUNTIME_DIR),
+            data,
+            uppercase_dirs: false,
+        }
+    }
+}
+
 impl Overrides {
     /// Applies `higher` on top of `self`.
     fn overlay(&mut self, higher: Self) {
@@ -158,27 +218,70 @@ impl Overrides {
         self.log.overlay(higher.log);
     }
 
+    #[cfg(test)]
     fn resolve(self, base: &Path, config_path: PathBuf) -> Result<AppConfig, Box<dyn Error>> {
-        let data = match non_empty_path("path.data", self.path.data)? {
+        let defaults = PathDefaults::relative(base);
+        self.resolve_with_defaults(base, config_path, &defaults)
+    }
+
+    fn resolve_with_defaults(
+        self,
+        base: &Path,
+        config_path: PathBuf,
+        defaults: &PathDefaults,
+    ) -> Result<AppConfig, Box<dyn Error>> {
+        let explicit_data = non_empty_path("path.data", self.path.data)?;
+        let custom_data = explicit_data.is_some();
+        let data = match explicit_data {
             Some(path) => resolve_path(base, path),
-            None => resolve_path(base, PathBuf::from(DEFAULT_DATA_DIR)),
+            None => defaults.data.clone(),
+        };
+        let data_sub = |lower: &str, upper: &str| {
+            data.join(if defaults.uppercase_dirs {
+                upper
+            } else {
+                lower
+            })
         };
 
         let media = match non_empty_path("path.media", self.path.media)? {
             Some(path) => resolve_path(base, path),
-            None => data.join("media"),
+            None if custom_data => data_sub("media", "Media"),
+            None => defaults.media.clone(),
         };
         let cache = match non_empty_path("path.cache", self.path.cache)? {
             Some(path) => resolve_path(base, path),
-            None => data.join("cache"),
+            None if custom_data => data_sub(DEFAULT_CACHE_DIR, "Cache"),
+            None => defaults.cache.clone(),
         };
-        let public = match non_empty_path("path.public", self.path.public)? {
+        let site = match non_empty_path("path.site", self.path.site)? {
             Some(path) => resolve_path(base, path),
-            None => resolve_path(base, PathBuf::from(DEFAULT_PUBLIC_DIR)),
+            None => defaults.site.clone(),
+        };
+        let site_override = match non_empty_path("path.site_override", self.path.site_override)? {
+            Some(path) => resolve_path(base, path),
+            None if custom_data => data_sub(DEFAULT_SITE_OVERRIDE_DIR, "SiteOverride"),
+            None => defaults.site_override.clone(),
         };
         let database = match non_empty_path("path.database", self.path.database)? {
             Some(path) => resolve_path(base, path),
-            None => data.join("database").join("wepics.db"),
+            None if custom_data => data.join(DEFAULT_DATABASE_DIR).join("wepics.db"),
+            None => defaults.database.clone(),
+        };
+        let certificate = match non_empty_path("path.certificate", self.path.certificate)? {
+            Some(path) => resolve_path(base, path),
+            None if custom_data => data_sub(DEFAULT_CERTIFICATE_DIR, "Certificate"),
+            None => defaults.certificate.clone(),
+        };
+        let logs = match non_empty_path("path.logs", self.path.logs)? {
+            Some(path) => resolve_path(base, path),
+            None if custom_data => data_sub(DEFAULT_LOGS_DIR, "Logs"),
+            None => defaults.logs.clone(),
+        };
+        let runtime = match non_empty_path("path.runtime", self.path.runtime)? {
+            Some(path) => resolve_path(base, path),
+            None if custom_data => data_sub(DEFAULT_RUNTIME_DIR, "Run"),
+            None => defaults.runtime.clone(),
         };
 
         let support = MediaSupport::parse(
@@ -229,7 +332,7 @@ impl Overrides {
             .as_deref(),
         );
 
-        let log = self.log.resolve(base, &data)?;
+        let log = self.log.resolve(base, &logs)?;
         let auth = self.auth.resolve()?;
         let media_config = self.media.resolve(base)?;
 
@@ -264,13 +367,18 @@ impl Overrides {
                 data,
                 media,
                 cache,
-                public,
+                site,
+                site_override,
                 database,
                 database_url: self
                     .path
                     .database_url
                     .map(|url| url.trim().to_string())
                     .filter(|url| !url.is_empty()),
+                certificate,
+                logs,
+                runtime,
+                uppercase_dirs: defaults.uppercase_dirs,
             },
             media: media_config,
             indexer: IndexerConfig { support },
@@ -414,7 +522,11 @@ impl PathOverrides {
         overlay(&mut self.data, higher.data);
         overlay(&mut self.media, higher.media);
         overlay(&mut self.cache, higher.cache);
-        overlay(&mut self.public, higher.public);
+        overlay(&mut self.site, higher.site);
+        overlay(&mut self.site_override, higher.site_override);
+        overlay(&mut self.certificate, higher.certificate);
+        overlay(&mut self.logs, higher.logs);
+        overlay(&mut self.runtime, higher.runtime);
         overlay(&mut self.database, higher.database);
         overlay(&mut self.database_url, higher.database_url);
     }
@@ -518,19 +630,28 @@ fn overlay<T>(lower: &mut Option<T>, higher: Option<T>) {
     }
 }
 
-/// Loads `config.toml`, then the environment, then the command line.
+/// Loads `server.toml` (or legacy `config.toml`), then the environment, then
+/// the command line.
 pub(crate) fn load() -> Result<AppConfig, Box<dyn Error>> {
-    let base = base_dir();
     let cli = parse_cli()?;
     let env = env_overrides()?;
+    let process_env = Env::current();
+    let host = HostOs::current();
+    let exe = std::env::current_exe().ok();
+    let paths = runtime_paths(exe.as_deref(), &process_env, host);
+    let base = paths
+        .portable_root
+        .clone()
+        .unwrap_or_else(|| paths.server_bin_dir.clone());
 
     let data_override = cli.path.data.clone().or_else(|| env.path.data.clone());
+    let has_data_override = data_override.is_some();
     let data = match data_override {
         Some(path) if path.as_os_str().is_empty() => {
             return Err("path.data must not be empty".into());
         }
         Some(path) => resolve_path(&base, path),
-        None => resolve_path(&base, PathBuf::from(DEFAULT_DATA_DIR)),
+        None => paths.data_dir.clone(),
     };
 
     let config_override = cli.path.config.clone().or_else(|| env.path.config.clone());
@@ -539,7 +660,20 @@ pub(crate) fn load() -> Result<AppConfig, Box<dyn Error>> {
             return Err("path.config must not be empty".into());
         }
         Some(path) => resolve_path(&base, path),
-        None => data.join("config").join(DEFAULT_CONFIG_FILE),
+        None if has_data_override => {
+            let dir = data.join(CONFIG_DIR);
+            let new = dir.join(DEFAULT_CONFIG_FILE);
+            if new.is_file() {
+                new
+            } else {
+                let legacy = dir.join(LEGACY_CONFIG_FILE);
+                if legacy.is_file() { legacy } else { new }
+            }
+        }
+        None => {
+            let (read, write) = wepics_paths::discover_server_config(&paths);
+            read.unwrap_or(write)
+        }
     };
 
     ensure_config_file(&config_path)?;
@@ -548,7 +682,29 @@ pub(crate) fn load() -> Result<AppConfig, Box<dyn Error>> {
     merged.overlay(cli);
     merged.path.config = Some(config_path.clone());
 
-    merged.resolve(&base, config_path)
+    let defaults = PathDefaults::from_app_paths(&paths);
+    merged.resolve_with_defaults(&base, config_path, &defaults)
+}
+
+fn runtime_paths(exe: Option<&Path>, env: &Env, host: HostOs) -> AppPaths {
+    let paths = match exe {
+        Some(exe) => {
+            let scope = detect_scope(host, env, exe);
+            resolve_paths_for(host, scope, exe, env)
+        }
+        None => installed_paths(host, Scope::User, env),
+    };
+    if !paths.portable {
+        let exe_dir = exe.and_then(Path::parent);
+        let installed_exe = exe_dir.is_some_and(|dir| dir == paths.server_bin_dir);
+        if !installed_exe
+            && let Ok(cwd) = std::env::current_dir()
+            && (cwd.join(DEFAULT_SITE_DIR).is_dir() || cwd.join(LEGACY_SITE_DIR).is_dir())
+        {
+            return portable_paths(&cwd, host);
+        }
+    }
+    paths
 }
 
 fn ensure_config_file(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -585,7 +741,7 @@ fn read_config(path: &Path) -> Result<Overrides, Box<dyn Error>> {
         .map_err(|err| format!("invalid configuration in `{}`: {err}", path.display()).into())
 }
 
-/// Contents of a new `config.toml`.
+/// Contents of a new `server.toml`.
 fn default_config(path: &Path) -> String {
     let support = MediaSupport::default();
 
@@ -602,15 +758,21 @@ http_port = {http_port}
 https_port = {https_port}
 bind_attempts = {bind_attempts}
 # public_url = "https://gallery.example.com"
-# tls_cert = "data/cert/cert.pem"
-# tls_key = "data/cert/key.pem"
+# tls_cert = "data/certificate/cert.pem"
+# tls_key = "data/certificate/key.pem"
 
 [path]
 # This file: {config}; its location is set by --path-config / PATH_CONFIG.
-data = {data}
+# Relative paths resolve against the application root; installed layouts use
+# absolute OS defaults from the shared path resolver.
+# data = "data"
 # media = "data/media"
 # cache = "data/cache"
-public = {public}
+# site = "site"
+# site_override = "site-override"
+# certificate = "data/certificate"
+# logs = "data/logs"
+# runtime = "data/run"
 # database = "data/database/wepics.db"
 # database_url = "sqlite://data/database/wepics.db"
 
@@ -667,8 +829,6 @@ token_days = 30
 
 {log}"#,
         config = path.display(),
-        data = toml_string(DEFAULT_DATA_DIR),
-        public = toml_string(DEFAULT_PUBLIC_DIR),
         http_port = DEFAULT_HTTP_PORT,
         https_port = DEFAULT_HTTPS_PORT,
         bind_attempts = DEFAULT_BIND_ATTEMPTS,
@@ -727,7 +887,11 @@ fn admin_overrides(args: &[String], start: usize) -> Overrides {
             "--path-data" => overrides.path.data = value(),
             "--path-media" => overrides.path.media = value(),
             "--path-cache" => overrides.path.cache = value(),
-            "--path-public" => overrides.path.public = value(),
+            "--path-site" | "--path-public" => overrides.path.site = value(),
+            "--path-site-override" => overrides.path.site_override = value(),
+            "--path-certificate" => overrides.path.certificate = value(),
+            "--path-logs" => overrides.path.logs = value(),
+            "--path-runtime" => overrides.path.runtime = value(),
             "--path-database" => overrides.path.database = value(),
             "--path-database-url" => {
                 overrides.path.database_url = inline.clone().or_else(|| {
@@ -761,7 +925,11 @@ fn env_overrides() -> Result<Overrides, Box<dyn Error>> {
             data: env_path("PATH_DATA"),
             media: env_path("PATH_MEDIA"),
             cache: env_path("PATH_CACHE"),
-            public: env_path("PATH_PUBLIC"),
+            site: env_path("PATH_SITE").or_else(|| env_path("PATH_PUBLIC")),
+            site_override: env_path("PATH_SITE_OVERRIDE"),
+            certificate: env_path("PATH_CERTIFICATE"),
+            logs: env_path("PATH_LOGS"),
+            runtime: env_path("PATH_RUNTIME"),
             database: env_path("PATH_DATABASE"),
             database_url: env_string("PATH_DATABASE_URL"),
         },
@@ -812,7 +980,7 @@ fn env_overrides() -> Result<Overrides, Box<dyn Error>> {
 fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `admin create ...` is a separate command handled by `main`; the server
-    // configuration ignores it and still loads config.toml and the environment.
+    // configuration ignores it and still loads server.toml and the environment.
     let admin_start = match (
         args.first().map(String::as_str),
         args.get(1).map(String::as_str),
@@ -889,8 +1057,24 @@ fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
                 overrides.path.cache =
                     Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?))
             }
-            "--path-public" => {
-                overrides.path.public =
+            "--path-site" | "--path-public" => {
+                overrides.path.site =
+                    Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?))
+            }
+            "--path-site-override" => {
+                overrides.path.site_override =
+                    Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?))
+            }
+            "--path-certificate" => {
+                overrides.path.certificate =
+                    Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?))
+            }
+            "--path-logs" => {
+                overrides.path.logs =
+                    Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?))
+            }
+            "--path-runtime" => {
+                overrides.path.runtime =
                     Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?))
             }
             "--path-database" => {
@@ -1030,9 +1214,10 @@ Wepics Server
 Usage: wepics-server [OPTIONS]
 
 Configuration is layered (lowest to highest priority):
-  config.toml < environment < command line
+  server.toml < environment < command line
 
-The default file is data/config/config.toml and is created on first start.
+The default file is server.toml; legacy config.toml is read as a fallback.
+The file is created on first start.
 
 Options:
   --serve-host <IP>                Bind IP address (SERVE_HOST), default 0.0.0.0
@@ -1047,7 +1232,11 @@ Options:
   --path-data <PATH>               Data root (PATH_DATA), default data
   --path-media <PATH>              Media library (PATH_MEDIA)
   --path-cache <PATH>              Preview cache (PATH_CACHE)
-  --path-public <PATH>             Built frontend (PATH_PUBLIC), default public
+  --path-site <PATH>               Built frontend (PATH_SITE), default site
+  --path-site-override <PATH>      User site overrides (PATH_SITE_OVERRIDE)
+  --path-certificate <PATH>        TLS certificate dir (PATH_CERTIFICATE)
+  --path-logs <PATH>               File log directory (PATH_LOGS)
+  --path-runtime <PATH>            Runtime/PID directory (PATH_RUNTIME)
   --path-database <PATH>           SQLite file (PATH_DATABASE)
   --path-database-url <URL>        SQLite URL (PATH_DATABASE_URL)
 
@@ -1463,37 +1652,6 @@ pub(crate) fn resolve_tool(name: &str) -> PathBuf {
     }
 
     PathBuf::from(name)
-}
-
-/// Directory relative defaults hang off.
-///
-/// Returns an empty path (so joins stay relative) when the working directory
-/// already contains the frontend, which is how `cargo run` and the tests
-/// work. The installed layout instead keeps `public` beside the executable,
-/// so relative defaults are anchored there.
-fn base_dir() -> PathBuf {
-    if Path::new(DEFAULT_PUBLIC_DIR).is_dir() {
-        return PathBuf::new();
-    }
-
-    let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-    else {
-        return PathBuf::new();
-    };
-
-    if dir.join(DEFAULT_PUBLIC_DIR).is_dir() {
-        return dir;
-    }
-
-    // macOS .app: Contents/MacOS/<exe> -> Contents/Resources/public.
-    let resources = dir.join("..").join("Resources");
-    if resources.join(DEFAULT_PUBLIC_DIR).is_dir() {
-        return resources;
-    }
-
-    PathBuf::new()
 }
 
 pub(super) fn expand_tilde(path: &Path) -> PathBuf {

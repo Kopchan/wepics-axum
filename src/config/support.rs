@@ -1,6 +1,6 @@
 //! Which media formats the server accepts and what each parser can read.
 //!
-//! The lists live in the `[indexer]` section of `config.toml` and can also be
+//! The lists live in the `[indexer]` section of `server.toml` and can also be
 //! set with the corresponding environment variables:
 //!
 //! ```text

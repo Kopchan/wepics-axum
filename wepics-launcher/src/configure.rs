@@ -11,8 +11,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 
 use crate::config::{
-    DatabaseLocation, EngineMode, LauncherConfig, Layout, MediaLocation, database_path_for,
-    internal_media_dir,
+    DatabaseLocation, EngineMode, LauncherConfig, Layout, MediaLocation, internal_media_dir,
 };
 use crate::{cert, engine, library, platform, storage, tui};
 
@@ -68,11 +67,15 @@ pub fn detect_scope(cfg: &LauncherConfig) -> InstallScope {
         .install_dir
         .to_string_lossy()
         .to_ascii_lowercase();
-    if data.contains("programdata")
+    let system_install = crate::config::system_install_dir()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if (!install.is_empty() && install == system_install)
+        || data.contains("programdata")
         || data.starts_with("/var/lib/wepics")
         || data.contains("/library/application support/wepics")
         || install.contains("program files")
-        || install.starts_with("/opt/wepics")
+        || install.starts_with("/usr/libexec/wepics")
         || install.starts_with("/usr/local/lib/wepics")
     {
         InstallScope::System
@@ -178,27 +181,21 @@ fn choose_storage(
     let database_options = vec![
         format!(
             "Internal — {}",
-            tui::display_path(&database_path_for(
-                &preview.data_dir,
-                &preview.media_dir,
-                DatabaseLocation::Internal
-            ))
+            tui::display_path(
+                &preview.database_path_for(&preview.media_dir, DatabaseLocation::Internal)
+            )
         ),
         format!(
             "Inside the media folder — {}",
-            tui::display_path(&database_path_for(
-                &preview.data_dir,
-                &preview.media_dir,
-                DatabaseLocation::Inside
-            ))
+            tui::display_path(
+                &preview.database_path_for(&preview.media_dir, DatabaseLocation::Inside)
+            )
         ),
         format!(
             "Beside the media folder — {}",
-            tui::display_path(&database_path_for(
-                &preview.data_dir,
-                &preview.media_dir,
-                DatabaseLocation::Beside
-            ))
+            tui::display_path(
+                &preview.database_path_for(&preview.media_dir, DatabaseLocation::Beside)
+            )
         ),
     ];
     let database = if let Some(database) = requested.database {
@@ -254,7 +251,7 @@ pub fn prompt(
 
     let path_label = format!(
         "Add {} to {} PATH?",
-        tui::display_path(&layout.install_dir),
+        tui::display_path(&layout.shim_dir),
         match scope {
             InstallScope::User => "user",
             InstallScope::System => "system",
@@ -382,15 +379,15 @@ pub fn apply(
         library::initialize_library(cfg, &[])?;
     }
 
+    platform::install_shims(&layout, launcher)?;
+    platform::install_os_integration(&layout, launcher, scope == InstallScope::System)?;
+
     if answers.add_path {
-        match scope {
-            InstallScope::System => platform::add_to_system_path(install_dir)?,
-            InstallScope::User => platform::add_to_path(install_dir)?,
-        }
+        platform::add_shims_to_path(&layout, scope == InstallScope::System)?;
         println!(
             "{}  Added {} to PATH.",
             tui::bar(),
-            tui::display_path(&layout.install_dir)
+            tui::display_path(&layout.shim_dir)
         );
     }
 

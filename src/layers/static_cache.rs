@@ -1,7 +1,7 @@
 //! Persistent compression cache for the static frontend.
 //!
-//! Compressible files from `PATH_PUBLIC` are compressed to
-//! `PATH_CACHE/public/<mirrored path>.br|.gz`:
+//! Compressible files from `PATH_SITE` are compressed to
+//! `<cache>/site/<mirrored path>.br|.gz`:
 //!
 //! * at startup, so the first visitor does not pay for compression;
 //! * lazily, when a file changed or a new one appeared.
@@ -96,30 +96,46 @@ struct Entry {
 
 #[derive(Clone)]
 pub struct StaticCompressionCache {
-    public_dir: PathBuf,
+    site_dir: PathBuf,
+    override_dir: Option<PathBuf>,
     compressed_dir: PathBuf,
     recheck_interval: Duration,
     entries: Arc<DashMap<(PathBuf, Encoding), Entry>>,
 }
 
 impl StaticCompressionCache {
-    pub fn new(public_dir: impl Into<PathBuf>, compressed_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(site_dir: impl Into<PathBuf>, compressed_dir: impl Into<PathBuf>) -> Self {
         Self {
-            public_dir: public_dir.into(),
+            site_dir: site_dir.into(),
+            override_dir: None,
             compressed_dir: compressed_dir.into(),
             recheck_interval: DEFAULT_RECHECK_INTERVAL,
             entries: Arc::new(DashMap::new()),
         }
     }
 
+    /// Sets the `site-override/` directory checked before the default site.
+    pub fn with_override(mut self, override_dir: impl Into<PathBuf>) -> Self {
+        self.override_dir = Some(override_dir.into());
+        self
+    }
+
+    fn source_for(&self, relative: &Path) -> PathBuf {
+        if let Some(override_dir) = &self.override_dir {
+            let candidate = override_dir.join(relative);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        self.site_dir.join(relative)
+    }
+
     /// Builds the cache from the application config.
     pub fn from_config(config: &AppConfig) -> Self {
-        Self {
-            public_dir: config.path.public.clone(),
-            compressed_dir: config.compressed_public_dir(),
-            recheck_interval: config.cache.static_recheck,
-            entries: Arc::new(DashMap::new()),
-        }
+        let mut cache = Self::new(config.path.site.clone(), config.compressed_site_dir());
+        cache.recheck_interval = config.cache.static_recheck;
+        cache.override_dir = Some(config.path.site_override.clone());
+        cache
     }
 
     fn compressed_path(&self, relative: &Path, encoding: Encoding) -> PathBuf {
@@ -207,32 +223,36 @@ impl StaticCompressionCache {
 
 /// Precompresses the whole frontend, skipping files whose cached copy is still
 /// newer than the source. Returns the number of files written.
-pub async fn precompress_public(config: Arc<AppConfig>) -> std::io::Result<usize> {
-    precompress(&config.path.public, &config.compressed_public_dir()).await
+pub async fn precompress_site(config: Arc<AppConfig>) -> std::io::Result<usize> {
+    let mut written = precompress(&config.path.site, &config.compressed_site_dir()).await?;
+    if config.path.site_override.is_dir() {
+        written += precompress(&config.path.site_override, &config.compressed_site_dir()).await?;
+    }
+    Ok(written)
 }
 
-pub async fn precompress(public_dir: &Path, compressed_dir: &Path) -> std::io::Result<usize> {
-    let public_dir = public_dir.to_path_buf();
+pub async fn precompress(site_dir: &Path, compressed_dir: &Path) -> std::io::Result<usize> {
+    let site_dir = site_dir.to_path_buf();
     let compressed_dir = compressed_dir.to_path_buf();
 
-    tokio::task::spawn_blocking(move || walk_and_compress(&public_dir, &compressed_dir))
+    tokio::task::spawn_blocking(move || walk_and_compress(&site_dir, &compressed_dir))
         .await
         .map_err(std::io::Error::other)?
 }
 
-fn walk_and_compress(public_dir: &Path, compressed_dir: &Path) -> std::io::Result<usize> {
+fn walk_and_compress(site_dir: &Path, compressed_dir: &Path) -> std::io::Result<usize> {
     std::fs::create_dir_all(compressed_dir)?;
 
-    if !public_dir.is_dir() {
+    if !site_dir.is_dir() {
         tracing::info!(
             "static cache: {} is missing, nothing to precompress",
-            public_dir.display()
+            site_dir.display()
         );
         return Ok(0);
     }
 
     let mut written = 0;
-    let mut stack = vec![public_dir.to_path_buf()];
+    let mut stack = vec![site_dir.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -268,7 +288,7 @@ fn walk_and_compress(public_dir: &Path, compressed_dir: &Path) -> std::io::Resul
                 continue;
             }
 
-            let Ok(relative) = path.strip_prefix(public_dir) else {
+            let Ok(relative) = path.strip_prefix(site_dir) else {
                 continue;
             };
             if !is_compressible(relative) {
@@ -385,7 +405,7 @@ pub async fn compress_and_cache_static(
         return next.run(req).await;
     }
 
-    let source = cache.public_dir.join(&relative);
+    let source = cache.source_for(&relative);
     let Some(entry) = cache.ensure(&relative, encoding, &source).await else {
         return next.run(req).await;
     };

@@ -64,8 +64,16 @@ pub async fn spa(State(state): State<AppState>, request: Request) -> Result<Resp
     render_bot_page(&state, &album, request.headers()).await
 }
 
+async fn read_index(config: &AppConfig) -> std::io::Result<String> {
+    let override_index = config.path.site_override.join("index.html");
+    if override_index.is_file() {
+        return tokio::fs::read_to_string(override_index).await;
+    }
+    tokio::fs::read_to_string(config.path.site.join("index.html")).await
+}
+
 async fn serve_index(state: &AppState) -> Result<Response, AppError> {
-    let html = tokio::fs::read_to_string(state.config.path.public.join("index.html")).await?;
+    let html = read_index(&state.config).await?;
     Ok(html_response(html, StatusCode::OK))
 }
 
@@ -132,7 +140,7 @@ async fn render_bot_page(
         image.as_ref(),
         album.display_title(),
     );
-    let index = tokio::fs::read_to_string(state.config.path.public.join("index.html")).await?;
+    let index = read_index(&state.config).await?;
 
     Ok(html_response(
         inject_meta(&index, &title, &meta),

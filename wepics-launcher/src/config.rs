@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use wepics_paths::{
+    AppPaths, Env, HostOs, Scope, detect_scope, discover_launcher_config, installed_paths,
+    portable_paths, resolve_paths, resolve_paths_for,
+};
 
 /// How the server is started. Exactly one engine is active at a time.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
@@ -124,9 +128,13 @@ pub struct NativeConfig {
     pub install_dir: PathBuf,
     /// Empty means `<install_dir>/wepics-server[.exe]`.
     pub binary: PathBuf,
+    /// Empty means the platform default data root from `wepics-paths`.
     pub data: PathBuf,
+    /// Empty means the platform default media folder.
     pub media: PathBuf,
-    pub public: PathBuf,
+    /// Default site resources; empty means the platform default (`site/` or `Site/`).
+    #[serde(alias = "public")]
+    pub site: PathBuf,
 }
 
 impl Default for NativeConfig {
@@ -134,9 +142,9 @@ impl Default for NativeConfig {
         Self {
             install_dir: PathBuf::new(),
             binary: PathBuf::new(),
-            data: PathBuf::from("data"),
-            media: PathBuf::from("media"),
-            public: PathBuf::from("public"),
+            data: PathBuf::new(),
+            media: PathBuf::new(),
+            site: PathBuf::new(),
         }
     }
 }
@@ -190,68 +198,60 @@ pub fn home_dir() -> PathBuf {
     if let Some(value) = std::env::var_os("WEPICS_LAUNCHER_HOME") {
         return PathBuf::from(value);
     }
-
-    #[cfg(windows)]
-    {
-        if let Some(value) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(value).join("Wepics");
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(value) = std::env::var_os("HOME") {
-            return PathBuf::from(value)
-                .join("Library")
-                .join("Application Support")
-                .join("Wepics");
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(value) = std::env::var_os("XDG_DATA_HOME") {
-            return PathBuf::from(value).join("wepics");
-        }
-        if let Some(value) = std::env::var_os("HOME") {
-            return PathBuf::from(value)
-                .join(".local")
-                .join("share")
-                .join("wepics");
-        }
-    }
-
-    PathBuf::from(".wepics")
+    let host = HostOs::current();
+    let env = Env::current();
+    installed_paths(host, Scope::User, &env).data_dir
 }
 
-/// Launcher configuration lives next to the executable, in the same folder as
-/// the installed server. A `launcher.toml` in that folder is created only by
-/// an explicit install/setup step.
+fn current_env() -> Env {
+    Env::current()
+}
+
+fn current_exe() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+fn current_paths() -> AppPaths {
+    let env = current_env();
+    match current_exe() {
+        Some(exe) => resolve_paths(&exe, &env),
+        None => installed_paths(HostOs::current(), Scope::User, &env),
+    }
+}
+
+/// Launcher config target path for the current installation.
+///
+/// Loading additionally reads the legacy `<app-root>/launcher.toml` fallback;
+/// [`launcher_config_discovery`] returns both the file to read and the file to
+/// write when changes are saved.
 pub fn config_path() -> PathBuf {
-    if let Some(value) = std::env::var_os("WEPICS_LAUNCHER_CONFIG") {
-        return PathBuf::from(value);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        return parent.join("launcher.toml");
-    }
-    home_dir().join("launcher.toml")
+    launcher_config_discovery().1
+}
+
+/// Returns `(file to read, file to write)` for the current launcher.
+pub fn launcher_config_discovery() -> (Option<PathBuf>, PathBuf) {
+    let env = current_env();
+    let paths = current_paths();
+    discover_launcher_config(&paths, &env)
 }
 
 pub fn error_log_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        return parent.join("launcher-error.log");
-    }
-    home_dir().join("launcher-error.log")
+    current_paths().logs_dir.join("launcher-error.log")
 }
 
-/// Default install root: `<LocalAppData>/Wepics/Server` on Windows,
-/// `~/.local/share/wepics/Server` on Linux and Application Support on macOS.
+fn default_install_dir_for(scope: Scope) -> PathBuf {
+    installed_paths(HostOs::current(), scope, &current_env()).server_bin_dir
+}
+
+/// Default user install directory: `<LocalAppData>/Programs/Wepics/Server` on
+/// Windows, `~/.local/opt/wepics/server` on Linux and
+/// `~/Applications/Wepics Server.app/Contents/MacOS` on macOS.
 pub fn default_install_dir() -> PathBuf {
-    home_dir().join("Server")
+    default_install_dir_for(Scope::User)
+}
+
+pub fn system_install_dir() -> PathBuf {
+    default_install_dir_for(Scope::System)
 }
 
 pub fn binary_name() -> &'static str {
@@ -264,15 +264,28 @@ pub fn binary_name() -> &'static str {
 
 pub fn launcher_name() -> &'static str {
     if cfg!(windows) {
+        "wepics-launcher.exe"
+    } else {
+        "wepics-launcher"
+    }
+}
+
+pub fn legacy_launcher_name() -> &'static str {
+    if cfg!(windows) {
         "wepics.exe"
     } else {
         "wepics"
     }
 }
 
+pub fn legacy_server_config_name() -> &'static str {
+    "config.toml"
+}
+
 impl LauncherConfig {
     pub fn load() -> Result<Self> {
-        Self::load_from(&config_path())
+        let (read, write) = launcher_config_discovery();
+        Self::load_from(&read.unwrap_or(write))
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -308,68 +321,373 @@ impl LauncherConfig {
 /// Concrete paths used by one engine.
 #[derive(Clone, Debug)]
 pub struct Layout {
+    pub paths: AppPaths,
     pub config_path: PathBuf,
+    pub server_config_path: PathBuf,
     pub install_dir: PathBuf,
     pub server_binary: PathBuf,
+    pub launcher_binary_path: PathBuf,
+    pub site_dir: PathBuf,
+    pub site_override_dir: PathBuf,
     pub data_dir: PathBuf,
-    pub public_dir: PathBuf,
     pub tools_dir: PathBuf,
     pub media_dir: PathBuf,
     pub database_path: PathBuf,
+    pub certificate_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub shim_dir: PathBuf,
+    pub uppercase_dirs: bool,
     pub compose_file: PathBuf,
     pub pid_file: PathBuf,
     pub tray_pid_file: PathBuf,
     pub console_log: PathBuf,
 }
 
+fn path_eq(host: HostOs, left: &Path, right: &Path) -> bool {
+    if host == HostOs::Windows {
+        normalize_case(left) == normalize_case(right)
+    } else {
+        left == right
+    }
+}
+
+fn normalize_case(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|path| path.exists()).cloned()
+}
+
+fn installed_base_for(host: HostOs, env: &Env, install_dir: &Path) -> Option<AppPaths> {
+    let user = installed_paths(host, Scope::User, env);
+    if path_eq(host, install_dir, &user.server_bin_dir) {
+        return Some(user);
+    }
+    let system = installed_paths(host, Scope::System, env);
+    if path_eq(host, install_dir, &system.server_bin_dir) {
+        return Some(system);
+    }
+    None
+}
+
+fn mac_bundle_paths_from_app(host: HostOs, app: &Path, base: AppPaths) -> (AppPaths, PathBuf) {
+    let bin = absolute(app, Path::new("Contents").join("MacOS").as_path());
+    let tools = absolute(
+        app,
+        Path::new("Contents")
+            .join("Helpers")
+            .join("Tools")
+            .as_path(),
+    );
+    let site = absolute(
+        app,
+        Path::new("Contents")
+            .join("Resources")
+            .join("Site")
+            .as_path(),
+    );
+    let mut paths = base;
+    paths.install_root = app.to_path_buf();
+    paths.server_bin_dir = bin.clone();
+    paths.server_binary = bin.join(binary_name());
+    paths.launcher_binary = bin.join(launcher_name());
+    paths.tools_dir = tools;
+    paths.default_site_dir = site;
+    let _ = host;
+    (paths, bin)
+}
+
+fn is_mac_bundle_exe_dir(host: HostOs, dir: &Path) -> bool {
+    host == HostOs::MacOs
+        && dir.file_name().and_then(|name| name.to_str()) == Some("MacOS")
+        && dir
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            == Some("Contents")
+}
+
 impl Layout {
     pub fn new(cfg: &LauncherConfig) -> Self {
-        let install_dir = resolve_install_dir(cfg);
-        let server_binary = if cfg.native.binary.as_os_str().is_empty() {
-            install_dir.join(binary_name())
-        } else {
-            absolute(&install_dir, &cfg.native.binary)
-        };
-        // A macOS app bundle is read-only (and usually under /Applications), so
-        // its default writable roots belong in Application Support.
-        let storage_root = if is_macos_app_bundle(&install_dir) {
-            default_install_dir()
-        } else {
-            install_dir.clone()
-        };
-        let data_dir = resolve_writable(&install_dir, &storage_root, &cfg.native.data);
-        let public_dir = resolve_resource(&install_dir, &cfg.native.public);
-        let tools_dir = resolve_resource(&install_dir, Path::new("tools"));
-        let media_dir = resolve_writable(&install_dir, &storage_root, &cfg.native.media);
-        let database_path = database_path_for(&data_dir, &media_dir, cfg.storage.database);
-        let compose_file = resolve_writable(&install_dir, &storage_root, &cfg.docker.compose_file);
+        let host = HostOs::current();
+        let env = current_env();
+        let exe = current_exe();
+        let explicit_install_dir = !cfg.native.install_dir.as_os_str().is_empty();
 
-        let config_path = if std::env::var_os("WEPICS_LAUNCHER_CONFIG").is_some() {
-            config_path()
-        } else if !cfg.native.install_dir.as_os_str().is_empty() {
-            install_dir.join("launcher.toml")
+        let derived = if explicit_install_dir {
+            let install_dir = cfg.native.install_dir.clone();
+            if host == HostOs::MacOs
+                && install_dir
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            {
+                let base = installed_paths(host, Scope::User, &env);
+                let (paths, _) = mac_bundle_paths_from_app(host, &install_dir, base);
+                paths
+            } else if let Some(base) = installed_base_for(host, &env, &install_dir) {
+                base
+            } else {
+                // Custom installation directories behave like the all-in-one
+                // layout rooted at that folder. This keeps old NSIS/user
+                // installs and test tempdirs self-contained.
+                portable_paths(&install_dir, host)
+            }
+        } else if let Some(exe_path) = exe.as_deref() {
+            let scope = detect_scope(host, &env, exe_path);
+            resolve_paths_for(host, scope, exe_path, &env)
         } else {
-            config_path()
+            installed_paths(host, Scope::User, &env)
         };
+
+        let mut paths = derived;
+        let server_bin_dir = paths.server_bin_dir.clone();
+        let server_binary = if cfg.native.binary.as_os_str().is_empty() {
+            server_bin_dir.join(binary_name())
+        } else {
+            absolute(&server_bin_dir, &cfg.native.binary)
+        };
+        let launcher_candidate = server_bin_dir.join(launcher_name());
+        let legacy_launcher = server_bin_dir.join(legacy_launcher_name());
+        let launcher_binary_path = if launcher_candidate.is_file() || !legacy_launcher.is_file() {
+            launcher_candidate
+        } else {
+            legacy_launcher
+        };
+
+        let is_mac_bundle = host == HostOs::MacOs && is_mac_bundle_exe_dir(host, &server_bin_dir);
+        let upper_case = !paths.portable && matches!(host, HostOs::Windows | HostOs::MacOs);
+        let tools_candidates = if upper_case {
+            [server_bin_dir.join("Tools"), server_bin_dir.join("tools")]
+        } else {
+            [server_bin_dir.join("tools"), server_bin_dir.join("Tools")]
+        };
+        let tools_dir = first_existing(&tools_candidates).unwrap_or_else(|| {
+            if is_mac_bundle {
+                paths.tools_dir.clone()
+            } else if upper_case {
+                server_bin_dir.join("Tools")
+            } else {
+                server_bin_dir.join("tools")
+            }
+        });
+
+        let site_dir = if !cfg.native.site.as_os_str().is_empty() {
+            let raw = cfg.native.site.as_path();
+            let raw_text = raw.to_string_lossy();
+            if (raw_text == "site" || raw_text == "public") && !server_bin_dir.join(raw).exists() {
+                paths.default_site_dir.clone()
+            } else {
+                absolute(&server_bin_dir, raw)
+            }
+        } else {
+            let candidates = if upper_case {
+                [
+                    server_bin_dir.join("Site"),
+                    server_bin_dir.join("site"),
+                    server_bin_dir.join("public"),
+                ]
+            } else {
+                [
+                    server_bin_dir.join("site"),
+                    server_bin_dir.join("public"),
+                    server_bin_dir.join("Site"),
+                ]
+            };
+            first_existing(&candidates).unwrap_or_else(|| paths.default_site_dir.clone())
+        };
+
+        let data_dir = if cfg.native.data.as_os_str().is_empty() {
+            paths.data_dir.clone()
+        } else {
+            absolute(&server_bin_dir, &cfg.native.data)
+        };
+        let custom_data_root =
+            !cfg.native.data.as_os_str().is_empty() && !path_eq(host, &data_dir, &paths.data_dir);
+        let upper_subdirs =
+            !paths.portable && matches!(host, HostOs::Windows | HostOs::MacOs) && !custom_data_root;
+        let style_dir =
+            |lower: &str, upper: &str| data_dir.join(if upper_subdirs { upper } else { lower });
+
+        let media_dir = if cfg.native.media.as_os_str().is_empty() {
+            if cfg.native.data.as_os_str().is_empty() {
+                paths.media_dir.clone()
+            } else {
+                style_dir("media", "Media")
+            }
+        } else {
+            absolute(&server_bin_dir, &cfg.native.media)
+        };
+
+        let (cache_dir, logs_dir, runtime_dir, certificate_dir, site_override_dir) =
+            if custom_data_root {
+                let legacy_cert = data_dir.join("cert");
+                let cert_dir =
+                    if legacy_cert.is_dir() && !style_dir("certificate", "Certificate").exists() {
+                        legacy_cert
+                    } else {
+                        style_dir("certificate", "Certificate")
+                    };
+                (
+                    style_dir("cache", "Cache"),
+                    style_dir("logs", "Logs"),
+                    style_dir("run", "Run"),
+                    cert_dir,
+                    style_dir("site-override", "SiteOverride"),
+                )
+            } else {
+                (
+                    paths.cache_dir.clone(),
+                    paths.logs_dir.clone(),
+                    paths.runtime_dir.clone(),
+                    paths.certificate_dir.clone(),
+                    paths.site_override_dir.clone(),
+                )
+            };
+
+        let database_path =
+            database_path_for_style(&data_dir, &media_dir, cfg.storage.database, upper_subdirs);
+        let compose_file = if cfg.docker.compose_file.as_os_str().is_empty()
+            || cfg.docker.compose_file == Path::new("compose.yaml")
+        {
+            if paths.portable {
+                paths
+                    .portable_root
+                    .as_ref()
+                    .map(|root| root.join("compose.yaml"))
+                    .unwrap_or_else(|| server_bin_dir.join("compose.yaml"))
+            } else if server_bin_dir.join("compose.yaml").is_file() {
+                server_bin_dir.join("compose.yaml")
+            } else {
+                data_dir.join("compose.yaml")
+            }
+        } else {
+            absolute(&server_bin_dir, &cfg.docker.compose_file)
+        };
+
+        let config_path = {
+            let mut discovery_paths = paths.clone();
+            discovery_paths.server_bin_dir = server_bin_dir.clone();
+            discovery_paths.launcher_config = discovery_paths
+                .config_dir
+                .join(wepics_paths::LAUNCHER_CONFIG_FILE);
+            if paths.portable {
+                discovery_paths.portable_root = Some(server_bin_dir.clone());
+                discovery_paths.launcher_config = server_bin_dir
+                    .join("data")
+                    .join("config")
+                    .join(wepics_paths::LAUNCHER_CONFIG_FILE);
+            }
+            let (_read, write) = discover_launcher_config(&discovery_paths, &env);
+            write
+        };
+
+        let new_server_config = if paths.portable {
+            server_bin_dir
+                .join("data")
+                .join("config")
+                .join(wepics_paths::SERVER_CONFIG_FILE)
+        } else {
+            paths.server_config.clone()
+        };
+
+        paths.install_root = if paths.portable {
+            paths
+                .portable_root
+                .clone()
+                .unwrap_or_else(|| server_bin_dir.clone())
+        } else if is_mac_bundle {
+            server_bin_dir
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| paths.install_root.clone())
+        } else {
+            paths.install_root.clone()
+        };
+        paths.server_bin_dir = server_bin_dir.clone();
+        paths.server_binary = server_binary.clone();
+        paths.launcher_binary = launcher_binary_path.clone();
+        paths.tools_dir = tools_dir.clone();
+        paths.default_site_dir = site_dir.clone();
+        paths.config_dir = config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| paths.config_dir.clone());
+        paths.launcher_config = config_path.clone();
+        paths.server_config = new_server_config.clone();
+        paths.data_dir = data_dir.clone();
+        paths.media_dir = media_dir.clone();
+        paths.site_override_dir = site_override_dir.clone();
+        paths.certificate_dir = certificate_dir.clone();
+        paths.cache_dir = cache_dir.clone();
+        paths.logs_dir = logs_dir.clone();
+        paths.runtime_dir = runtime_dir.clone();
+        paths.database_file = database_path.clone();
+
+        let pid_file = runtime_dir.join("wepics.pid");
+        let tray_pid_file = runtime_dir.join("tray.pid");
+        let console_log = logs_dir.join("launcher-console.log");
+        let shim_dir = paths.shim_dir.clone();
 
         Self {
+            paths,
             config_path,
-            install_dir,
+            server_config_path: new_server_config,
+            install_dir: server_bin_dir,
             server_binary,
-            data_dir: data_dir.clone(),
-            public_dir,
+            launcher_binary_path,
+            site_dir,
+            site_override_dir,
+            data_dir,
             tools_dir,
             media_dir,
             database_path,
+            certificate_dir,
+            cache_dir,
+            logs_dir,
+            runtime_dir,
+            shim_dir,
+            uppercase_dirs: upper_subdirs,
             compose_file,
-            pid_file: data_dir.join("run").join("wepics.pid"),
-            tray_pid_file: data_dir.join("run").join("tray.pid"),
-            console_log: data_dir.join("logs").join("launcher-console.log"),
+            pid_file,
+            tray_pid_file,
+            console_log,
         }
     }
 
+    /// Resolves the SQLite path for another media/database choice using this
+    /// layout's directory casing.
+    pub fn database_path_for(&self, media: &Path, location: DatabaseLocation) -> PathBuf {
+        database_path_for_style(&self.data_dir, media, location, self.uppercase_dirs)
+    }
+
     pub fn server_config(&self) -> PathBuf {
-        self.data_dir.join("config").join("config.toml")
+        if self.server_config_path.is_file() {
+            return self.server_config_path.clone();
+        }
+        let mut legacy = Vec::new();
+        if self.paths.portable {
+            if let Some(path) = self.paths.legacy_server_config() {
+                legacy.push(path);
+            }
+        } else if let Some(parent) = self.server_config_path.parent() {
+            legacy.push(parent.join(legacy_server_config_name()));
+        }
+        legacy.push(
+            self.data_dir
+                .join("config")
+                .join(legacy_server_config_name()),
+        );
+        legacy
+            .into_iter()
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| self.server_config_path.clone())
     }
 
     pub fn docker_media_dir(&self) -> PathBuf {
@@ -379,16 +697,18 @@ impl Layout {
 
     /// The launcher itself, used for autostart entries.
     pub fn launcher_binary(&self) -> PathBuf {
-        std::env::current_exe().unwrap_or_else(|_| self.install_dir.join(launcher_name()))
+        std::env::current_exe().unwrap_or_else(|_| self.launcher_binary_path.clone())
     }
 
     pub fn ensure_runtime_dirs(&self) -> Result<()> {
         let mut dirs: Vec<&Path> = vec![
             &self.data_dir,
             &self.media_dir,
-            self.pid_file.parent().unwrap_or(&self.data_dir),
-            self.tray_pid_file.parent().unwrap_or(&self.data_dir),
-            self.console_log.parent().unwrap_or(&self.data_dir),
+            &self.cache_dir,
+            &self.logs_dir,
+            &self.runtime_dir,
+            &self.certificate_dir,
+            &self.site_override_dir,
         ];
         if let Some(parent) = self.database_path.parent() {
             dirs.push(parent);
@@ -402,8 +722,23 @@ impl Layout {
 
 /// Resolved database file path for a data root, media root and storage choice.
 pub fn database_path_for(data: &Path, media: &Path, location: DatabaseLocation) -> PathBuf {
+    database_path_for_style(data, media, location, false)
+}
+
+fn database_path_for_style(
+    data: &Path,
+    media: &Path,
+    location: DatabaseLocation,
+    uppercase_dirs: bool,
+) -> PathBuf {
     match location {
-        DatabaseLocation::Internal => data.join("database").join("wepics.db"),
+        DatabaseLocation::Internal => data
+            .join(if uppercase_dirs {
+                "Database"
+            } else {
+                "database"
+            })
+            .join("wepics.db"),
         DatabaseLocation::Inside => media.join(".wepics").join("wepics.db"),
         DatabaseLocation::Beside => {
             let parent = media.parent().unwrap_or_else(|| Path::new(""));
@@ -417,49 +752,11 @@ pub fn database_path_for(data: &Path, media: &Path, location: DatabaseLocation) 
     }
 }
 
-/// The default internal media folder for an install. It is the `media` sibling
-/// of the data folder (`<install>/media` for user installs,
-/// `<ProgramData>/Wepics/media` for system installs).
+/// The default internal media folder for an install.
 pub fn internal_media_dir(cfg: &LauncherConfig) -> PathBuf {
-    let install_dir = resolve_install_dir(cfg);
-    let storage_root = if is_macos_app_bundle(&install_dir) {
-        default_install_dir()
-    } else {
-        install_dir.clone()
-    };
-    let data_dir = resolve_writable(&install_dir, &storage_root, &cfg.native.data);
-    data_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| data_dir.clone())
-        .join("media")
-}
-
-fn resolve_install_dir(cfg: &LauncherConfig) -> PathBuf {
-    if !cfg.native.install_dir.as_os_str().is_empty() {
-        return cfg.native.install_dir.clone();
-    }
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        // A launcher.toml next to the executable marks an installed folder even
-        // for Docker-only installs, where `public`/`wepics-server` are absent.
-        if parent.join("launcher.toml").is_file() {
-            return parent.to_path_buf();
-        }
-        if parent.join(binary_name()).is_file()
-            && (parent.join("public").is_dir()
-                || parent
-                    .parent()
-                    .map(|bundle| bundle.join("Resources").join("public").is_dir())
-                    .unwrap_or(false))
-        {
-            return parent.to_path_buf();
-        }
-    }
-
-    default_install_dir()
+    let mut cfg = cfg.clone();
+    cfg.native.media = PathBuf::new();
+    Layout::new(&cfg).media_dir
 }
 
 fn absolute(base: &Path, path: &Path) -> PathBuf {
@@ -468,47 +765,6 @@ fn absolute(base: &Path, path: &Path) -> PathBuf {
     } else {
         base.join(path)
     }
-}
-
-/// Resources live next to the binary in portable layouts, but inside
-/// `Contents/Resources` in a macOS app bundle. Prefer whichever exists.
-/// Default `data`, `media` and `compose.yaml` live beside the executable for
-/// portable installs, but in Application Support for macOS app bundles.
-fn resolve_writable(install_dir: &Path, storage_root: &Path, path: &Path) -> PathBuf {
-    if is_macos_app_bundle(install_dir) && path == Path::new("data") {
-        return storage_root.join("data");
-    }
-    if is_macos_app_bundle(install_dir) && path == Path::new("media") {
-        return storage_root.join("media");
-    }
-    if is_macos_app_bundle(install_dir) && path == Path::new("compose.yaml") {
-        return storage_root.join("compose.yaml");
-    }
-    absolute(install_dir, path)
-}
-
-fn is_macos_app_bundle(install_dir: &Path) -> bool {
-    cfg!(target_os = "macos")
-        && install_dir.file_name().and_then(|name| name.to_str()) == Some("MacOS")
-        && install_dir
-            .parent()
-            .and_then(|content| content.file_name())
-            .and_then(|name| name.to_str())
-            == Some("Contents")
-}
-
-fn resolve_resource(install_dir: &Path, path: &Path) -> PathBuf {
-    let direct = absolute(install_dir, path);
-    if direct.exists() {
-        return direct;
-    }
-    if let Some(parent) = install_dir.parent() {
-        let bundled = parent.join("Resources").join(path);
-        if bundled.exists() {
-            return bundled;
-        }
-    }
-    direct
 }
 
 /// The release asset name used by the project's release workflow.
@@ -599,10 +855,31 @@ mod tests {
     }
 
     #[test]
-    fn empty_install_dir_prefers_the_portable_sibling() {
+    fn empty_install_dir_uses_the_resolved_server_binary() {
         let cfg = LauncherConfig::default();
         let layout = Layout::new(&cfg);
         assert!(layout.server_binary.ends_with(binary_name()));
-        assert!(layout.data_dir.ends_with("data"));
+        assert!(layout.paths.portable || layout.paths.backend != wepics_paths::Backend::Portable);
+    }
+
+    #[test]
+    fn portable_layout_uses_data_config_and_site_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        let layout = Layout::new(&cfg);
+        assert!(layout.paths.portable);
+        assert_eq!(
+            layout.server_config(),
+            dir.path().join("data").join("config").join("server.toml")
+        );
+        assert_eq!(
+            layout.config_path,
+            dir.path().join("data").join("config").join("launcher.toml")
+        );
+        assert_eq!(layout.data_dir, dir.path().join("data"));
+        assert_eq!(layout.site_dir, dir.path().join("site"));
+        assert_eq!(layout.site_override_dir, dir.path().join("site-override"));
+        assert_eq!(layout.shim_dir, dir.path().join("shims"));
     }
 }

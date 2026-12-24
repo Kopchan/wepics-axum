@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/assets/icon/app.svg" width="112" alt="Wepics Server">
+  <img src="site/assets/icon/app.svg" width="112" alt="Wepics Server">
 </p>
 
 <h1 align="center">Wepics Server</h1>
@@ -18,12 +18,12 @@ It indexes images, animations, SVG, video and audio, keeps the catalogue in
 SQLite, generates WebP thumbnails and video previews, and serves a bundled
 SPA/PWA over HTTP or HTTPS.
 
-The server itself is a single Rust binary plus a `public/` frontend. There is
+The server itself is a single Rust binary plus a `site/` frontend. There is
 no external database, message broker or media service to run. Portable builds
 ship an LGPL FFmpeg and a prebuilt libvips beside the executable, so the same
 layout works from a folder, an AppImage, a DMG, an MSI/NSIS installer or the
-Docker image. Portable archives also include the small `wepics` launcher
-described below.
+Docker image. Portable archives also include the `wepics-launcher` binary,
+the `shims/` command wrappers and a lowercase `site/` directory.
 
 ## Features
 
@@ -189,11 +189,11 @@ ports, volumes, configuration and verification commands.
 
 ## Launcher
 
-Portable archives and installers ship a small `wepics` launcher next to
-`wepics-server`. It starts and stops the server in the background, runs the
-server CLI, manages login startup and provides a tray icon. The same launcher
-works with either a native binary or the Docker image; the active engine is
-stored in `launcher.toml`.
+Portable archives and installers ship the `wepics-launcher` binary next to
+`wepics-server` (the `wepics` command is the shim/symlink to it). It starts
+and stops the server in the background, runs the server CLI, manages login
+startup and provides a tray icon. The same launcher works with either a native
+binary or the Docker image; the active engine is stored in `launcher.toml`.
 
 ```text
 wepics-get             interactive installer (native or Docker)
@@ -207,6 +207,7 @@ wepics stop|restart
 wepics status|open|logs [-f]
 wepics config          show paths, values and server defaults
 wepics trust-cert      trust the local HTTPS certificate in the OS store
+wepics uninstall       remove program files and OS integration (--purge removes data)
 wepics cli ...         pass arguments to wepics-server
 wepics tray            start the tray in the background
 wepics tray --foreground  keep the tray in this terminal (debugging)
@@ -214,22 +215,27 @@ wepics menu            force the interactive menu
 ```
 
 `wepics-get` asks whether to install for the current user or for all users,
-then for the engine and directory. A system install can add a boot task/service
-that starts before login and stores shared data in `ProgramData` / `/var/lib`.
-For the media library it offers the internal folder next to the install
-(`<install>/media`, or `ProgramData\Wepics\media` for system installs), an
+then for the engine and directory. The local-user layout is the default: code
+lives under `%LOCALAPPDATA%\Programs\Wepics\Server` on Windows,
+`~/.local/opt/wepics/server` on Linux and `~/Applications/Wepics Server.app`
+on macOS; configuration, data, cache, logs and runtime files follow the OS
+conventions (see `docs/INSTALL_LAYOUT.md`). A system install can add a boot
+task/service that starts before login and stores shared data under
+`ProgramData`, `/var/lib` or `/Library/Application Support`.
+For the media library it offers the internal folder (`Media/` / `media`), an
 external folder (`~/Pictures/Wepics` by default), or the virtual `Library`
 (with existing `~/Pictures`, `~/Videos` and `~/Music` folders offered as
 sources; edit later with `wepics library`). The database can stay internal
-(`<data>/database/wepics.db`), be placed inside the media folder
-(`<media>/.wepics/wepics.db`), or beside it
+(`<data>/Database/wepics.db` or `database/wepics.db`), be placed inside the
+media folder (`<media>/.wepics/wepics.db`), or beside it
 (`<parent>/<media-name>.wepics/wepics.db`).
 If an installation already exists, it offers to update and restart it or to
 stop and remove the installed version while keeping `data/` and `media/`.
 
-The selected paths are written to the server's `config.toml` (`path.media` and
-`path.database`), which is the source of truth; the launcher no longer overrides
-them on start. `wepics storage` (or `wepics setup`) changes the locations later:
+The selected paths are written to the server's `server.toml` (`path.media` and
+`path.database`, plus the other `[path]` keys), which is the source of truth;
+the launcher no longer overrides explicitly configured keys on start.
+`wepics storage` (or `wepics setup`) changes the locations later:
 
 ```text
 wepics storage --media external --media-dir ~/Pictures/Wepics --database inside
@@ -245,7 +251,7 @@ and an internal database uses the host database folder mounted at
 
 `wepics library` (also available from the launcher menu) manages the virtual
 library stored in SQLite. It enables `[media] mode = "library"` in
-`config.toml` and edits `media_sources` / `album_sources`:
+`server.toml` and edits `media_sources` / `album_sources`:
 
 - **Folder sources** - each source is a real folder on disk (`media_sources`);
   its contents become virtual albums without symlinks or copying. On first use
@@ -298,21 +304,23 @@ ports and cannot run at the same time. `wepics start` prints the server's
 colored startup report, and `wepics status` shows the actual bound port even
 when the configured one was busy.
 
-Launcher settings live in `launcher.toml` next to the executable. The default
-install folder is `%LOCALAPPDATA%\Wepics\Server` on Windows,
-`~/.local/share/wepics/Server` on Linux and
-`~/Library/Application Support/Wepics/Server` on macOS. The important keys are
-`engine.mode`, `server.http_port`, `server.https_port`, `native.install_dir`
-and `startup.with_tray`. The tray menu can start and stop the active engine and
+Launcher settings live in `launcher.toml` in the OS configuration directory
+(`%APPDATA%\Wepics\Server\Configs`, `~/.config/wepics/server` or
+`~/Library/Application Support/Wepics/Server/Configs`). Portable/all-in-one
+folders keep `data/config/launcher.toml`; the old `<root>/launcher.toml` is
+still read as a fallback. The important keys are `engine.mode`,
+`server.http_port`, `server.https_port`, `native.install_dir` and
+`startup.with_tray`. The tray menu can start and stop the active engine and
 switch between native and Docker once both are installed.
 
 ## Configuration
 
-The server creates `data/config/config.toml` with documented defaults on first
-start; the installer also writes it with the selected media and database paths.
-Values are layered, from lowest to highest priority:
+The server creates `server.toml` with documented defaults on first start in the
+OS configuration directory (or `data/config/server.toml` in the all-in-one
+layout); legacy `config.toml` is read as a fallback. The installer writes the
+resolved paths into it. Values are layered, from lowest to highest priority:
 
-1. `config.toml`
+1. `server.toml` (legacy fallback `config.toml`)
 2. environment variables (`SERVE_HTTP_PORT`, `PATH_DATA`, ...)
 3. command-line flags (`--serve-http-port`, `--path-data`, ...)
 
@@ -338,14 +346,15 @@ media = "data/media"
 Defaults worth knowing:
 
 - HTTP `33680`, HTTPS `33643`; a self-signed certificate and key are generated
-  under `data/cert` when missing. The launcher opens `https://` by default; the
+  under the certificate directory when missing. The launcher opens `https://` by default; the
   installer can add the certificate to the trust store, or run `wepics
   trust-cert` later.
 - Server defaults: media root `data/media`, SQLite database
   `data/database/wepics.db`. Installer-managed layouts may point these elsewhere
   (see the launcher section above).
-- Logs `data/logs/wepics.<date>.log` and `data/logs/access.<date>.log`; the
-  access log uses the nginx-like `tabbed` format by default.
+- Logs `wepics.<date>.log` and `access.<date>.log` in the log directory
+  (`data/logs` in the all-in-one layout); the access log uses the nginx-like
+  `tabbed` format by default.
 - `--help` lists every command-line flag.
 
 After starting the server, open `https://localhost:33643` (accept the generated
@@ -571,8 +580,9 @@ src/
   logging/           tracing init, sinks, text/json/csv/tabbed formats and the access log
 
 migrations/          SQLite schema migrations, applied on startup
-public/              built SPA/PWA, icons and service worker
-wepics-launcher/     `wepics` launcher: install, run, setup, CLI passthrough and tray
+site/                built SPA/PWA, icons and service worker
+wepics-paths/        shared OS/user/portable path resolution
+wepics-launcher/     `wepics-launcher`: install, run, setup, CLI passthrough and tray
 docker/              Dockerfile, build/pinned/latest compose files and Docker docs
 scripts/             toolchain download, Cargo wrapper, release/README tables
 tests/               integration tests

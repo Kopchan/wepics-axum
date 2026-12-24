@@ -213,9 +213,9 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
 
         let root = find_server_root(&unpack)
             .with_context(|| format!("{} does not contain wepics-server", asset.name))?;
-        copy_tree(&root, &layout.install_dir)?;
+        copy_archive(&root, layout)?;
         fs::create_dir_all(&layout.media_dir)?;
-        fs::create_dir_all(layout.data_dir.join("logs"))?;
+        fs::create_dir_all(&layout.logs_dir)?;
         Ok(())
     })();
 
@@ -527,7 +527,11 @@ pub fn server_version(path: &Path) -> Option<String> {
     command.arg("--version").stdin(Stdio::null());
     #[cfg(windows)]
     {
-        let tools = path.parent()?.join("tools").join("vips").join("bin");
+        let base = path.parent()?;
+        let tools_dir = [base.join("Tools"), base.join("tools")]
+            .into_iter()
+            .find(|dir| dir.is_dir())?;
+        let tools = tools_dir.join("vips").join("bin");
         if tools.is_dir() {
             let mut paths = vec![tools];
             paths.extend(std::env::split_paths(&std::env::var_os("PATH")?));
@@ -536,7 +540,11 @@ pub fn server_version(path: &Path) -> Option<String> {
     }
     #[cfg(unix)]
     {
-        let tools = path.parent()?.join("tools").join("vips").join("lib");
+        let base = path.parent()?;
+        let tools_dir = [base.join("tools"), base.join("Tools")]
+            .into_iter()
+            .find(|dir| dir.is_dir())?;
+        let tools = tools_dir.join("vips").join("lib");
         if tools.is_dir() {
             let key = if cfg!(target_os = "macos") {
                 "DYLD_LIBRARY_PATH"
@@ -561,6 +569,174 @@ pub fn server_version(path: &Path) -> Option<String> {
         .filter(|line| !line.is_empty())
 }
 
+/// Copy the unpacked release into the resolved installation layout.
+///
+/// Site files and tools go to their resolved directories (which are inside an
+/// app bundle on macOS and UpperCamelCase on installed Windows/macOS layouts).
+/// `data/`, `wepics-get` and (for installed layouts) the archive's portable
+/// `shims/` are not copied.
+fn copy_archive(source: &Path, layout: &Layout) -> Result<()> {
+    fs::create_dir_all(&layout.install_dir)?;
+    let current = std::env::current_exe().ok();
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_text) = name.to_str() else {
+            continue;
+        };
+        if name_text == "data" || name_text.starts_with("wepics-get") {
+            continue;
+        }
+        let from = entry.path();
+        if from.is_dir() {
+            match name_text {
+                "site" => {
+                    copy_tree(&from, &layout.site_dir)?;
+                    continue;
+                }
+                "tools" => {
+                    copy_tree(&from, &layout.tools_dir)?;
+                    continue;
+                }
+                "shims" => {
+                    if layout.paths.portable {
+                        copy_tree(&from, &layout.shim_dir)?;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let to = layout.install_dir.join(&name);
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+        } else {
+            if let Some(current) = &current
+                && same_file(current, &to)
+            {
+                continue;
+            }
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&from, &to)
+                .with_context(|| format!("cannot copy {} to {}", from.display(), to.display()))?;
+            #[cfg(unix)]
+            {
+                let permissions = fs::metadata(&from)?.permissions();
+                fs::set_permissions(&to, permissions)?;
+            }
+        }
+    }
+    ensure_macos_bundle(layout)?;
+    Ok(())
+}
+
+/// Create a minimal Info.plist when installing into a macOS `.app` bundle.
+fn ensure_macos_bundle(layout: &Layout) -> Result<()> {
+    if layout.paths.host != wepics_paths::HostOs::MacOs {
+        return Ok(());
+    }
+    let bin = &layout.install_dir;
+    if bin.file_name().and_then(|name| name.to_str()) != Some("MacOS") {
+        return Ok(());
+    }
+    let Some(contents) = bin.parent() else {
+        return Ok(());
+    };
+    if contents.file_name().and_then(|name| name.to_str()) != Some("Contents") {
+        return Ok(());
+    }
+    let plist = contents.join("Info.plist");
+    if plist.is_file() {
+        return Ok(());
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let text = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Wepics Server</string>
+    <key>CFBundleDisplayName</key><string>Wepics Server</string>
+    <key>CFBundleIdentifier</key><string>dev.wepics.server</string>
+    <key>CFBundleExecutable</key><string>wepics-launcher</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{version}</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+"#
+    );
+    fs::write(&plist, text).with_context(|| format!("cannot write {}", plist.display()))?;
+    Ok(())
+}
+
+/// Remove installed shims, PATH entries and OS integration entries.
+pub fn remove_shims_and_integration(layout: &Layout, system: bool) -> Result<()> {
+    let _ = platform::remove_shims(layout, system);
+    let _ = platform::remove_os_integration(layout, system);
+    Ok(())
+}
+
+/// Uninstall Wepics Server. Data, media and configuration are kept unless
+/// `purge` is true.
+pub fn uninstall(cfg: &LauncherConfig, layout: &Layout, purge: bool) -> Result<()> {
+    let system = crate::configure::detect_scope(cfg) == crate::configure::InstallScope::System;
+    let _ = engine::stop(cfg, layout);
+    let _ = crate::tray::stop_if_running(layout);
+    platform::stop_installation_processes(&layout.install_dir)?;
+    let _ = platform::disable_autostart();
+    let _ = platform::disable_system_autostart();
+    remove_shims_and_integration(layout, system)?;
+
+    if purge {
+        for dir in [
+            &layout.data_dir,
+            &layout.cache_dir,
+            &layout.logs_dir,
+            &layout.runtime_dir,
+            &layout.certificate_dir,
+            &layout.site_override_dir,
+        ] {
+            if dir.is_dir() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+        if let Some(parent) = layout.config_path.parent() {
+            let _ = fs::remove_file(&layout.config_path);
+            if parent != layout.data_dir.as_path() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        let _ = fs::remove_file(&layout.server_config_path);
+        if !layout.paths.portable
+            && let Some(parent) = layout.server_config_path.parent()
+        {
+            let _ = fs::remove_file(parent.join("config.toml"));
+        }
+    }
+
+    remove_installed_files(layout)?;
+    if purge {
+        // For portable installs data/cache/logs/media live inside the install
+        // directory; remove them after the binaries and resources are gone.
+        if layout.paths.portable
+            && let Some(root) = &layout.paths.portable_root
+        {
+            for name in ["data", "media", "site-override", "shims"] {
+                let path = root.join(name);
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+            let _ = fs::remove_dir(root);
+        }
+    }
+    Ok(())
+}
+
 /// Remove installed program files but keep `data/` and `media/` untouched.
 pub fn remove_installed_files(layout: &Layout) -> Result<()> {
     platform::stop_installation_processes(&layout.install_dir)?;
@@ -578,6 +754,8 @@ pub fn remove_installed_files(layout: &Layout) -> Result<()> {
     let files = [
         "wepics",
         "wepics.exe",
+        "wepics-launcher",
+        "wepics-launcher.exe",
         "wepics-server",
         "wepics-server.exe",
         "wepics-get",
@@ -591,17 +769,37 @@ pub fn remove_installed_files(layout: &Layout) -> Result<()> {
     for name in files {
         let _ = fs::remove_file(layout.install_dir.join(name));
     }
-    for dir in ["public", "tools"] {
+    for dir in ["public", "site", "Site", "tools", "Tools"] {
         let path = layout.install_dir.join(dir);
         if path.is_dir() {
             let _ = fs::remove_dir_all(&path);
         }
     }
-    let stuck: Vec<String> = ["wepics.exe", "wepics-server.exe", "wepics", "wepics-server"]
-        .into_iter()
-        .filter(|name| layout.install_dir.join(name).exists())
-        .map(str::to_string)
-        .collect();
+    // Installed macOS bundles keep resources outside Contents/MacOS.
+    if layout.site_dir != layout.install_dir.join("site")
+        && layout.site_dir != layout.install_dir.join("Site")
+        && layout.site_dir.is_dir()
+    {
+        let _ = fs::remove_dir_all(&layout.site_dir);
+    }
+    if layout.tools_dir != layout.install_dir.join("tools")
+        && layout.tools_dir != layout.install_dir.join("Tools")
+        && layout.tools_dir.is_dir()
+    {
+        let _ = fs::remove_dir_all(&layout.tools_dir);
+    }
+    let stuck: Vec<String> = [
+        "wepics.exe",
+        "wepics-launcher.exe",
+        "wepics-server.exe",
+        "wepics",
+        "wepics-launcher",
+        "wepics-server",
+    ]
+    .into_iter()
+    .filter(|name| layout.install_dir.join(name).exists())
+    .map(str::to_string)
+    .collect();
     if !stuck.is_empty() {
         bail!(
             "some installed files are still locked: {}. Close running Wepics programs and try again.",

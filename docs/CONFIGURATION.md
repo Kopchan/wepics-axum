@@ -1,11 +1,11 @@
 # Configuration
 
-Wepics Server reads `data/config/config.toml` on startup and creates it with
-documented defaults when it is missing; the installer writes it with the
-selected `path.media` and `path.database`. Configuration is layered, from
-lowest to highest priority:
+Wepics Server reads `server.toml` on startup and creates it with documented
+defaults when it is missing; legacy `config.toml` is read as a fallback. The
+installer writes it with the selected `[path]` values. Configuration is layered,
+from lowest to highest priority:
 
-1. `config.toml`
+1. `server.toml` (or legacy `config.toml`)
 2. environment variables (`SERVE_HTTP_PORT`, `PATH_DATA`, ...)
 3. command-line flags (`--serve-http-port`, `--path-data`, ...)
 
@@ -13,28 +13,34 @@ Every key has the same name in all layers. A key such as `serve.http_port`
 becomes `SERVE_HTTP_PORT` in the environment and `--serve-http-port` on the
 command line.
 
-The config file location itself is set before the file is read:
+The config file location itself is set before the file is read. Discovery order:
 
-```text
-PATH_CONFIG / --path-config
-default: <data>/config/config.toml
-```
+1. `PATH_CONFIG` / `--path-config`
+2. all-in-one `<app-root>/data/config/server.toml`, legacy `config.toml`
+3. OS config: `%APPDATA%\Wepics\Server\Configs\server.toml`,
+   `$XDG_CONFIG_HOME/wepics/server/server.toml` or
+   `~/Library/Application Support/Wepics/Server/Configs/server.toml`
+4. legacy OS `config.toml` in the same folder
 
 Changing `path.config` inside the file does not move the already-loaded file.
+See `docs/INSTALL_LAYOUT.md` for every user/system/portable directory.
 
 `--help` lists every command-line flag.
 
 ## Launcher configuration
 
-The optional `wepics` launcher stores its own settings in `launcher.toml` next
-to the executable; this file is separate from the server's `config.toml`. By
-default the installer creates it in the chosen install folder:
+The `wepics-launcher` binary (exposed as the `wepics` shim/symlink) stores its
+own settings in `launcher.toml`; this file is separate from the server's
+`server.toml`. By default the installer creates it in the OS config directory:
 
 ```text
-Windows  %LOCALAPPDATA%\Wepics\Server\launcher.toml   (or Program Files when installed system-wide)
-Linux    ~/.local/share/wepics/Server/launcher.toml
-macOS    ~/Library/Application Support/Wepics/Server/launcher.toml
+Windows  %APPDATA%\Wepics\Server\Configs\launcher.toml   (ProgramData for system installs)
+Linux    $XDG_CONFIG_HOME/wepics/server/launcher.toml       (~/.config by default)
+macOS    ~/Library/Application Support/Wepics/Server/Configs/launcher.toml
+portable <app-root>/data/config/launcher.toml
 ```
+
+Legacy `<app-root>/launcher.toml` is still read when the new file is absent.
 
 Set `WEPICS_LAUNCHER_CONFIG` to use a different path. Nothing creates
 `launcher.toml` during a normal launcher start; it is written by `wepics-get`,
@@ -52,9 +58,9 @@ https_port = 33643
 [native]
 install_dir = ""                # empty: detect a portable folder or use the default
 binary = ""                     # empty: <install_dir>/wepics-server[.exe]
-data = "data"
-media = "media"
-public = "public"
+data = ""                       # empty: OS data directory (or <app-root>/data)
+media = ""                      # empty: OS media directory (or <app-root>/data/media)
+site = ""                       # empty: site/Site resources (legacy key: public)
 
 [docker]
 image = "ghcr.io/kopchan/wepics-server:latest"
@@ -78,27 +84,27 @@ database = "internal"           # internal | inside | beside
 `wepics setup` writes `startup.*` and installs the login entry. Only one engine
 runs at a time; both use `server.http_port` and `server.https_port`.
 `wepics config` prints the resolved paths and server defaults, and `wepics
-config --write` creates the server's `config.toml` when it is missing.
+config --write` creates the server's `server.toml` when it is missing.
 `wepics trust-cert [--system]` adds the generated localhost certificate to the
 user or machine trust store. The launcher opens the UI over HTTPS; the
 installer can optionally trust the certificate as well.
 
-Storage choices are written to the server's `config.toml` (`path.media` and
+Storage choices are written to the server's `server.toml` (`path.media` and
 `path.database`) and mirrored in `launcher.toml`:
 
 ```text
 [storage]
-media = "internal"      # internal: <install>/media; external: native.media path
-database = "internal"   # <data>/database/wepics.db
+media = "internal"      # internal: OS Media/ (or <data>/media); external: native.media path
+database = "internal"   # <data>/Database/wepics.db (or <data>/database/wepics.db)
            "inside"     # <media>/.wepics/wepics.db
            "beside"     # <parent>/<media-name>.wepics/wepics.db
 ```
 
 `wepics storage --media external --media-dir <path> --database <internal|inside|beside>`
 switches the locations non-interactively; `wepics setup` asks interactively.
-The launcher passes `--path-media` / `--path-database` only when `config.toml`
-does not explicitly define those keys, so manual edits to `config.toml` take
-effect on the next start. A Docker compose file is regenerated on the next
+The launcher passes `--path-*` defaults only when `server.toml` does not
+explicitly define those keys, so manual edits to `server.toml` take effect on
+the next start. A Docker compose file is regenerated on the next
 change and mounts the media folder at `/media`; an inside database lives at
 `/media/.wepics/wepics.db`, a beside database is mounted at `/db`, and an
 internal database folder is bind-mounted at `/data/database`.
@@ -158,41 +164,50 @@ virtual_parent = ""       # optional virtual album path under the root
 
 ## Paths and storage
 
-Relative paths are resolved against the executable's directory in an installed
-layout, or against the working directory during development. Absolute paths are
-used as-is.
+Relative paths in all-in-one folders resolve against the application root;
+development resolves them against the working directory. Installed layouts get
+absolute defaults from the shared `wepics-paths` resolver (see
+`docs/INSTALL_LAYOUT.md`). Absolute paths are used as-is.
+
+All-in-one defaults (installed layouts substitute OS directories and
+UpperCamelCase on Windows/macOS):
 
 ```text
-data/                     PATH_DATA          root for everything the server writes
-data/media/               PATH_MEDIA         media library
+data/media/               PATH_MEDIA         media library (legacy: <root>/media)
 data/cache/               PATH_CACHE         previews and compressed frontend
-data/cache/public/                           precompressed static files (.br/.gz)
+data/cache/site/                             precompressed static files (.br/.gz)
 data/cache/frames/v1/                        extracted video/animation frames
 data/cache/thumbs/v1/                        WebP thumbnails
 data/cache/transc/v1/                        cached video previews
 data/database/wepics.db   PATH_DATABASE      SQLite database
-data/cert/cert.pem        SERVE_TLS_CERT     generated when missing
-data/cert/key.pem         SERVE_TLS_KEY      generated when missing
-data/config/config.toml   PATH_CONFIG        this file
-data/logs/                                   file logs (app_file, access_file)
+data/certificate/         PATH_CERTIFICATE   generated cert.pem/key.pem
+data/config/server.toml   PATH_CONFIG        this file
+data/logs/                PATH_LOGS          file logs (app_file, access_file)
+data/run/                 PATH_RUNTIME       PID files and runtime state
 ```
 
 ### `[path]`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `data` | `data` | Root for media, cache, database, certificates, config and logs. |
-| `media` | `<data>/media` | Directory tree the indexer scans. |
-| `cache` | `<data>/cache` | Thumbnails, frames, transcodes and compressed frontend. |
-| `public` | `public` | Built frontend (`index.html`, assets, service worker). |
-| `database` | `<data>/database/wepics.db` | SQLite file used when `database_url` is unset. |
+| `data` | OS data dir / `data` | Root for server state and default subdirectories. |
+| `media` | OS media dir / `<data>/media` | Directory tree the indexer scans. |
+| `cache` | OS cache dir / `<data>/cache` | Thumbnails, frames, transcodes and compressed site. |
+| `site` | `site/` / `Site/` | Built frontend (`index.html`, assets, service worker). Legacy alias: `public`. |
+| `site_override` | OS `SiteOverride` / `site-override` | User overrides checked before `site/`. |
+| `certificate` | OS `Certificate` / `certificate` | Generated `cert.pem`/`key.pem`. |
+| `logs` | OS `Logs` / `logs` | File log sinks (`file`/`filename`). |
+| `runtime` | OS `Run` / `run` | PID/runtime files. |
+| `database` | `<data>/Database/wepics.db` | SQLite file used when `database_url` is unset. |
 | `database_url` | unset | Explicit SQLite connection string; overrides `database`. |
 
-`media` and `cache` default to subdirectories of `data`; moving `PATH_DATA` moves
-all of them together unless they are overridden separately. When an installer
-writes `path.media`/`path.database`, absolute paths are stored so the server and
-Docker share the same resolved locations. Hidden folders such as `.wepics` are
-ignored by the indexer, so a database inside the media folder is not indexed.
+Moving `PATH_DATA` moves defaults that are relative to it; explicit
+`PATH_MEDIA`, `PATH_CACHE`, `PATH_SITE`, `PATH_CERTIFICATE`, `PATH_LOGS`,
+`PATH_RUNTIME` and `PATH_DATABASE` values win independently. When an installer
+writes paths, absolute values are stored so the server and Docker share the
+same resolved locations. Hidden folders such as `.wepics` and the reserved
+`Users` folder are ignored by the indexer, so a database inside the media
+folder is not indexed and they cannot be used as album names.
 
 ## `[serve]`
 
@@ -207,7 +222,7 @@ ignored by the indexer, so a database inside the media folder is not indexed.
 | `tls_key` | unset | Private key path. |
 
 Custom TLS paths are used only when both files exist. Otherwise the server
-creates a self-signed pair under `data/cert` and uses that.
+creates a self-signed pair under the certificate directory (`data/certificate` in the all-in-one layout) and uses that.
 
 Examples:
 
@@ -227,8 +242,8 @@ SERVE_HTTP_PORT=33680
 SERVE_HTTPS_PORT=33643
 SERVE_BIND_ATTEMPTS=100
 SERVE_PUBLIC_URL=https://gallery.example.com
-SERVE_TLS_CERT=data/cert/cert.pem
-SERVE_TLS_KEY=data/cert/key.pem
+SERVE_TLS_CERT=data/certificate/cert.pem
+SERVE_TLS_KEY=data/certificate/key.pem
 ```
 
 ## `[indexer]`
@@ -647,7 +662,7 @@ Examples:
 
 Values are validated after the layers are merged. Precedence is per field: an
 environment variable can replace one sink field while the rest of that sink
-still comes from `config.toml`.
+still comes from `server.toml`.
 
 ## Examples
 

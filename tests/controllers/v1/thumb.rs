@@ -461,7 +461,7 @@ fn write_audio(path: &std::path::Path, with_cover: bool) {
 
     let png = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/public/assets/icon/app24.png"
+        "/site/assets/icon/app24.png"
     ))
     .unwrap();
     let mut tagged = lofty::read_from_path(path).unwrap();

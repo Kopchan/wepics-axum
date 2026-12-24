@@ -1,7 +1,7 @@
 //! Logging configuration: named sinks, module routing and inheritance.
 //!
 //! This module describes the contents of the `[log]` table. The three layers
-//! (`config.toml`, environment, command line) are merged by name: a higher
+//! (`server.toml`, environment, command line) are merged by name: a higher
 //! layer may override a single field of a sink or a module without repeating
 //! the rest.
 //!
@@ -21,7 +21,6 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 
-use super::DEFAULT_DATA_DIR;
 use super::loader::resolve_path;
 
 /// Generates a lowercase string enum with `FromStr` and `Display`.
@@ -173,7 +172,7 @@ impl LogConfig {
     /// Built-in configuration, without the file, environment or command line.
     pub fn defaults() -> Self {
         LogOverrides::default()
-            .resolve(Path::new(""), Path::new(DEFAULT_DATA_DIR))
+            .resolve(Path::new(""), &Path::new("data").join("logs"))
             .expect("built-in logging defaults are valid")
     }
 }
@@ -326,13 +325,13 @@ fn overlay_modules(
 
 impl LogOverrides {
     /// Merges the built-in defaults with `self` and validates the result.
-    pub(crate) fn resolve(self, base: &Path, data: &Path) -> Result<LogConfig, Box<dyn Error>> {
+    pub(crate) fn resolve(self, base: &Path, log_dir: &Path) -> Result<LogConfig, Box<dyn Error>> {
         let mut merged = Self::builtin_defaults();
         merged.overlay(self);
-        merged.resolve_merged(base, data)
+        merged.resolve_merged(base, log_dir)
     }
 
-    fn resolve_merged(self, base: &Path, data: &Path) -> Result<LogConfig, Box<dyn Error>> {
+    fn resolve_merged(self, base: &Path, log_dir: &Path) -> Result<LogConfig, Box<dyn Error>> {
         let level = self.level.unwrap_or_default();
         let format = self.format.unwrap_or_default();
         let rotate = self.rotate.unwrap_or_default();
@@ -355,7 +354,6 @@ impl LogOverrides {
                 .unwrap_or_else(|| vec!["stderr".to_string(), "app_file".to_string()]),
         )?;
 
-        let log_dir = data.join("logs");
         let mut sinks = BTreeMap::new();
         let mut files: BTreeMap<PathBuf, String> = BTreeMap::new();
 
@@ -810,7 +808,7 @@ fn split_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// The `[log]` block written into a new `config.toml`.
+/// The `[log]` block written into a new `server.toml`.
 pub(crate) const DEFAULT_TOML: &str = r#"[log]
 level = "info"
 # text | json | csv (file only) | tabbed (access-only file sink)
@@ -851,6 +849,7 @@ sinks = ["access_file"]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_DATA_DIR;
 
     #[derive(Deserialize)]
     struct Root {
@@ -863,7 +862,7 @@ mod tests {
     }
 
     fn try_resolve(overrides: LogOverrides) -> Result<LogConfig, Box<dyn Error>> {
-        overrides.resolve(Path::new(""), Path::new("data"))
+        overrides.resolve(Path::new(""), &Path::new("data").join("logs"))
     }
 
     fn resolve(overrides: LogOverrides) -> LogConfig {
@@ -1060,7 +1059,11 @@ file = "var/log/custom.log"
             },
         );
 
-        assert!(overrides.resolve(Path::new(""), Path::new("data")).is_err());
+        assert!(
+            overrides
+                .resolve(Path::new(""), &Path::new("data").join("logs"))
+                .is_err()
+        );
     }
 
     #[test]

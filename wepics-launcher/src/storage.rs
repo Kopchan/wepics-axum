@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{
-    DatabaseLocation, LauncherConfig, Layout, MediaLocation, database_path_for, internal_media_dir,
-};
+use crate::config::{DatabaseLocation, LauncherConfig, Layout, MediaLocation, internal_media_dir};
 use crate::ui;
 
 #[derive(Clone, Debug)]
@@ -16,7 +14,14 @@ pub struct StoragePaths {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExplicitPaths {
+    pub data: bool,
     pub media: bool,
+    pub cache: bool,
+    pub site: bool,
+    pub site_override: bool,
+    pub certificate: bool,
+    pub logs: bool,
+    pub runtime: bool,
     pub database: bool,
 }
 
@@ -85,7 +90,7 @@ pub fn expand_user_path(value: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-/// Read which path keys are explicitly present in the server `config.toml`.
+/// Read which path keys are explicitly present in the server `server.toml`.
 pub fn explicit_server_paths(layout: &Layout) -> ExplicitPaths {
     let path = layout.server_config();
     let Ok(text) = fs::read_to_string(path) else {
@@ -102,7 +107,14 @@ pub fn explicit_server_paths(layout: &Layout) -> ExplicitPaths {
             .unwrap_or(false)
     };
     ExplicitPaths {
+        data: non_empty("data"),
         media: non_empty("media"),
+        cache: non_empty("cache"),
+        site: non_empty("site") || non_empty("public"),
+        site_override: non_empty("site_override"),
+        certificate: non_empty("certificate"),
+        logs: non_empty("logs"),
+        runtime: non_empty("runtime"),
         database: non_empty("database") || non_empty("database_url"),
     }
 }
@@ -119,17 +131,9 @@ pub fn select(
     let install_dir = before.install_dir.clone();
 
     let chosen_media = match media {
-        MediaLocation::Internal | MediaLocation::Library => {
-            if cfg.storage.media == MediaLocation::External {
-                if cfg.native.data == Path::new("data") {
-                    PathBuf::from("media")
-                } else {
-                    internal_media_dir(cfg)
-                }
-            } else {
-                cfg.native.media.clone()
-            }
-        }
+        // Empty means "use the resolved platform default" (`data/media` or
+        // `Media/` depending on the layout).
+        MediaLocation::Internal | MediaLocation::Library => PathBuf::new(),
         MediaLocation::External => {
             let raw = media_dir
                 .ok_or_else(|| anyhow::anyhow!("a media folder is required for external media"))?;
@@ -153,7 +157,7 @@ pub fn select(
 }
 
 /// Applies a storage choice: updates `launcher.toml`, writes the selected paths
-/// to the server `config.toml`, creates the folders and refreshes an existing
+/// to the server `server.toml`, creates the folders and refreshes an existing
 /// Docker compose file.
 pub fn apply(
     cfg: &mut LauncherConfig,
@@ -297,9 +301,9 @@ pub fn prompt_database(
     current: DatabaseLocation,
 ) -> DatabaseLocation {
     let media = media_dir.to_path_buf();
-    let internal = database_path_for(&layout.data_dir, &media, DatabaseLocation::Internal);
-    let inside = database_path_for(&layout.data_dir, &media, DatabaseLocation::Inside);
-    let beside = database_path_for(&layout.data_dir, &media, DatabaseLocation::Beside);
+    let internal = layout.database_path_for(&media, DatabaseLocation::Internal);
+    let inside = layout.database_path_for(&media, DatabaseLocation::Inside);
+    let beside = layout.database_path_for(&media, DatabaseLocation::Beside);
     let options = [
         format!("Internal ({})", internal.display()),
         format!("Inside the media folder ({})", inside.display()),

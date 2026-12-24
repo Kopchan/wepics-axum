@@ -8,12 +8,12 @@ use std::time::Duration;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 
 use wepics_server::config::AppConfig;
-use wepics_server::layers::static_cache::precompress_public;
+use wepics_server::layers::static_cache::precompress_site;
 use wepics_server::state::AppState;
 
 use crate::common::{app, send, send_with, setup, test_pool, workspace_tempdir};
 
-/// Resolves a URL from `public/index.html` to a request path.
+/// Resolves a URL from `site/index.html` to a request path.
 ///
 /// The server build references assets from the root (`/assets/...`), while a
 /// relative build uses `./assets/...`; both are valid.
@@ -37,16 +37,16 @@ fn asset_url(index: &str, marker: &str) -> String {
     format!("/public/{}", &rest[..end])
 }
 
-/// Request path -> file under `public/`.
+/// Request path -> file under `site/`.
 fn source_path(url: &str) -> PathBuf {
-    Path::new("public").join(url.trim_start_matches("/public/").trim_start_matches('/'))
+    Path::new("site").join(url.trim_start_matches("/public/").trim_start_matches('/'))
 }
 
 /// Cached `.br` file for a request path.
 fn compressed_path(config: &AppConfig, url: &str, extension: &str) -> PathBuf {
     let relative = url.trim_start_matches("/public/").trim_start_matches('/');
     config
-        .compressed_public_dir()
+        .compressed_site_dir()
         .join(format!("{relative}.{extension}"))
 }
 
@@ -71,7 +71,7 @@ async fn static_frontend_files_are_served() {
 
     // Vite emits content-hashed asset names, so discover them from the built
     // entry point instead of hardcoding names that change on every build.
-    let index = std::fs::read_to_string("public/index.html").expect("built frontend is present");
+    let index = std::fs::read_to_string("site/index.html").expect("built frontend is present");
     let js_path = asset_url(&index, "<script type=\"module\"");
     let css_path = asset_url(&index, "rel=\"stylesheet\"");
     let manifest_path = asset_url(&index, "rel=\"manifest\"");
@@ -140,13 +140,13 @@ async fn compressed_static_is_persisted_and_served_from_disk() {
     let (dir, state) = setup().await;
     let app = app(state.clone());
 
-    let index = std::fs::read_to_string("public/index.html").expect("built frontend is present");
+    let index = std::fs::read_to_string("site/index.html").expect("built frontend is present");
     let js_path = asset_url(&index, "<script type=\"module\"");
     let source = source_path(&js_path);
     let source_body = std::fs::read(&source).expect("asset exists");
 
     // Startup precompression, like `main` does before opening the ports.
-    let written = precompress_public(state.config.clone()).await.unwrap();
+    let written = precompress_site(state.config.clone()).await.unwrap();
     assert!(written > 0, "an empty cache must be populated");
 
     let br_file = compressed_path(&state.config, &js_path, "br");
@@ -155,7 +155,7 @@ async fn compressed_static_is_persisted_and_served_from_disk() {
     assert!(gz_file.is_file(), "{} must exist", gz_file.display());
 
     // A second startup pass must reuse the files instead of rewriting them.
-    let rewritten = precompress_public(state.config.clone()).await.unwrap();
+    let rewritten = precompress_site(state.config.clone()).await.unwrap();
     assert_eq!(rewritten, 0, "fresh compressed files must not be rewritten");
 
     // Brotli request is served from the cached file.
@@ -208,16 +208,16 @@ async fn compressed_static_is_persisted_and_served_from_disk() {
 #[tokio::test]
 async fn changed_static_file_is_recompressed_on_the_fly() {
     let dir = workspace_tempdir();
-    let public = dir.path().join("public");
-    std::fs::create_dir_all(public.join("assets")).unwrap();
+    let site = dir.path().join("site");
+    std::fs::create_dir_all(site.join("assets")).unwrap();
 
-    let file = public.join("assets").join("app.js");
+    let file = site.join("assets").join("app.js");
     std::fs::write(&file, "console.log('one');\n".repeat(64)).unwrap();
 
     let mut config = AppConfig::defaults();
     config.path.media = dir.path().join("media");
     config.path.cache = dir.path().join("cache");
-    config.path.public = public.clone();
+    config.path.site = site.clone();
     // This test rewrites the source and expects the next request to pick it up.
     config.cache.static_recheck = Duration::ZERO;
     let config = Arc::new(config);
@@ -226,7 +226,7 @@ async fn changed_static_file_is_recompressed_on_the_fly() {
     let state = AppState::new(pool, config.clone());
     let app = app(state);
 
-    precompress_public(config.clone()).await.unwrap();
+    precompress_site(config.clone()).await.unwrap();
     let cached = compressed_path(&config, "/assets/app.js", "br");
     assert!(cached.is_file());
 
@@ -250,6 +250,38 @@ async fn changed_static_file_is_recompressed_on_the_fly() {
     // The persisted copy was updated too, not just the response.
     let bytes = std::fs::read(&cached).unwrap();
     assert!(brotli_text(&bytes).contains("two"));
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn site_override_files_shadow_the_default_site() {
+    let dir = workspace_tempdir();
+    let site = dir.path().join("site");
+    let override_dir = dir.path().join("site-override");
+    std::fs::create_dir_all(site.join("assets")).unwrap();
+    std::fs::create_dir_all(override_dir.join("assets")).unwrap();
+    std::fs::write(site.join("assets").join("app.js"), "default").unwrap();
+    std::fs::write(site.join("assets").join("extra.js"), "extra").unwrap();
+    std::fs::write(override_dir.join("assets").join("app.js"), "override").unwrap();
+
+    let mut config = AppConfig::defaults();
+    config.path.media = dir.path().join("media");
+    config.path.cache = dir.path().join("cache");
+    config.path.site = site;
+    config.path.site_override = override_dir;
+    let config = Arc::new(config);
+    let state = AppState::new(test_pool().await, config);
+    let app = app(state);
+
+    let (status, _, body) = send(&app, "/assets/app.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"override");
+
+    // Files missing from the override tree fall through to the default site.
+    let (status, _, body) = send(&app, "/assets/extra.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"extra");
 
     drop(dir);
 }

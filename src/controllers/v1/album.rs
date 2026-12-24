@@ -283,6 +283,18 @@ pub async fn update_album(
             if value.is_empty() {
                 return Err(AppError::field("pathName", "must not be empty"));
             }
+            if value.contains('/') || value.contains('\\') {
+                return Err(AppError::field(
+                    "pathName",
+                    "must not contain path separators",
+                ));
+            }
+            if crate::library::is_reserved_media_name(&value) {
+                return Err(AppError::field(
+                    "pathName",
+                    "is reserved by Wepics (.wepics and Users are not allowed)",
+                ));
+            }
             value
         }
         None => album.path_name.clone(),

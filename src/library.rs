@@ -71,6 +71,13 @@ pub async fn album_dir(pool: &SqlitePool, config: &AppConfig, album_id: i64) -> 
     Some(base.join(safe_rel_path(&rel_path)?))
 }
 
+/// Names reserved under the media root. They hold Wepics metadata/export
+/// folders and must not become albums or sources.
+pub fn is_reserved_media_name(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case(".wepics") || name.eq_ignore_ascii_case("users")
+}
+
 pub fn safe_rel_path(rel_path: &str) -> Option<PathBuf> {
     if rel_path.is_empty() {
         return Some(PathBuf::new());
@@ -80,7 +87,12 @@ pub fn safe_rel_path(rel_path: &str) -> Option<PathBuf> {
     }
     let mut out = PathBuf::new();
     for segment in rel_path.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." || segment.contains('\\') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains('\\')
+            || is_reserved_media_name(segment)
+        {
             return None;
         }
         out.push(segment);
@@ -579,4 +591,20 @@ pub async fn active_album_ids(pool: &SqlitePool) -> Result<HashSet<i64>, sqlx::E
         .into_iter()
         .filter_map(|(id, active)| active.then_some(id))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_media_names_and_paths_are_rejected() {
+        for name in [".wepics", "Users", "users", "USERS"] {
+            assert!(is_reserved_media_name(name), "should reject {name}");
+        }
+        assert!(!is_reserved_media_name("Photos"));
+        assert!(safe_rel_path("Users/album").is_none());
+        assert!(safe_rel_path(".wepics/index.db").is_none());
+        assert!(safe_rel_path("Photos/Sub").is_some());
+    }
 }

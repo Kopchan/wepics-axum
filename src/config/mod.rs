@@ -2,8 +2,8 @@
 //!
 //! Values are layered, from lowest to highest priority:
 //!
-//! 1. `config.toml` (by default `data/config/config.toml`; the file is created
-//!    with documented defaults when it is missing),
+//! 1. `server.toml` (legacy fallback `config.toml`; created with documented
+//!    defaults when it is missing),
 //! 2. environment variables (`SERVE_HTTP_PORT`, `PATH_DATA`, ...),
 //! 3. command-line flags (`--serve-http-port`, `--path-data`, ...).
 //!
@@ -22,8 +22,9 @@
 //! https_port = 33643
 //!
 //! [path]
-//! data = "data"
-//! public = "public"
+//! # defaults are resolved from the installation layout
+//! # data = "data"
+//! # site = "site"
 //!
 //! [indexer]
 //! image_extensions = ["jpg", "png"]
@@ -62,22 +63,22 @@
 //! `thumbnail` + `transcode`.
 //!
 //! Relative paths are resolved against the same base as the defaults: the
-//! executable's directory in an installed layout, or the working directory
-//! during development.
+//! application root in the all-in-one layout, or the working directory during
+//! development. Installed layouts get absolute defaults from `wepics-paths`.
 //!
 //! All storage defaults hang off a single root folder, [`PathConfig::data`]
 //! (`PATH_DATA`, `data` by default):
 //!
 //! ```text
-//! data/media              PATH_MEDIA
-//! data/cache              PATH_CACHE (previews + compressed frontend)
-//! data/cache/public       precompressed static files (.br / .gz)
-//! data/cache/frames/v1    extracted video/animation frames (lossless PNG)
-//! data/database/wepics.db PATH_DATABASE
-//! data/cert/cert.pem      SERVE_TLS_CERT, generated when missing
-//! data/cert/key.pem       SERVE_TLS_KEY,  generated when missing
-//! data/config/config.toml PATH_CONFIG
-//! data/logs/              app_file, access_file (LOG_*)
+//! <data>/media              PATH_MEDIA
+//! <cache>/                  PATH_CACHE (previews + compressed site)
+//! <cache>/site              precompressed static files (.br / .gz)
+//! <cache>/frames/v1         extracted video/animation frames (lossless PNG)
+//! <data>/database/wepics.db PATH_DATABASE
+//! <certificate>/cert.pem    SERVE_TLS_CERT, generated when missing
+//! <certificate>/key.pem     SERVE_TLS_KEY, generated when missing
+//! <config>/server.toml      PATH_CONFIG
+//! <logs>/                   app_file, access_file (LOG_*)
 //! ```
 
 mod loader;
@@ -111,8 +112,18 @@ pub const DEFAULT_DATA_DIR: &str = match option_env!("WEPICS_DATA_DIR") {
     Some(dir) if !dir.is_empty() => dir,
     _ => "data",
 };
-pub const DEFAULT_PUBLIC_DIR: &str = "public";
-pub const DEFAULT_CONFIG_FILE: &str = "config.toml";
+pub const DEFAULT_SITE_DIR: &str = "site";
+pub const LEGACY_SITE_DIR: &str = "public";
+pub const DEFAULT_SITE_OVERRIDE_DIR: &str = "site-override";
+pub const DEFAULT_CERTIFICATE_DIR: &str = "certificate";
+pub const DEFAULT_CACHE_DIR: &str = "cache";
+pub const DEFAULT_LOGS_DIR: &str = "logs";
+pub const DEFAULT_RUNTIME_DIR: &str = "run";
+pub const CONFIG_DIR: &str = "config";
+pub const DEFAULT_CONFIG_FILE: &str = "server.toml";
+pub const LEGACY_CONFIG_FILE: &str = "config.toml";
+pub const DEFAULT_DATABASE_DIR: &str = "database";
+pub const DEFAULT_LIBRARY_EXPORTS_DIR: &str = "libraries";
 pub const DEFAULT_HTTP_PORT: u16 = 33680;
 pub const DEFAULT_HTTPS_PORT: u16 = 33643;
 pub const DEFAULT_BIND_ATTEMPTS: u16 = 100;
@@ -166,18 +177,30 @@ fn socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
 /// Filesystem layout.
 #[derive(Debug, Clone)]
 pub struct PathConfig {
-    /// Location of the loaded `config.toml`.
+    /// Location of the loaded `server.toml` (or legacy `config.toml`).
     pub config: PathBuf,
-    /// Root for everything the server writes (media, cache, database, certs).
+    /// Root for writable server state (database, media, certificates, logs
+    /// unless overridden separately).
     pub data: PathBuf,
     pub media: PathBuf,
     pub cache: PathBuf,
-    pub public: PathBuf,
+    /// Built frontend resources (`site/` or `Site/`; legacy `public/`).
+    pub site: PathBuf,
+    /// User overrides of files in [`Self::site`].
+    pub site_override: PathBuf,
     /// SQLite file used when `database_url` is not set.
     pub database: PathBuf,
     /// Explicit SQLite connection string. When `None`, [`Self::database`] is
     /// used instead, which avoids URL-escaping issues with Windows paths.
     pub database_url: Option<String>,
+    /// Directory for generated/configured TLS certificates.
+    pub certificate: PathBuf,
+    /// Directory for file log sinks.
+    pub logs: PathBuf,
+    /// Runtime directory for PID files and future sockets.
+    pub runtime: PathBuf,
+    /// Installed Windows/macOS layouts use UpperCamelCase cache subfolders.
+    pub uppercase_dirs: bool,
 }
 
 /// Whether the library uses the single `path.media` root or the virtual tree
@@ -327,12 +350,17 @@ impl AppConfig {
                 tls_key: None,
             },
             path: PathConfig {
-                config: data.join("config").join(DEFAULT_CONFIG_FILE),
+                config: PathBuf::from(CONFIG_DIR).join(DEFAULT_CONFIG_FILE),
                 media: data.join("media"),
                 cache: data.join("cache"),
-                public: PathBuf::from(DEFAULT_PUBLIC_DIR),
+                site: PathBuf::from(DEFAULT_SITE_DIR),
+                site_override: PathBuf::from(DEFAULT_SITE_OVERRIDE_DIR),
                 database: data.join("database").join("wepics.db"),
                 database_url: None,
+                certificate: data.join(DEFAULT_CERTIFICATE_DIR),
+                logs: data.join(DEFAULT_LOGS_DIR),
+                runtime: data.join(DEFAULT_RUNTIME_DIR),
+                uppercase_dirs: false,
                 data,
             },
             media: MediaConfig::default(),
@@ -365,7 +393,7 @@ impl AppConfig {
         }
     }
 
-    /// Loads the three layers: `config.toml`, environment, command line.
+    /// Loads the three layers: `server.toml`, environment, command line.
     ///
     /// The configuration file is created with documented defaults when it does
     /// not exist. The path can be changed with `--path-config` or
@@ -374,20 +402,29 @@ impl AppConfig {
         loader::load()
     }
 
-    /// Directory with precompressed copies of [`PathConfig::public`].
+    /// Directory with precompressed copies of [`PathConfig::site`].
     ///
-    /// Mirrors the frontend tree: `public/assets/app.js` becomes
-    /// `cache/public/assets/app.js.br` and `...app.js.gz`.
+    /// Mirrors the frontend tree: `site/assets/app.js` becomes
+    /// `<cache>/site/assets/app.js.br` and `...app.js.gz`.
+    pub fn compressed_site_dir(&self) -> PathBuf {
+        self.path.cache.join(if self.path.uppercase_dirs {
+            "Site"
+        } else {
+            "site"
+        })
+    }
+
+    /// Legacy alias kept for call sites that still use the old name.
     pub fn compressed_public_dir(&self) -> PathBuf {
-        self.path.cache.join("public")
+        self.compressed_site_dir()
     }
 
     pub fn default_tls_cert(&self) -> PathBuf {
-        self.path.data.join("cert").join("cert.pem")
+        self.path.certificate.join("cert.pem")
     }
 
     pub fn default_tls_key(&self) -> PathBuf {
-        self.path.data.join("cert").join("key.pem")
+        self.path.certificate.join("key.pem")
     }
 
     /// Certificate/key pair that should be served.
@@ -416,25 +453,33 @@ impl AppConfig {
         custom && !usable
     }
 
+    fn cache_subdir(&self, lower: &str, upper: &str) -> PathBuf {
+        self.path.cache.join(if self.path.uppercase_dirs {
+            upper
+        } else {
+            lower
+        })
+    }
+
     /// Root directory used to store previews.
     pub fn thumb_dir(&self) -> PathBuf {
-        self.path.cache.join("thumbs").join("v1")
+        self.cache_subdir("thumbs", "Thumbs").join("v1")
     }
 
     /// Directory holding original-size frames extracted from videos and
     /// animations. Other preview sizes are derived from these files.
     pub fn frames_dir(&self) -> PathBuf {
-        self.path.cache.join("frames").join("v1")
+        self.cache_subdir("frames", "Frames").join("v1")
     }
 
     /// Root directory used to store cached video transcodes.
     pub fn transcode_dir(&self) -> PathBuf {
-        self.path.cache.join("transc").join("v1")
+        self.cache_subdir("transc", "Transc").join("v1")
     }
 
     /// Directory used by sinks that specify `filename` instead of `file`.
     pub fn log_dir(&self) -> PathBuf {
-        self.path.data.join("logs")
+        self.path.logs.clone()
     }
 }
 
@@ -455,8 +500,8 @@ mod tests {
             root.join("database").join("wepics.db")
         );
         assert_eq!(
-            config.compressed_public_dir(),
-            root.join("cache").join("public")
+            config.compressed_site_dir(),
+            root.join("cache").join("site")
         );
         assert_eq!(
             config.frames_dir(),
@@ -464,7 +509,7 @@ mod tests {
         );
         assert_eq!(
             config.default_tls_cert(),
-            root.join("cert").join("cert.pem")
+            root.join("certificate").join("cert.pem")
         );
         assert_eq!(config.preview.sizes, DEFAULT_PREVIEW_SIZES.to_vec());
     }
@@ -490,17 +535,22 @@ mod tests {
     fn missing_custom_certificates_fall_back_to_defaults() {
         let mut config = AppConfig::defaults();
         config.path.data = PathBuf::from("wepics-data");
+        config.path.certificate = PathBuf::from("wepics-data").join("certificate");
         config.serve.tls_cert = Some(PathBuf::from("definitely/not/here/cert.pem"));
         config.serve.tls_key = Some(PathBuf::from("definitely/not/here/key.pem"));
 
         let (cert, key) = config.tls_paths();
         assert_eq!(
             cert,
-            PathBuf::from("wepics-data").join("cert").join("cert.pem")
+            PathBuf::from("wepics-data")
+                .join("certificate")
+                .join("cert.pem")
         );
         assert_eq!(
             key,
-            PathBuf::from("wepics-data").join("cert").join("key.pem")
+            PathBuf::from("wepics-data")
+                .join("certificate")
+                .join("key.pem")
         );
         assert!(config.tls_custom_paths_missing());
     }

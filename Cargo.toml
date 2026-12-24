@@ -10,6 +10,7 @@ edition = "2024"
 
 
 [dependencies]
+wepics-paths = { path = "wepics-paths" }
 # --- Web Server & Async Runtime ---
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls"] }
@@ -103,14 +104,14 @@ description = "Wepics Server — Media Gallery"
 identifier = "com.wepics.wepicserv"
 # The launcher is the user-facing binary; the server runs next to it.
 binaries = [
-    { path = "wepics", main = true },
+    { path = "wepics-launcher", main = true },
     { path = "wepics-server", main = false },
 ]
-# The installer copies these next to the binary. `path.public` then resolves to
-# `public` beside the executable, together with the `data` root. `runtime/tools`
+# The installer copies these next to the binary. `path.site` then resolves to
+# `site` beside the executable, together with the `data` root. `runtime/tools`
 # is built by `just tools-stage` and becomes `tools/ffmpeg` + `tools/vips`.
 resources = [
-    { src = "public", target = "public" },
+    { src = "site", target = "site" },
     { src = "runtime/tools", target = "tools" },
 ]
 icons = [

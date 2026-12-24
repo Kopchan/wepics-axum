@@ -4576,6 +4576,7 @@ dependencies = [
  "utoipa",
  "utoipa-swagger-ui",
  "vips",
+ "wepics-paths",
  "winresource",
  "xxhash-rust",
 ]

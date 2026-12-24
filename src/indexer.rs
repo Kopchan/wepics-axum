@@ -1408,7 +1408,10 @@ async fn count_tree(
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if name.starts_with('.') || !is_safe_segment(&name) {
+            if name.starts_with('.')
+                || crate::library::is_reserved_media_name(&name)
+                || !is_safe_segment(&name)
+            {
                 continue;
             }
 
@@ -1703,7 +1706,10 @@ async fn collect_flat_entries(
                 );
                 continue;
             };
-            if name.starts_with('.') || !is_safe_segment(&name) {
+            if name.starts_with('.')
+                || crate::library::is_reserved_media_name(&name)
+                || !is_safe_segment(&name)
+            {
                 continue;
             }
             let file_type = match entry.file_type().await {
@@ -1785,7 +1791,10 @@ async fn classify_entries(
             );
             continue;
         };
-        if name.starts_with('.') || !is_safe_segment(&name) {
+        if name.starts_with('.')
+            || crate::library::is_reserved_media_name(&name)
+            || !is_safe_segment(&name)
+        {
             continue;
         }
 

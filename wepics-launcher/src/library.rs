@@ -451,6 +451,9 @@ impl Store {
         if name.contains('/') || name.contains('\\') {
             bail!("the album name must not contain path separators");
         }
+        if is_reserved_media_name(name) {
+            bail!("`{name}` is reserved by Wepics (.wepics and Users are not allowed)");
+        }
         let name = name.to_string();
         self.block(async {
             let parent_path: String = sqlx::query_scalar("SELECT path FROM albums WHERE id = ?1")
@@ -606,6 +609,9 @@ impl Store {
         }
         if name.contains('/') || name.contains('\\') {
             bail!("the album name must not contain path separators");
+        }
+        if is_reserved_media_name(name) {
+            bail!("`{name}` is reserved by Wepics (.wepics and Users are not allowed)");
         }
         let name = name.to_string();
         let pool = self.pool.clone();
@@ -1628,6 +1634,11 @@ async fn load_albums(pool: &SqlitePool) -> Result<Vec<AlbumNode>, sqlx::Error> {
     Ok(nodes)
 }
 
+fn is_reserved_media_name(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case(".wepics") || name.eq_ignore_ascii_case("users")
+}
+
 fn subtree_ids(album_id: i64, albums: &[AlbumNode]) -> Vec<i64> {
     let mut children: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
     for album in albums {
@@ -1676,7 +1687,7 @@ async fn import_directory_tree(
     };
     for entry in read_dir.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || name.is_empty() {
+        if name.starts_with('.') || name.is_empty() || is_reserved_media_name(&name) {
             continue;
         }
         let path = entry.path();
