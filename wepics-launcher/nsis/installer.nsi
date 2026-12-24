@@ -527,6 +527,36 @@ FunctionEnd
 
 Page custom PageOptions PageOptionsLeave
 
+; 6. Choose install directory
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW DirectoryPageShow
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryPageLeave
+!insertmacro MUI_PAGE_DIRECTORY
+
+Function DirectoryPageShow
+  Call GetDefaultInstallDir
+  ${If} $InstallPortableMode == "1"
+    EnableWindow $mui.DirectoryPage.Directory 1
+    EnableWindow $mui.DirectoryPage.BrowseButton 1
+    SendMessage $mui.DirectoryPage.Directory ${WM_SETTEXT} 0 "STR:$INSTDIR"
+  ${Else}
+    StrCpy $INSTDIR "$R0"
+    SendMessage $mui.DirectoryPage.Directory ${WM_SETTEXT} 0 "STR:$INSTDIR"
+    EnableWindow $mui.DirectoryPage.Directory 0
+    EnableWindow $mui.DirectoryPage.BrowseButton 0
+  ${EndIf}
+FunctionEnd
+
+Function DirectoryPageLeave
+  ${If} $InstallPortableMode == "1"
+    StrCpy $InstallPortableDir "$INSTDIR"
+  ${Else}
+    Call GetDefaultInstallDir
+    StrCpy $INSTDIR "$R0"
+    StrCpy $InstallPortableDir "$INSTDIR"
+  ${EndIf}
+FunctionEnd
+
 Function ComputeInstallAllUsers
   !if "${INSTALLMODE}" == "perMachine"
     StrCpy $InstallAllUsers "1"
@@ -1216,18 +1246,30 @@ Function un.onInit
 FunctionEnd
 
 Function un.RemoveShimFromPath
-  StrCpy $0 ""
+  StrCpy $R0 ""
   ${If} $INSTDIR == "$LOCALAPPDATA\Programs\Wepics\Server"
-    StrCpy $0 "$LOCALAPPDATA\Programs\Wepics\Shims"
+    StrCpy $R0 "$LOCALAPPDATA\Programs\Wepics\Shims"
   ${ElseIf} $INSTDIR == "$PROGRAMFILES64\Wepics\Server"
-    StrCpy $0 "$PROGRAMFILES64\Wepics\Shims"
+    StrCpy $R0 "$PROGRAMFILES64\Wepics\Shims"
   ${Else}
-    StrCpy $0 "$INSTDIR\shims"
+    StrCpy $R0 "$INSTDIR\shims"
   ${EndIf}
-  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_REMOVE_PATH", t "$0")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_REMOVE_PATH", t "$R0")'
   nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$env:WEPICS_REMOVE_PATH; foreach ($$s in @("User","Machine")) { $$p=[Environment]::GetEnvironmentVariable("Path",$$s); if ($$p) { $$n=((($$p -split ";") | Where-Object { $$_ -and $$_.TrimEnd("\\") -ne $$d.TrimEnd("\\") }) -join ";"); [Environment]::SetEnvironmentVariable("Path",$$n,$$s) } }"'
   Pop $0
   Pop $1
+  Delete "$R0\wepics.cmd"
+  Delete "$R0\wepics-launcher.cmd"
+  Delete "$R0\wepics-server.cmd"
+  RMDir /r "$R0"
+  ; Also clean the old in-install shim locations.
+  Delete "$INSTDIR\Shims\wepics.cmd"
+  Delete "$INSTDIR\Shims\wepics-launcher.cmd"
+  Delete "$INSTDIR\shims\wepics.cmd"
+  Delete "$INSTDIR\shims\wepics-launcher.cmd"
+  Delete "$INSTDIR\shims\wepics-server.cmd"
+  RMDir /r "$INSTDIR\Shims"
+  RMDir /r "$INSTDIR\shims"
 FunctionEnd
 
 Section Uninstall
