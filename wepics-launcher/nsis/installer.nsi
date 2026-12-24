@@ -80,10 +80,7 @@ Var InstallInternalMediaDir
 Var InstallInternalDatabaseDir
 Var InstallOverrideDir
 Var InstallPortableMode
-Var InstallPortableDir
 Var PortableCheckbox
-Var PortableDirEdit
-Var PortableBrowseButton
 Var PassiveMode
 Var FinishLibraryCheckbox
 
@@ -370,26 +367,6 @@ Function CheckDockerClick
   ${EndIf}
 FunctionEnd
 
-Function BrowsePortableClick
-  ${NSD_GetText} $PortableDirEdit $0
-  nsDialogs::SelectFolderDialog "Select the portable installation folder" "$0"
-  Pop $0
-  ${If} $0 != "error"
-    ${NSD_SetText} $PortableDirEdit "$0"
-  ${EndIf}
-FunctionEnd
-
-Function PortableToggleClick
-  ${NSD_GetState} $PortableCheckbox $0
-  ${If} $0 == ${BST_CHECKED}
-    EnableWindow $PortableDirEdit 1
-    EnableWindow $PortableBrowseButton 1
-  ${Else}
-    EnableWindow $PortableDirEdit 0
-    EnableWindow $PortableBrowseButton 0
-  ${EndIf}
-FunctionEnd
-
 Function PageOptions
   Call SkipIfPassive
   Call DetectDocker
@@ -422,21 +399,12 @@ Function PageOptions
     ${NSD_OnClick} $CheckDockerButton CheckDockerClick
   ${EndIf}
 
-  ${NSD_CreateCheckbox} 0 80u 100% 12u "Add wepics to PATH"
+  ${NSD_CreateCheckbox} 0 86u 100% 12u "Add wepics to PATH"
   Pop $PathCheckbox
-  ${NSD_CreateCheckbox} 0 94u 100% 12u "Start Wepics Server automatically"
+  ${NSD_CreateCheckbox} 0 102u 100% 12u "Start Wepics Server automatically"
   Pop $AutostartCheckbox
-  ${NSD_CreateCheckbox} 0 108u 100% 12u "Trust the local self-signed HTTPS certificate"
+  ${NSD_CreateCheckbox} 0 118u 100% 12u "Trust the local self-signed HTTPS certificate"
   Pop $TrustCertCheckbox
-
-  ${NSD_CreateCheckbox} 0 124u 100% 12u "Install to my own folder (portable, all-in-one)"
-  Pop $PortableCheckbox
-  ${NSD_CreateText} 10u 140u 200u 12u "$InstallPortableDir"
-  Pop $PortableDirEdit
-  ${NSD_CreateButton} 215u 139u 50u 14u "Browse..."
-  Pop $PortableBrowseButton
-  ${NSD_OnClick} $PortableCheckbox PortableToggleClick
-  ${NSD_OnClick} $PortableBrowseButton BrowsePortableClick
 
   ${If} $OptionsPageVisited == "1"
     ${If} $InstallEngine == "docker"
@@ -453,29 +421,14 @@ Function PageOptions
     ${If} $InstallTrustCert == "1"
       SendMessage $TrustCertCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
     ${EndIf}
-    ${If} $InstallPortableMode == "1"
-      SendMessage $PortableCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
-      EnableWindow $PortableDirEdit 1
-      EnableWindow $PortableBrowseButton 1
-    ${Else}
-      EnableWindow $PortableDirEdit 0
-      EnableWindow $PortableBrowseButton 0
-    ${EndIf}
   ${Else}
     StrCpy $InstallEngine "native"
     StrCpy $InstallAddPath "1"
     StrCpy $InstallAutostart "1"
     StrCpy $InstallTrustCert "0"
-    ${If} $InstallPortableMode != "1"
-      StrCpy $InstallPortableMode "0"
-      StrCpy $InstallPortableDir "$LOCALAPPDATA\Wepics\Portable"
-    ${EndIf}
-    ${NSD_SetText} $PortableDirEdit "$InstallPortableDir"
     SendMessage $NativeRadio ${BM_SETCHECK} ${BST_CHECKED} 0
     SendMessage $PathCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
     SendMessage $AutostartCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
-    EnableWindow $PortableDirEdit 0
-    EnableWindow $PortableBrowseButton 0
   ${EndIf}
 
   nsDialogs::Show
@@ -494,34 +447,74 @@ Function PageOptionsLeave
   ${Else}
     StrCpy $InstallEngine "native"
   ${EndIf}
-  ${NSD_GetState} $PortableCheckbox $0
-  ${If} $0 == ${BST_CHECKED}
-    StrCpy $InstallPortableMode "1"
-    ${NSD_GetText} $PortableDirEdit $InstallPortableDir
-    ${If} $InstallPortableDir == ""
-      StrCpy $InstallPortableDir "$LOCALAPPDATA\Wepics\Portable"
-    ${EndIf}
-    StrCpy $INSTDIR "$InstallPortableDir"
-  ${Else}
-    StrCpy $InstallPortableMode "0"
-  ${EndIf}
   StrCpy $OptionsPageVisited "1"
 FunctionEnd
 
 Page custom PageOptions PageOptionsLeave
 
-; 6. Choose install directory (skipped when installing to a portable folder)
-Function SkipDirectoryIfPortable
-  ${If} $PassiveMode == 1
-    Abort
+; 6. Choose install directory. The checkbox switches between the default
+; installed layout and a portable/all-in-one folder of the user's choice.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW DirectoryPageShow
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryPageLeave
+!insertmacro MUI_PAGE_DIRECTORY
+
+Function DirectoryPageShow
+  ; MUI already resolved the standard controls before calling this callback.
+  System::Call 'USER32::CreateWindowEx(i${__NSD_CheckBox_EXSTYLE},t"${__NSD_CheckBox_CLASS}",t "Install to my own folder (portable, all-in-one)",i${__NSD_CheckBox_STYLE}|${WS_TABSTOP},i 38,i 125,i 360,i 16,i$mui.DirectoryPage,i 0,i 0,i 0)i.s'
+  Pop $PortableCheckbox
+  SendMessage $HWNDPARENT ${WM_GETFONT} 0 0 $1
+  SendMessage $PortableCheckbox ${WM_SETFONT} $1 1
+  ${NSD_OnClick} $PortableCheckbox PortableToggleClick
+
+  Call ComputeInstallAllUsers
+  ${If} $InstallAllUsers == "1"
+    StrCpy $R0 "$PROGRAMFILES64\Wepics\Server"
+  ${Else}
+    StrCpy $R0 "$LOCALAPPDATA\Programs\Wepics\Server"
   ${EndIf}
   ${If} $InstallPortableMode == "1"
-    Abort
+    SendMessage $PortableCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+    EnableWindow $mui.DirectoryPage.Directory 1
+    EnableWindow $mui.DirectoryPage.BrowseButton 1
+    SendMessage $mui.DirectoryPage.Directory ${WM_SETTEXT} 0 "STR:$INSTDIR"
+  ${Else}
+    SendMessage $PortableCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
+    StrCpy $INSTDIR "$R0"
+    SendMessage $mui.DirectoryPage.Directory ${WM_SETTEXT} 0 "STR:$INSTDIR"
+    EnableWindow $mui.DirectoryPage.Directory 0
+    EnableWindow $mui.DirectoryPage.BrowseButton 0
   ${EndIf}
 FunctionEnd
 
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipDirectoryIfPortable
-!insertmacro MUI_PAGE_DIRECTORY
+Function PortableToggleClick
+  SendMessage $PortableCheckbox ${BM_GETCHECK} 0 0 $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $InstallPortableMode "1"
+    EnableWindow $mui.DirectoryPage.Directory 1
+    EnableWindow $mui.DirectoryPage.BrowseButton 1
+  ${Else}
+    StrCpy $InstallPortableMode "0"
+    Call ComputeInstallAllUsers
+    ${If} $InstallAllUsers == "1"
+      StrCpy $INSTDIR "$PROGRAMFILES64\Wepics\Server"
+    ${Else}
+      StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Wepics\Server"
+    ${EndIf}
+    SendMessage $mui.DirectoryPage.Directory ${WM_SETTEXT} 0 "STR:$INSTDIR"
+    EnableWindow $mui.DirectoryPage.Directory 0
+    EnableWindow $mui.DirectoryPage.BrowseButton 0
+  ${EndIf}
+FunctionEnd
+
+Function DirectoryPageLeave
+  SendMessage $PortableCheckbox ${BM_GETCHECK} 0 0 $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $InstallPortableMode "1"
+  ${Else}
+    StrCpy $InstallPortableMode "0"
+  ${EndIf}
+FunctionEnd
 
 Function ComputeInstallAllUsers
   !if "${INSTALLMODE}" == "perMachine"
@@ -818,11 +811,9 @@ Function .onInit
   StrCpy $InstallDatabaseMode "internal"
   StrCpy $StoragePageVisited "0"
   StrCpy $InstallPortableMode "0"
-  StrCpy $InstallPortableDir "$LOCALAPPDATA\Wepics\Portable"
   ${GetOptions} $CMDLINE "/PORTABLE" $R0
   IfErrors portable_cli_done 0
     StrCpy $InstallPortableMode "1"
-    StrCpy $InstallPortableDir "$R0"
     StrCpy $INSTDIR "$R0"
   portable_cli_done:
   ${GetOptions} $CMDLINE "/DOCKER" $R0
@@ -1322,22 +1313,17 @@ Section Uninstall
 SectionEnd
 
 Function RestorePreviousInstallLocation
-  ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-  ${If} $4 != ""
-    StrCpy $INSTDIR $4
-  ${Else}
-    !if "${INSTALLMODE}" == "perMachine"
+  !if "${INSTALLMODE}" == "perMachine"
+    StrCpy $INSTDIR "$PROGRAMFILES64\Wepics\Server"
+  !else if "${INSTALLMODE}" == "currentUser"
+    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Wepics\Server"
+  !else
+    ${If} $MultiUser.InstallMode == "AllUsers"
       StrCpy $INSTDIR "$PROGRAMFILES64\Wepics\Server"
-    !else if "${INSTALLMODE}" == "currentUser"
+    ${Else}
       StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Wepics\Server"
-    !else
-      ${If} $MultiUser.InstallMode == "AllUsers"
-        StrCpy $INSTDIR "$PROGRAMFILES64\Wepics\Server"
-      ${Else}
-        StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Wepics\Server"
-      ${EndIf}
-    !endif
-  ${EndIf}
+    ${EndIf}
+  !endif
 FunctionEnd
 
 Function SkipIfPassive
