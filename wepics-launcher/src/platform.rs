@@ -391,24 +391,7 @@ pub fn add_to_system_path(dir: &Path) -> Result<()> {
 
     #[cfg(windows)]
     {
-        let current = windows_path("Machine");
-        let mut entries: Vec<PathBuf> = std::env::split_paths(&current).collect();
-        if !entries.iter().any(|entry| same_path(entry, dir)) {
-            entries.push(dir.to_path_buf());
-            let joined = std::env::join_paths(entries).context("cannot build machine PATH")?;
-            let mut command = hidden("powershell");
-            command.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[Environment]::SetEnvironmentVariable('Path', $env:WEPICS_NEW_PATH, 'Machine')",
-            ]);
-            command.env("WEPICS_NEW_PATH", joined);
-            let status = command.status().context("cannot run powershell")?;
-            if !status.success() {
-                bail!("cannot update the machine PATH");
-            }
-        }
+        update_windows_path("add", "Machine", dir)?;
     }
 
     Ok(())
@@ -694,26 +677,89 @@ fn windows_remove_integration(layout: &Layout, system: bool) -> Result<()> {
     Ok(())
 }
 
+/// Update one PATH entry atomically from PowerShell: read the raw registry value
+/// without expanding `%VARIABLES%`, preserve the value kind, and leave PATH
+/// untouched if the value cannot be read or is already in the desired state.
 #[cfg(windows)]
-fn remove_from_windows_path(dir: &Path, scope: &str) -> Result<()> {
-    let current = windows_path(scope);
-    if current.is_empty() {
-        return Ok(());
+const UPDATE_WINDOWS_PATH_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$op = $env:WEPICS_PATH_OP
+$scope = $env:WEPICS_PATH_SCOPE
+$dir = $env:WEPICS_PATH_DIR
+if ([string]::IsNullOrWhiteSpace($dir)) { exit 2 }
+if ($scope -eq 'User') {
+  $root = [Microsoft.Win32.Registry]::CurrentUser
+  $sub = 'Environment'
+} elseif ($scope -eq 'Machine') {
+  $root = [Microsoft.Win32.Registry]::LocalMachine
+  $sub = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+} else { exit 2 }
+function Normalize-PathEntry($value) {
+  if ($null -eq $value) { return '' }
+  $t = ([string]$value).Trim()
+  $q = [string][char]34
+  if (($t.Length -ge 2) -and $t.StartsWith($q) -and $t.EndsWith($q)) { $t = $t.Substring(1, $t.Length - 2) }
+  $t = $t.TrimEnd([char]92)
+  if ($t -eq '') { return '' }
+  return $t.ToLowerInvariant()
+}
+$target = Normalize-PathEntry $dir
+if ($target -eq '') { exit 2 }
+try { $key = $root.OpenSubKey($sub, $true) } catch { exit 3 }
+if ($null -eq $key) { exit 3 }
+try {
+  $raw = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  if ($null -eq $raw) { $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString } else { $kind = $key.GetValueKind('Path') }
+} catch { $key.Close(); exit 4 }
+$rawText = if ($null -eq $raw) { '' } else { [string]$raw }
+if ($op -eq 'remove') {
+  if ($null -eq $raw) { $key.Close(); exit 0 }
+  $kept = New-Object System.Collections.Generic.List[string]
+  $changed = $false
+  foreach ($entry in ($rawText -split ';')) {
+    if ((Normalize-PathEntry $entry) -eq $target) { $changed = $true } else { $kept.Add([string]$entry) }
+  }
+  if (-not $changed) { $key.Close(); exit 0 }
+  $newText = $kept -join ';'
+} elseif ($op -eq 'add') {
+  if ($rawText -ne '') {
+    foreach ($entry in ($rawText -split ';')) {
+      if ((Normalize-PathEntry $entry) -eq $target) { $key.Close(); exit 0 }
     }
-    let entries: Vec<PathBuf> = std::env::split_paths(&current)
-        .filter(|entry| !same_path(entry, dir))
-        .collect();
-    let joined = std::env::join_paths(entries).context("cannot build the new PATH")?;
-    let script =
-        format!("[Environment]::SetEnvironmentVariable('Path', $env:WEPICS_NEW_PATH, '{scope}')");
+  }
+  if ($rawText -eq '') { $newText = $dir }
+  elseif ($rawText.EndsWith(';')) { $newText = $rawText + $dir }
+  else { $newText = $rawText + ';' + $dir }
+} else { $key.Close(); exit 2 }
+try { $key.SetValue('Path', $newText, $kind) } catch { $key.Close(); exit 5 }
+$key.Close()
+exit 0
+"#;
+
+#[cfg(windows)]
+fn update_windows_path(op: &str, scope: &str, dir: &Path) -> Result<()> {
     let mut command = hidden("powershell");
-    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-    command.env("WEPICS_NEW_PATH", joined);
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        UPDATE_WINDOWS_PATH_SCRIPT,
+    ]);
+    command.env("WEPICS_PATH_OP", op);
+    command.env("WEPICS_PATH_SCOPE", scope);
+    command.env("WEPICS_PATH_DIR", dir.display().to_string());
     let status = command.status().context("cannot run powershell")?;
     if !status.success() {
         bail!("cannot update the Windows {scope} PATH");
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn remove_from_windows_path(dir: &Path, scope: &str) -> Result<()> {
+    update_windows_path("remove", scope, dir)
 }
 
 #[cfg(not(windows))]
@@ -877,32 +923,16 @@ pub fn prepare_system_dirs(data: &Path, media: &Path) -> Result<()> {
 }
 
 pub fn add_to_path(dir: &Path) -> Result<()> {
-    if path_contains(dir) {
-        return Ok(());
-    }
-
     #[cfg(windows)]
     {
-        let current = windows_user_path();
-        let mut entries: Vec<PathBuf> = std::env::split_paths(&current).collect();
-        entries.push(dir.to_path_buf());
-        let joined = std::env::join_paths(entries).context("cannot build the new PATH")?;
-        let mut command = hidden("powershell");
-        command.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Environment]::SetEnvironmentVariable('Path', $env:WEPICS_NEW_PATH, 'User')",
-        ]);
-        command.env("WEPICS_NEW_PATH", joined);
-        let status = command.status().context("cannot run powershell")?;
-        if !status.success() {
-            bail!("cannot update the user PATH");
-        }
+        update_windows_path("add", "User", dir)?;
     }
 
     #[cfg(not(windows))]
     {
+        if path_contains(dir) {
+            return Ok(());
+        }
         let rc = shell_rc_file();
         let block = format!(
             "\n# >>> wepics >>>\ncase \":$PATH:\" in *\":{}:\"*) ;; *) export PATH=\"{}:$PATH\" ;; esac\n# <<< wepics <<<\n",

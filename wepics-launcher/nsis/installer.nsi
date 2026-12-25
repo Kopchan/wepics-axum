@@ -94,6 +94,8 @@ Var InstallHttpPort
 Var InstallHttpsPort
 Var PortCheckExit
 Var PortCheckOutput
+Var PathScriptExit
+Var PathScriptOutput
 Var FinishLibraryCheckbox
 
 Name "${PRODUCTNAME}"
@@ -1190,38 +1192,105 @@ Function WriteShims
   FileClose $0
 FunctionEnd
 
+; NSIS strings are limited to 1024 characters, so ReadRegStr returns an empty
+; string for a long PATH. Read the raw registry value through PowerShell instead,
+; preserve its value kind, and never write PATH when reading it fails.
+!macro WritePathUpdateScript
+  InitPluginsDir
+  FileOpen $0 "$PLUGINSDIR\wepics-path.ps1" w
+  FileWrite $0 '$$ErrorActionPreference = "Stop"$\r$\n'
+  FileWrite $0 '$$op = $$env:WEPICS_PATH_OP$\r$\n'
+  FileWrite $0 '$$scope = $$env:WEPICS_PATH_SCOPE$\r$\n'
+  FileWrite $0 'if ($$scope -eq "User") {$\r$\n'
+  FileWrite $0 '  $$root = [Microsoft.Win32.Registry]::CurrentUser$\r$\n'
+  FileWrite $0 '  $$sub = "Environment"$\r$\n'
+  FileWrite $0 '} elseif ($$scope -eq "Machine") {$\r$\n'
+  FileWrite $0 '  $$root = [Microsoft.Win32.Registry]::LocalMachine$\r$\n'
+  FileWrite $0 '  $$sub = "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"$\r$\n'
+  FileWrite $0 '} else { exit 2 }$\r$\n'
+  FileWrite $0 '$$dirs = @()$\r$\n'
+  FileWrite $0 'foreach ($$d in ($$env:WEPICS_PATH_DIRS -split "\|")) {$\r$\n'
+  FileWrite $0 '  if (-not [string]::IsNullOrWhiteSpace($$d)) { $$dirs += $$d.Trim() }$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileWrite $0 'if ($$dirs.Count -eq 0) { exit 2 }$\r$\n'
+  FileWrite $0 'function Normalize-PathEntry($$value) {$\r$\n'
+  FileWrite $0 '  if ($$null -eq $$value) { return "" }$\r$\n'
+  FileWrite $0 '  $$t = ([string]$$value).Trim()$\r$\n'
+  FileWrite $0 '  $$q = [string][char]34$\r$\n'
+  FileWrite $0 '  if (($$t.Length -ge 2) -and $$t.StartsWith($$q) -and $$t.EndsWith($$q)) { $$t = $$t.Substring(1, $$t.Length - 2) }$\r$\n'
+  FileWrite $0 '  $$t = $$t.TrimEnd([char]92)$\r$\n'
+  FileWrite $0 '  if ($$t -eq "") { return "" }$\r$\n'
+  FileWrite $0 '  return $$t.ToLowerInvariant()$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileWrite $0 '$$targets = @()$\r$\n'
+  FileWrite $0 'foreach ($$d in $$dirs) {$\r$\n'
+  FileWrite $0 '  $$n = Normalize-PathEntry $$d$\r$\n'
+  FileWrite $0 '  if ($$n -eq "") { exit 2 }$\r$\n'
+  FileWrite $0 '  $$targets += $$n$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileWrite $0 'try { $$key = $$root.OpenSubKey($$sub, $$true) } catch { exit 3 }$\r$\n'
+  FileWrite $0 'if ($$null -eq $$key) { exit 3 }$\r$\n'
+  FileWrite $0 'try {$\r$\n'
+  FileWrite $0 '  $$raw = $$key.GetValue("Path", $$null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)$\r$\n'
+  FileWrite $0 '  if ($$null -eq $$raw) { $$kind = [Microsoft.Win32.RegistryValueKind]::ExpandString } else { $$kind = $$key.GetValueKind("Path") }$\r$\n'
+  FileWrite $0 '} catch { $$key.Close(); exit 4 }$\r$\n'
+  FileWrite $0 '$$rawText = if ($$null -eq $$raw) { "" } else { [string]$$raw }$\r$\n'
+  FileWrite $0 'if ($$op -eq "remove") {$\r$\n'
+  FileWrite $0 '  if ($$null -eq $$raw) { $$key.Close(); exit 0 }$\r$\n'
+  FileWrite $0 '  $$kept = New-Object System.Collections.Generic.List[string]$\r$\n'
+  FileWrite $0 '  $$changed = $$false$\r$\n'
+  FileWrite $0 '  foreach ($$entry in ($$rawText -split ";")) {$\r$\n'
+  FileWrite $0 '    $$norm = Normalize-PathEntry $$entry$\r$\n'
+  FileWrite $0 '    if (($$norm -ne "") -and ($$targets -contains $$norm)) { $$changed = $$true } else { $$kept.Add([string]$$entry) }$\r$\n'
+  FileWrite $0 '  }$\r$\n'
+  FileWrite $0 '  if (-not $$changed) { $$key.Close(); exit 0 }$\r$\n'
+  FileWrite $0 '  $$newText = $$kept -join ";"$\r$\n'
+  FileWrite $0 '} elseif ($$op -eq "add") {$\r$\n'
+  FileWrite $0 '  $$dir = $$dirs[0]$\r$\n'
+  FileWrite $0 '  $$target = $$targets[0]$\r$\n'
+  FileWrite $0 '  if ($$rawText -ne "") {$\r$\n'
+  FileWrite $0 '    foreach ($$entry in ($$rawText -split ";")) {$\r$\n'
+  FileWrite $0 '      if ((Normalize-PathEntry $$entry) -eq $$target) { $$key.Close(); exit 0 }$\r$\n'
+  FileWrite $0 '    }$\r$\n'
+  FileWrite $0 '  }$\r$\n'
+  FileWrite $0 '  if ($$rawText -eq "") { $$newText = $$dir }$\r$\n'
+  FileWrite $0 '  elseif ($$rawText.EndsWith(";")) { $$newText = $$rawText + $$dir }$\r$\n'
+  FileWrite $0 '  else { $$newText = $$rawText + ";" + $$dir }$\r$\n'
+  FileWrite $0 '} else { $$key.Close(); exit 2 }$\r$\n'
+  FileWrite $0 'try { $$key.SetValue("Path", $$newText, $$kind) } catch { $$key.Close(); exit 5 }$\r$\n'
+  FileWrite $0 '$$key.Close()$\r$\n'
+  FileWrite $0 'exit 0$\r$\n'
+  FileClose $0
+!macroend
+
+!macro RunPathUpdate
+  !insertmacro WritePathUpdateScript
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\wepics-path.ps1"'
+  Pop $PathScriptExit
+  Pop $PathScriptOutput
+!macroend
+
 Function AddInstallToPath
+  StrCpy $R0 "User"
   !if "${INSTALLMODE}" == "perMachine"
-    ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path"
-    ${If} $0 == ""
-      WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$InstallShimDir"
-    ${Else}
-      WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$0;$InstallShimDir"
-    ${EndIf}
+    StrCpy $R0 "Machine"
   !else if "${INSTALLMODE}" == "currentUser"
-    ReadRegStr $0 HKCU "Environment" "Path"
-    ${If} $0 == ""
-      WriteRegExpandStr HKCU "Environment" "Path" "$InstallShimDir"
-    ${Else}
-      WriteRegExpandStr HKCU "Environment" "Path" "$0;$InstallShimDir"
-    ${EndIf}
+    StrCpy $R0 "User"
   !else
     ${If} $MultiUser.InstallMode == "AllUsers"
-      ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path"
-      ${If} $0 == ""
-        WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$InstallShimDir"
-      ${Else}
-        WriteRegExpandStr HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path" "$0;$InstallShimDir"
-      ${EndIf}
+      StrCpy $R0 "Machine"
     ${Else}
-      ReadRegStr $0 HKCU "Environment" "Path"
-      ${If} $0 == ""
-        WriteRegExpandStr HKCU "Environment" "Path" "$InstallShimDir"
-      ${Else}
-        WriteRegExpandStr HKCU "Environment" "Path" "$0;$InstallShimDir"
-      ${EndIf}
+      StrCpy $R0 "User"
     ${EndIf}
   !endif
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_PATH_OP", t "add")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_PATH_SCOPE", t "$R0")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_PATH_DIRS", t "$InstallShimDir")'
+  !insertmacro RunPathUpdate
+  StrCmp $PathScriptExit "0" path_add_done
+  IfSilent path_add_done
+  MessageBox MB_OK|MB_ICONEXCLAMATION "Wepics could not update PATH. Your PATH was left unchanged.$\r$\n$PathScriptOutput"
+  path_add_done:
 FunctionEnd
 
 Function WriteAutostart
@@ -1416,17 +1485,25 @@ FunctionEnd
 
 Function un.RemoveShimFromPath
   StrCpy $R0 ""
+  StrCpy $R1 "User"
+  StrCpy $R2 ""
   ${If} $INSTDIR == "$LOCALAPPDATA\Programs\Wepics\Server"
     StrCpy $R0 "$LOCALAPPDATA\Programs\Wepics\Shims"
+    StrCpy $R1 "User"
+    StrCpy $R2 "$LOCALAPPDATA\Programs\Wepics\Shims|$INSTDIR\Shims|$INSTDIR\shims"
   ${ElseIf} $INSTDIR == "$PROGRAMFILES64\Wepics\Server"
     StrCpy $R0 "$PROGRAMFILES64\Wepics\Shims"
+    StrCpy $R1 "Machine"
+    StrCpy $R2 "$PROGRAMFILES64\Wepics\Shims|$INSTDIR\Shims|$INSTDIR\shims"
   ${Else}
     StrCpy $R0 "$INSTDIR\shims"
+    StrCpy $R1 "User"
+    StrCpy $R2 "$INSTDIR\shims"
   ${EndIf}
-  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_REMOVE_PATH", t "$R0")'
-  nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d=$env:WEPICS_REMOVE_PATH; foreach ($$s in @("User","Machine")) { $$p=[Environment]::GetEnvironmentVariable("Path",$$s); if ($$p) { $$n=((($$p -split ";") | Where-Object { $$_ -and $$_.TrimEnd("\\") -ne $$d.TrimEnd("\\") }) -join ";"); [Environment]::SetEnvironmentVariable("Path",$$n,$$s) } }"'
-  Pop $0
-  Pop $1
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_PATH_OP", t "remove")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_PATH_SCOPE", t "$R1")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_PATH_DIRS", t "$R2")'
+  !insertmacro RunPathUpdate
   Delete "$R0\wepics.cmd"
   Delete "$R0\wepics-launcher.cmd"
   Delete "$R0\wepics-server.cmd"
