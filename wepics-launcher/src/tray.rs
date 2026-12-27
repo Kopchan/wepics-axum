@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::config::{LauncherConfig, Layout};
@@ -135,7 +135,7 @@ struct TrayUi {
     stop_item: MenuItem,
     restart_item: MenuItem,
     open_item: MenuItem,
-    engine_item: MenuItem,
+    autostart_item: CheckMenuItem,
     tray: TrayIcon,
     last_refresh: Instant,
 }
@@ -149,7 +149,13 @@ impl TrayUi {
         let stop_item = MenuItem::with_id("stop", "Stop", true, None);
         let restart_item = MenuItem::with_id("restart", "Restart", true, None);
         let logs_item = MenuItem::with_id("logs", "Show logs", true, None);
-        let engine_item = MenuItem::with_id("engine", "Switch engine", true, None);
+        let autostart_item = CheckMenuItem::with_id(
+            "autostart",
+            "Autostart",
+            true,
+            platform::autostart_enabled(),
+            None,
+        );
         let config_item = MenuItem::with_id("config", "Edit launcher configuration", true, None);
         let folder_item = MenuItem::with_id("folder", "Open install folder", true, None);
         let quit_item = MenuItem::with_id("quit", "Quit", true, None);
@@ -164,7 +170,7 @@ impl TrayUi {
             &restart_item,
             &PredefinedMenuItem::separator(),
             &logs_item,
-            &engine_item,
+            &autostart_item,
             &config_item,
             &folder_item,
             &PredefinedMenuItem::separator(),
@@ -190,7 +196,7 @@ impl TrayUi {
             stop_item,
             restart_item,
             open_item,
-            engine_item,
+            autostart_item,
             tray,
             last_refresh: Instant::now(),
         };
@@ -201,20 +207,17 @@ impl TrayUi {
     fn refresh(&mut self) {
         let status = engine::status(&self.cfg, &self.layout);
         let running = status.is_running();
+        if running {
+            engine::set_resume_requested(&self.layout, true);
+        }
         let line = engine::status_line(&self.cfg, &self.layout);
         self.status_item.set_text(format!("Status: {line}"));
         self.start_item.set_enabled(!running);
         self.stop_item.set_enabled(running);
         self.restart_item.set_enabled(running);
         self.open_item.set_enabled(running);
-        let next = match self.cfg.engine.mode {
-            crate::config::EngineMode::Native => crate::config::EngineMode::Docker,
-            crate::config::EngineMode::Docker => crate::config::EngineMode::Native,
-        };
-        self.engine_item.set_text(format!(
-            "Switch engine ({} -> {next})",
-            self.cfg.engine.mode
-        ));
+        self.autostart_item
+            .set_checked(platform::autostart_enabled());
         let _ = self
             .tray
             .set_tooltip(Some(format!("Wepics Server - {line}")));
@@ -223,6 +226,22 @@ impl TrayUi {
 
     /// Returns true when the tray should exit.
     fn handle_menu(&mut self, id: &str) -> bool {
+        if id == "quit" {
+            let running = engine::status(&self.cfg, &self.layout).is_running();
+            if running {
+                if let Err(err) = engine::stop(&self.cfg, &self.layout) {
+                    self.status_item.set_text(format!("Error: {err}"));
+                    return false;
+                }
+                // Remember that the server was running when the tray exited,
+                // so the next tray launch (Start menu/autostart) restores it.
+                engine::set_resume_requested(&self.layout, true);
+            } else {
+                engine::set_resume_requested(&self.layout, false);
+            }
+            return true;
+        }
+
         let action = match id {
             "open" => engine::open(&self.cfg, &self.layout),
             "start" => engine::start_from_tray(&mut self.cfg, &self.layout),
@@ -236,13 +255,12 @@ impl TrayUi {
                 };
                 platform::open_path(&target)
             }
-            "engine" => self.switch_engine(),
+            "autostart" => self.toggle_autostart(),
             "config" => setup::edit_config(&self.cfg, &self.layout),
             "folder" => {
                 let _ = std::fs::create_dir_all(&self.layout.install_dir);
                 platform::open_path(&self.layout.install_dir)
             }
-            "quit" => return true,
             _ => Ok(()),
         };
 
@@ -254,30 +272,17 @@ impl TrayUi {
         false
     }
 
-    fn switch_engine(&mut self) -> anyhow::Result<()> {
-        if engine::status(&self.cfg, &self.layout).is_running() {
-            anyhow::bail!("stop the server before switching engines");
+    fn toggle_autostart(&mut self) -> anyhow::Result<()> {
+        let enable = !platform::autostart_enabled();
+        if enable {
+            platform::enable_autostart(&self.layout.launcher_binary(), true)?;
+            self.cfg.startup.enabled = true;
+            self.cfg.startup.with_tray = true;
+        } else {
+            platform::disable_autostart()?;
+            self.cfg.startup.enabled = false;
         }
-        let target = match self.cfg.engine.mode {
-            crate::config::EngineMode::Native => crate::config::EngineMode::Docker,
-            crate::config::EngineMode::Docker => crate::config::EngineMode::Native,
-        };
-        match target {
-            crate::config::EngineMode::Native if !self.layout.server_binary.is_file() => {
-                anyhow::bail!(
-                    "native server is not installed; run `wepics install --engine native`"
-                )
-            }
-            crate::config::EngineMode::Docker if !self.layout.compose_file.is_file() => {
-                anyhow::bail!(
-                    "Docker files are not installed; run `wepics install --engine docker`"
-                )
-            }
-            _ => {}
-        }
-        self.cfg.engine.mode = target;
-        self.cfg.startup.engine = target;
-        self.cfg.save()?;
+        self.cfg.save_to(&self.layout.config_path)?;
         Ok(())
     }
 
@@ -369,8 +374,15 @@ impl winit::application::ApplicationHandler<UserEvent> for TrayUi {
 
 pub fn run(cfg: LauncherConfig) -> Result<()> {
     let layout = Layout::new(&cfg);
+    let restore_server = engine::resume_requested(&layout);
     let _lock = TrayLock::acquire(&layout)?;
     let mut ui = TrayUi::new(cfg)?;
+    if restore_server && !engine::status(&ui.cfg, &ui.layout).is_running() {
+        if let Err(err) = engine::start_from_tray(&mut ui.cfg, &ui.layout) {
+            ui.status_item.set_text(format!("Error: {err}"));
+        }
+        ui.refresh();
+    }
 
     #[cfg(any(windows, target_os = "macos"))]
     {

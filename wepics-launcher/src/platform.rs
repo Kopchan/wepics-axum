@@ -35,33 +35,49 @@ fn hidden(program: &str) -> Command {
 pub fn prepare_process() -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+        use std::fs::OpenOptions;
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{
+            FreeConsole, GetConsoleProcessList, GetConsoleWindow, STD_ERROR_HANDLE,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, ShowWindow};
 
         let mut pids = [0_u32; 2];
         let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
         if count <= 1 {
-            let window = unsafe { GetConsoleWindow() };
-            if !window.is_null() {
-                // A console created for a GUI-launched process (Explorer,
-                // Run key, double-click) becomes visible shortly after the
-                // process starts. An immediate ShowWindow(SW_HIDE) can run
-                // before that and be overridden, leaving the console on
-                // screen for the lifetime of the tray. Wait briefly for the
-                // window to appear and hide it as soon as it does.
-                let deadline = Instant::now() + Duration::from_millis(1000);
-                loop {
-                    if unsafe { IsWindowVisible(window) } != 0 {
-                        unsafe {
-                            ShowWindow(window, SW_HIDE);
-                        }
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
+            // A console created by Explorer/Run/Start menu is detached instead
+            // of only hidden: this also closes a Windows Terminal tab/window
+            // and prevents the window from reappearing later. Point the
+            // standard handles at NUL first so later println! calls still work.
+            let null = |write: bool| {
+                let file = if write {
+                    OpenOptions::new().write(true).open("NUL")
+                } else {
+                    OpenOptions::new().read(true).open("NUL")
                 }
+                .ok()?;
+                Some(file.into_raw_handle())
+            };
+            if let Some(handle) = null(true) {
+                unsafe {
+                    SetStdHandle(STD_OUTPUT_HANDLE, handle as _);
+                    SetStdHandle(STD_ERROR_HANDLE, handle as _);
+                }
+            }
+            if let Some(handle) = null(false) {
+                unsafe {
+                    SetStdHandle(STD_INPUT_HANDLE, handle as _);
+                }
+            }
+            let window = unsafe { GetConsoleWindow() };
+            if !window.is_null() && unsafe { IsWindowVisible(window) } != 0 {
+                unsafe {
+                    ShowWindow(window, SW_HIDE);
+                }
+            }
+            unsafe {
+                FreeConsole();
             }
             return false;
         }

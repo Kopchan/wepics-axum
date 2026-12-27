@@ -25,6 +25,31 @@ impl Status {
     }
 }
 
+fn resume_flag_path(layout: &Layout) -> PathBuf {
+    layout.runtime_dir.join("server-resume")
+}
+
+/// Whether the next tray launch should start the server because it was running
+/// when the tray/server last exited.
+pub fn resume_requested(layout: &Layout) -> bool {
+    fs::read_to_string(resume_flag_path(layout))
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// Persist whether the server should be restored on the next tray launch.
+pub fn set_resume_requested(layout: &Layout, value: bool) {
+    let path = resume_flag_path(layout);
+    if value {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, "1");
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub fn status(cfg: &LauncherConfig, layout: &Layout) -> Status {
     match cfg.engine.mode {
         EngineMode::Native => native_status(cfg, layout),
@@ -147,6 +172,7 @@ fn start_native(cfg: &mut LauncherConfig, layout: &Layout, tray: bool) -> Result
     match native_status(cfg, layout) {
         Status::Running { url, .. } => {
             println!("Wepics Server is already running at {url}");
+            set_resume_requested(layout, true);
             return Ok(());
         }
         Status::NotInstalled(reason) => {
@@ -160,6 +186,7 @@ fn start_native(cfg: &mut LauncherConfig, layout: &Layout, tray: bool) -> Result
         .find(|conflict| conflict.kind == ports::ConflictKind::OwnServer)
     {
         println!("Wepics Server is already running ({})", conflict.headline());
+        set_resume_requested(layout, true);
         return Ok(());
     }
 
@@ -286,6 +313,7 @@ fn start_native(cfg: &mut LauncherConfig, layout: &Layout, tray: bool) -> Result
     match started {
         Wait::Ready => {
             print_startup_log(&startup_log);
+            set_resume_requested(layout, true);
             Ok(())
         }
         Wait::Exited => {
@@ -303,6 +331,7 @@ fn start_native(cfg: &mut LauncherConfig, layout: &Layout, tray: bool) -> Result
         Wait::Timeout => {
             print_startup_log(&startup_log);
             println!("startup is still in progress; check `wepics logs` if it does not respond");
+            set_resume_requested(layout, true);
             Ok(())
         }
     }
@@ -312,6 +341,7 @@ fn start_docker(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     match docker_status(cfg, layout) {
         Status::Running { url, .. } => {
             println!("Wepics Server is already running at {url}");
+            set_resume_requested(layout, true);
             return Ok(());
         }
         Status::NotInstalled(reason) => {
@@ -327,6 +357,7 @@ fn start_docker(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     fs::create_dir_all(layout.docker_media_dir())?;
 
     run_docker_compose(cfg, layout, &["up", "-d"])?;
+    set_resume_requested(layout, true);
     println!("Wepics Server started (docker)");
     println!("  {}", https_url_for(cfg.server.https_port));
     Ok(())
@@ -352,28 +383,33 @@ fn stop_native(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
                 "the server is running but its PID file is missing; stop it from the process list"
             );
         }
+        set_resume_requested(layout, false);
         crate::tui::info("Wepics Server is not running");
         return Ok(());
     };
 
     if !platform::process_alive(pid) {
         let _ = fs::remove_file(&layout.pid_file);
+        set_resume_requested(layout, false);
         crate::tui::info("Wepics Server is not running (removed a stale PID file)");
         return Ok(());
     }
 
     platform::terminate(pid)?;
     let _ = fs::remove_file(&layout.pid_file);
+    set_resume_requested(layout, false);
     crate::tui::info("Wepics Server stopped");
     Ok(())
 }
 
 fn stop_docker(cfg: &LauncherConfig, layout: &Layout) -> Result<()> {
     if !layout.compose_file.is_file() {
+        set_resume_requested(layout, false);
         println!("Wepics Server is not installed for Docker");
         return Ok(());
     }
     run_docker_compose(cfg, layout, &["down", "--remove-orphans"])?;
+    set_resume_requested(layout, false);
     crate::tui::info("Wepics Server stopped");
     Ok(())
 }
