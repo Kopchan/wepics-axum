@@ -287,7 +287,7 @@ pub fn prompt(
         show_choice(autostart_label, "No");
         false
     } else {
-        tui::confirm(autostart_label, true)?
+        tui::confirm(autostart_label, false)?
     };
     let with_tray = if scope == InstallScope::User && autostart {
         tui::confirm("Show the tray icon after login?", cfg.startup.with_tray)?
@@ -420,6 +420,7 @@ pub fn apply(
             }
             (InstallScope::System, false) => {
                 let _ = platform::disable_system_autostart();
+                let _ = platform::disable_autostart();
             }
             (InstallScope::User, true) => {
                 platform::enable_autostart(launcher, answers.with_tray)?;
@@ -427,6 +428,7 @@ pub fn apply(
             }
             (InstallScope::User, false) => {
                 let _ = platform::disable_autostart();
+                let _ = platform::disable_system_autostart();
             }
         }
     }
