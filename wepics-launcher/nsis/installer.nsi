@@ -97,6 +97,23 @@ Var PortCheckOutput
 Var PathScriptExit
 Var PathScriptOutput
 Var FinishLibraryCheckbox
+Var ExistingFound
+Var AutoNew
+Var ExistingScope
+Var ExistingDir
+Var ExistingVersion
+Var ExistingUninstallString
+Var ExistingKeyName
+Var InstallAction
+Var UpdateRequested
+Var ExplicitAllUsers
+Var ExplicitCurrentUser
+Var ActionUpdateRadio
+Var ActionReconfigureRadio
+Var ActionReinstallRadio
+Var ActionNewRadio
+Var ServerWasRunning
+Var TrayWasRunning
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -176,189 +193,279 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !insertmacro MUI_PAGE_LICENSE "${LICENSE}"
 !endif
 
-; 3. Install mode (if it is set to `both`)
-!if "${INSTALLMODE}" == "both"
-  !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-  !insertmacro MULTIUSER_PAGE_INSTALLMODE
-!endif
-
-
-; 4. Custom page to ask user if he wants to reinstall/uninstall
-;    only if a previous installtion was detected
-Var ReinstallPageCheck
+; 3. Existing installation action page (shown only when an installation was detected)
 Page custom PageReinstall PageLeaveReinstall
+
+; 4. Install mode (if it is set to `both`)
+!if "${INSTALLMODE}" == "both"
+  !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipInstallModePage
+  !insertmacro MULTIUSER_PAGE_INSTALLMODE
+  !undef MUI_PAGE_CUSTOMFUNCTION_PRE
+!endif
 Function PageReinstall
-  StrCpy $ExistingUninstallKey "${UNINSTKEY}"
-  ; Uninstall previous WiX installation if exists.
-  ;
-  ; A WiX installer stores the isntallation info in registry
-  ; using a UUID and so we have to loop through all keys under
-  ; `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`
-  ; and check if `DisplayName` and `Publisher` keys match ${PRODUCTNAME} and ${MANUFACTURER}
-  ;
-  ; This has a potentional issue that there maybe another installation that matches
-  ; our ${PRODUCTNAME} and ${MANUFACTURER} but wasn't installed by our WiX installer,
-  ; however, this should be fine since the user will have to confirm the uninstallation
-  ; and they can chose to abort it if doesn't make sense.
-  StrCpy $0 0
-  wix_loop:
-    EnumRegKey $1 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" $0
-    StrCmp $1 "" wix_done ; Exit loop if there is no more keys to loop on
-    IntOp $0 $0 + 1
-    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "DisplayName"
-    ReadRegStr $R1 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "Publisher"
-    StrCmp "$R0$R1" "${PRODUCTNAME}${MANUFACTURER}" 0 wix_loop
-    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "UninstallString"
-    ${StrCase} $R1 $R0 "L"
-    ${StrLoc} $R0 $R1 "msiexec" ">"
-    StrCmp $R0 0 0 wix_done
-    StrCpy $R7 "wix"
-    StrCpy $R6 "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1"
-    Goto compare_version
-  wix_done:
-
-  ; Check if there is an existing installation, if not, abort the reinstall page
-  ReadRegStr $R0 SHCTX "${UNINSTKEY}" ""
-  ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-  ${If} "$R0$R1" == ""
-    ReadRegStr $R0 SHCTX "${LEGACYUNINSTKEY}" ""
-    ReadRegStr $R1 SHCTX "${LEGACYUNINSTKEY}" "UninstallString"
-    ${If} "$R0$R1" != ""
-      StrCpy $ExistingUninstallKey "${LEGACYUNINSTKEY}"
-    ${EndIf}
-  ${EndIf}
-  ${IfThen} "$R0$R1" == "" ${|} Abort ${|}
-
-  ; Compare this installar version with the existing installation
-  ; and modify the messages presented to the user accordingly
-  compare_version:
-  StrCpy $R4 "$(older)"
-  ${If} $R7 == "wix"
-    ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
-  ${Else}
-    ReadRegStr $R0 SHCTX "$ExistingUninstallKey" "DisplayVersion"
-  ${EndIf}
-  ${IfThen} $R0 == "" ${|} StrCpy $R4 "$(unknown)" ${|}
-
-  nsis_tauri_utils::SemverCompare "${VERSION}" $R0
-  Pop $R0
-  ; Reinstalling the same version
-  ${If} $R0 == 0
-    StrCpy $R1 "$(alreadyInstalledLong)"
-    StrCpy $R2 "$(addOrReinstall)"
-    StrCpy $R3 "$(uninstallApp)"
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseMaintenanceOption)"
-    StrCpy $R5 "2"
-  ; Upgrading
-  ${ElseIf} $R0 == 1
-    StrCpy $R1 "$(olderOrUnknownVersionInstalled)"
-    StrCpy $R2 "$(uninstallBeforeInstalling)"
-    StrCpy $R3 "$(dontUninstall)"
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
-    StrCpy $R5 "1"
-  ; Downgrading
-  ${ElseIf} $R0 == -1
-    StrCpy $R1 "$(newerVersionInstalled)"
-    StrCpy $R2 "$(uninstallBeforeInstalling)"
-    !if "${ALLOWDOWNGRADES}" == "true"
-      StrCpy $R3 "$(dontUninstall)"
-    !else
-      StrCpy $R3 "$(dontUninstallDowngrade)"
-    !endif
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
-    StrCpy $R5 "1"
-  ${Else}
+  Call SkipIfPassive
+  ${If} $ExistingFound != "1"
     Abort
   ${EndIf}
 
-  Call SkipIfPassive
-
+  !insertmacro MUI_HEADER_TEXT "Existing installation" "Choose how to handle the existing Wepics Server installation."
   nsDialogs::Create 1018
-  Pop $R4
-  ${IfThen} $(^RTL) == 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
-
-  ${NSD_CreateLabel} 0 0 100% 24u $R1
-  Pop $R1
-
-  ${NSD_CreateRadioButton} 30u 50u -30u 8u $R2
-  Pop $R2
-  ${NSD_OnClick} $R2 PageReinstallUpdateSelection
-
-  ${NSD_CreateRadioButton} 30u 70u -30u 8u $R3
-  Pop $R3
-  ; disable this radio button if downgrading and downgrades are disabled
-  !if "${ALLOWDOWNGRADES}" == "false"
-    ${IfThen} $R0 == -1 ${|} EnableWindow $R3 0 ${|}
-  !endif
-  ${NSD_OnClick} $R3 PageReinstallUpdateSelection
-
-  ; Check the first radio button if this the first time
-  ; we enter this page or if the second button wasn't
-  ; selected the last time we were on this page
-  ${If} $ReinstallPageCheck != 2
-    SendMessage $R2 ${BM_SETCHECK} ${BST_CHECKED} 0
-  ${Else}
-    SendMessage $R3 ${BM_SETCHECK} ${BST_CHECKED} 0
+  Pop $0
+  ${If} $0 == error
+    Abort
   ${EndIf}
 
-  ${NSD_SetFocus} $R2
+  ${NSD_CreateLabel} 0 0 100% 26u "Found Wepics Server $ExistingVersion$\r$\n$ExistingDir"
+  Pop $0
+  ${NSD_CreateRadioButton} 10u 34u 100% 12u "Update (keep configuration and data, skip configuration screens)"
+  Pop $ActionUpdateRadio
+  System::Call 'user32::GetWindowLongW(p$ActionUpdateRadio, i -16) i .s'
+  Pop $2
+  IntOp $2 $2 | ${WS_GROUP}
+  System::Call 'user32::SetWindowLongW(p$ActionUpdateRadio, i -16, i $2)'
+  ${NSD_CreateRadioButton} 10u 50u 100% 12u "Reconfigure existing installation"
+  Pop $ActionReconfigureRadio
+  ${NSD_CreateRadioButton} 10u 66u 100% 12u "Reinstall existing installation (keep data)"
+  Pop $ActionReinstallRadio
+  ${NSD_CreateRadioButton} 10u 82u 100% 12u "Install another copy (portable/custom folder or other scope)"
+  Pop $ActionNewRadio
+
+  ${If} $InstallAction == "reconfigure"
+    SendMessage $ActionReconfigureRadio ${BM_SETCHECK} ${BST_CHECKED} 0
+  ${ElseIf} $InstallAction == "reinstall"
+    SendMessage $ActionReinstallRadio ${BM_SETCHECK} ${BST_CHECKED} 0
+  ${ElseIf} $InstallAction == "new"
+    SendMessage $ActionNewRadio ${BM_SETCHECK} ${BST_CHECKED} 0
+  ${Else}
+    SendMessage $ActionUpdateRadio ${BM_SETCHECK} ${BST_CHECKED} 0
+  ${EndIf}
   nsDialogs::Show
 FunctionEnd
-Function PageReinstallUpdateSelection
-  ${NSD_GetState} $R2 $R1
-  ${If} $R1 == ${BST_CHECKED}
-    StrCpy $ReinstallPageCheck 1
+
+Function PageLeaveReinstall
+  ${NSD_GetState} $ActionReconfigureRadio $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $InstallAction "reconfigure"
+    Call UseExistingTarget
+    Call LoadExistingConfig
   ${Else}
-    StrCpy $ReinstallPageCheck 2
+    ${NSD_GetState} $ActionReinstallRadio $0
+    ${If} $0 == ${BST_CHECKED}
+      StrCpy $InstallAction "reinstall"
+      Call UseExistingTarget
+    ${Else}
+      ${NSD_GetState} $ActionNewRadio $0
+      ${If} $0 == ${BST_CHECKED}
+        StrCpy $InstallAction "new"
+        StrCpy $InstallPortableMode "1"
+        StrCpy $InstallPortableDir "$LOCALAPPDATA\Programs\Wepics\Server2"
+      ${Else}
+        StrCpy $InstallAction "update"
+        Call UseExistingTarget
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 FunctionEnd
-Function PageLeaveReinstall
-  ${NSD_GetState} $R2 $R1
 
-  ; $R5 holds whether we are reinstalling the same version or not
-  ; $R5 == "1" -> different versions
-  ; $R5 == "2" -> same version
-  ;
-  ; $R1 holds the radio buttons state. its meaning is dependant on the context
-  StrCmp $R5 "1" 0 +2 ; Existing install is not the same version?
-    StrCmp $R1 "1" reinst_uninstall reinst_done ; $R1 == "1", then user chose to uninstall existing version, otherwise skip uninstalling
-  StrCmp $R1 "1" reinst_done ; Same version? skip uninstalling
-
-  reinst_uninstall:
-    HideWindow
-    ClearErrors
-
-    ${If} $R7 == "wix"
-      ReadRegStr $R1 HKLM "$R6" "UninstallString"
-      ExecWait '$R1' $0
+!macro CheckExistingKey ROOT SCOPE KEY
+  ReadRegStr $R0 ${ROOT} "${KEY}" "UninstallString"
+  ${If} $R0 != ""
+    StrCpy $ExistingFound "1"
+    StrCpy $ExistingScope "${SCOPE}"
+    StrCpy $ExistingKeyName "${KEY}"
+    StrCpy $ExistingUninstallString "$R0"
+    ReadRegStr $R1 ${ROOT} "${KEY}" "DisplayVersion"
+    ${If} $R1 == ""
+      StrCpy $ExistingVersion "unknown"
     ${Else}
-      ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-      ReadRegStr $R1 SHCTX "$ExistingUninstallKey" "UninstallString"
-      ExecWait '$R1 /P _?=$4' $0
+      StrCpy $ExistingVersion "$R1"
     ${EndIf}
-
-    BringToFront
-
-    ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
-
-    ${If} $0 <> 0
-    ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      ${If} $0 = 1 ; User aborted uninstaller?
-        StrCmp $R5 "2" 0 +2 ; Is the existing install the same version?
-          Quit ; ...yes, already installed, we are done
-        Abort
+    ReadRegStr $R2 ${ROOT} "${KEY}" "InstallLocation"
+    ${If} $R2 == ""
+      ReadRegStr $R2 ${ROOT} "${MANUPRODUCTKEY}" ""
+    ${EndIf}
+    ${If} $R2 != ""
+      StrCpy $R3 $R2 1 0
+      ${If} $R3 == '"'
+        StrCpy $R2 $R2 -1 1
       ${EndIf}
-      MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
-      Abort
-    ${Else}
-      StrCpy $0 $R1 1
-      ${IfThen} $0 == '"' ${|} StrCpy $R1 $R1 -1 1 ${|} ; Strip quotes from UninstallString
-      Delete $R1
-      RMDir $INSTDIR
     ${EndIf}
-  reinst_done:
+    ${If} $R2 == ""
+      ${If} "${SCOPE}" == "System"
+        StrCpy $R2 "$PROGRAMFILES64\Wepics\Server"
+      ${Else}
+        StrCpy $R2 "$LOCALAPPDATA\Programs\Wepics\Server"
+      ${EndIf}
+    ${EndIf}
+    StrCpy $ExistingDir "$R2"
+  ${EndIf}
+!macroend
+
+Function DetectExistingInstallation
+  StrCpy $ExistingFound "0"
+  StrCpy $ExistingScope ""
+  StrCpy $ExistingDir ""
+  StrCpy $ExistingVersion ""
+  StrCpy $ExistingUninstallString ""
+  StrCpy $ExistingKeyName ""
+
+  !if "${INSTALLMODE}" == "perMachine"
+    !insertmacro CheckExistingKey HKLM "System" "${UNINSTKEY}"
+    ${If} $ExistingFound == "0"
+      !insertmacro CheckExistingKey HKLM "System" "${LEGACYUNINSTKEY}"
+    ${EndIf}
+  !else if "${INSTALLMODE}" == "currentUser"
+    !insertmacro CheckExistingKey HKCU "User" "${UNINSTKEY}"
+    ${If} $ExistingFound == "0"
+      !insertmacro CheckExistingKey HKCU "User" "${LEGACYUNINSTKEY}"
+    ${EndIf}
+  !else
+    ${If} $MultiUser.InstallMode == "AllUsers"
+      !insertmacro CheckExistingKey HKLM "System" "${UNINSTKEY}"
+      ${If} $ExistingFound == "0"
+        !insertmacro CheckExistingKey HKLM "System" "${LEGACYUNINSTKEY}"
+      ${EndIf}
+      ${If} $ExistingFound == "0"
+        !insertmacro CheckExistingKey HKCU "User" "${UNINSTKEY}"
+      ${EndIf}
+      ${If} $ExistingFound == "0"
+        !insertmacro CheckExistingKey HKCU "User" "${LEGACYUNINSTKEY}"
+      ${EndIf}
+    ${Else}
+      !insertmacro CheckExistingKey HKCU "User" "${UNINSTKEY}"
+      ${If} $ExistingFound == "0"
+        !insertmacro CheckExistingKey HKCU "User" "${LEGACYUNINSTKEY}"
+      ${EndIf}
+      ${If} $ExistingFound == "0"
+        !insertmacro CheckExistingKey HKLM "System" "${UNINSTKEY}"
+      ${EndIf}
+      ${If} $ExistingFound == "0"
+        !insertmacro CheckExistingKey HKLM "System" "${LEGACYUNINSTKEY}"
+      ${EndIf}
+    ${EndIf}
+  !endif
 FunctionEnd
 
+Function UseExistingTarget
+  ${If} $ExistingScope == "System"
+    !if "${INSTALLMODE}" == "both"
+      Call MultiUser.InstallMode.AllUsers
+    !endif
+  ${Else}
+    !if "${INSTALLMODE}" == "both"
+      Call MultiUser.InstallMode.CurrentUser
+    !endif
+  ${EndIf}
+  StrCpy $INSTDIR "$ExistingDir"
+  StrCpy $InstallPortableMode "0"
+  StrCpy $InstallPortableDir "$INSTDIR"
+FunctionEnd
+
+Function UninstallExistingForReinstall
+  ${If} $ExistingFound != "1"
+    Return
+  ${EndIf}
+  ${If} ${FileExists} "$ExistingDir\uninstall.exe"
+    ExecWait '"$ExistingDir\uninstall.exe" /S _?=$ExistingDir' $0
+    ${If} $0 != 0
+      IfSilent +2 0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "The existing Wepics Server uninstaller returned an error ($0). The installation will continue."
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function LoadExistingConfig
+  InitPluginsDir
+  ${If} $ExistingScope == "System"
+    StrCpy $R0 "$PROGRAMDATA\Wepics\Server\Configs"
+  ${Else}
+    StrCpy $R0 "$APPDATA\Wepics\Server\Configs"
+  ${EndIf}
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_CONFIG_DIR", t "$R0")'
+  StrCpy $R0 "$PLUGINSDIR\wepics-existing.ini"
+  System::Call 'kernel32::SetEnvironmentVariable(t "WEPICS_EXISTING_OUT", t "$R0")'
+  FileOpen $0 "$PLUGINSDIR\wepics-read-config.ps1" w
+  FileWrite $0 '$$ErrorActionPreference = "SilentlyContinue"$\r$\n'
+  FileWrite $0 '$$dir = $$env:WEPICS_CONFIG_DIR$\r$\n'
+  FileWrite $0 '$$lt = ""$\r$\n'
+  FileWrite $0 '$$st = ""$\r$\n'
+  FileWrite $0 '$$lp = Join-Path $$dir "launcher.toml"$\r$\n'
+  FileWrite $0 '$$sp = Join-Path $$dir "server.toml"$\r$\n'
+  FileWrite $0 'if (Test-Path $$lp) { $$lt = Get-Content $$lp -Raw }$\r$\n'
+  FileWrite $0 'if (Test-Path $$sp) { $$st = Get-Content $$sp -Raw }$\r$\n'
+  FileWrite $0 'function Get-Value($$text, $$section, $$key) {$\r$\n'
+  FileWrite $0 '  if (-not $$text) { return "" }$\r$\n'
+  FileWrite $0 '  $$pattern = "(?ms)^\[" + [regex]::Escape($$section) + "\]\s*(.*?)(?=^\[|\z)"$\r$\n'
+  FileWrite $0 '  $$m = [regex]::Match($$text, $$pattern)$\r$\n'
+  FileWrite $0 '  if (-not $$m.Success) { return "" }$\r$\n'
+  FileWrite $0 '  $$km = [regex]::Match($$m.Groups[1].Value, "(?m)^\s*" + [regex]::Escape($$key) + "\s*=\s*(.+?)\s*$$")$\r$\n'
+  FileWrite $0 '  if (-not $$km.Success) { return "" }$\r$\n'
+  FileWrite $0 '  $$v = $$km.Groups[1].Value.Trim()$\r$\n'
+  FileWrite $0 '  $$q1 = [string][char]34$\r$\n'
+  FileWrite $0 '  $$q2 = [string][char]39$\r$\n'
+  FileWrite $0 '  if ($$v.Length -ge 2) {$\r$\n'
+  FileWrite $0 '    if (($$v.StartsWith($$q1) -and $$v.EndsWith($$q1)) -or ($$v.StartsWith($$q2) -and $$v.EndsWith($$q2))) { $$v = $$v.Substring(1, $$v.Length - 2) }$\r$\n'
+  FileWrite $0 '  }$\r$\n'
+  FileWrite $0 '  return $$v$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileWrite $0 '$$engine = Get-Value $$lt "engine" "mode"$\r$\n'
+  FileWrite $0 'if (-not $$engine) { $$engine = "native" }$\r$\n'
+  FileWrite $0 '$$http = Get-Value $$st "serve" "http_port"$\r$\n'
+  FileWrite $0 'if (-not $$http) { $$http = Get-Value $$lt "server" "http_port" }$\r$\n'
+  FileWrite $0 'if (-not $$http) { $$http = "33680" }$\r$\n'
+  FileWrite $0 '$$https = Get-Value $$st "serve" "https_port"$\r$\n'
+  FileWrite $0 'if (-not $$https) { $$https = Get-Value $$lt "server" "https_port" }$\r$\n'
+  FileWrite $0 'if (-not $$https) { $$https = "33643" }$\r$\n'
+  FileWrite $0 '$$mediaMode = Get-Value $$lt "storage" "media"$\r$\n'
+  FileWrite $0 'if (-not $$mediaMode) { $$mediaMode = "internal" }$\r$\n'
+  FileWrite $0 '$$mediaDir = Get-Value $$lt "native" "media"$\r$\n'
+  FileWrite $0 'if (-not $$mediaDir) { $$mediaDir = Get-Value $$st "path" "media" }$\r$\n'
+  FileWrite $0 'if (-not $$mediaDir) { $$mediaDir = Join-Path $$env:USERPROFILE "Pictures\Wepics" }$\r$\n'
+  FileWrite $0 '$$dbMode = Get-Value $$lt "storage" "database"$\r$\n'
+  FileWrite $0 'if (-not $$dbMode) { $$dbMode = "internal" }$\r$\n'
+  FileWrite $0 '$$auto = Get-Value $$lt "startup" "enabled"$\r$\n'
+  FileWrite $0 'if ($$auto -eq "true") { $$auto = "1" } else { $$auto = "0" }$\r$\n'
+  FileWrite $0 '$$out = @("[existing]", "engine=$$engine", "http_port=$$http", "https_port=$$https", "media_mode=$$mediaMode", "media_dir=$$mediaDir", "database_mode=$$dbMode", "autostart=$$auto")$\r$\n'
+  FileWrite $0 'Set-Content -Path $$env:WEPICS_EXISTING_OUT -Value $$out -Encoding ASCII$\r$\n'
+  FileClose $0
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\wepics-read-config.ps1"'
+  Pop $0
+  Pop $1
+  ${If} ${FileExists} "$PLUGINSDIR\wepics-existing.ini"
+    ReadINIStr $0 "$PLUGINSDIR\wepics-existing.ini" "existing" "engine"
+    ${If} $0 != ""
+      StrCpy $InstallEngine "$0"
+    ${EndIf}
+    ReadINIStr $0 "$PLUGINSDIR\wepics-existing.ini" "existing" "http_port"
+    ${If} $0 != ""
+      StrCpy $InstallHttpPort "$0"
+    ${EndIf}
+    ReadINIStr $0 "$PLUGINSDIR\wepics-existing.ini" "existing" "https_port"
+    ${If} $0 != ""
+      StrCpy $InstallHttpsPort "$0"
+    ${EndIf}
+    ReadINIStr $0 "$PLUGINSDIR\wepics-existing.ini" "existing" "media_mode"
+    ${If} $0 != ""
+      StrCpy $InstallMediaMode "$0"
+    ${EndIf}
+    ReadINIStr $0 "$PLUGINSDIR\wepics-existing.ini" "existing" "media_dir"
+    ${If} $0 != ""
+      StrCpy $InstallMediaDir "$0"
+    ${EndIf}
+    ReadINIStr $0 "$PLUGINSDIR\wepics-existing.ini" "existing" "database_mode"
+    ${If} $0 != ""
+      StrCpy $InstallDatabaseMode "$0"
+    ${EndIf}
+    ReadINIStr $0 "$PLUGINSDIR\wepics-existing.ini" "existing" "autostart"
+    ${If} $0 != ""
+      StrCpy $InstallAutostart "$0"
+    ${EndIf}
+    StrCpy $OptionsPageVisited "1"
+    StrCpy $StoragePageVisited "1"
+  ${EndIf}
+  Delete "$PLUGINSDIR\wepics-read-config.ps1"
+  Delete "$PLUGINSDIR\wepics-existing.ini"
+FunctionEnd
 ; 5. Engine and install options
 Function DetectDocker
   StrCpy $DockerAvailable "0"
@@ -428,7 +535,7 @@ Function GetDefaultInstallDir
 FunctionEnd
 
 Function PageOptions
-  Call SkipIfPassive
+  Call SkipForUpdate
   !insertmacro MUI_HEADER_TEXT "Installation Options" "Choose the engine, PATH, startup and portable folder options."
   Call DetectDocker
   nsDialogs::Create 1018
@@ -508,17 +615,25 @@ Function PageOptions
     StrCpy $InstallAddPath "1"
     StrCpy $InstallAutostart "0"
     StrCpy $InstallTrustCert "0"
-    ${If} $InstallPortableMode != "1"
+    ${If} $InstallPortableMode == "1"
+      SendMessage $PortableCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+      EnableWindow $PortableDirEdit 1
+      EnableWindow $PortableBrowseButton 1
+      EnableWindow $PathCheckbox 0
+      EnableWindow $AutostartCheckbox 0
+      SendMessage $PathCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
+      SendMessage $AutostartCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
+    ${Else}
       StrCpy $InstallPortableMode "0"
       Call GetDefaultInstallDir
       StrCpy $InstallPortableDir "$R0"
+      EnableWindow $PortableDirEdit 0
+      EnableWindow $PortableBrowseButton 0
     ${EndIf}
     ${NSD_SetText} $PortableDirEdit "$InstallPortableDir"
     SendMessage $NativeRadio ${BM_SETCHECK} ${BST_CHECKED} 0
     SendMessage $PathCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
     SendMessage $AutostartCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
-    EnableWindow $PortableDirEdit 0
-    EnableWindow $PortableBrowseButton 0
   ${EndIf}
 
   nsDialogs::Show
@@ -558,7 +673,7 @@ FunctionEnd
 Page custom PageOptions PageOptionsLeave
 
 ; 6. Choose install directory
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipForExisting
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW DirectoryPageShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryPageLeave
 !insertmacro MUI_PAGE_DIRECTORY
@@ -584,6 +699,12 @@ Function DirectoryPageLeave
     Call GetDefaultInstallDir
     StrCpy $INSTDIR "$R0"
     StrCpy $InstallPortableDir "$INSTDIR"
+  ${EndIf}
+  ${If} $ExistingFound == "1"
+  ${AndIf} $InstallAction == "new"
+  ${AndIf} $INSTDIR == $ExistingDir
+    MessageBox MB_OK|MB_ICONEXCLAMATION "An existing Wepics Server installation already uses this folder. Choose another folder (portable/custom) or Select Update/Reconfigure/Reinstall."
+    Abort
   ${EndIf}
 FunctionEnd
 
@@ -657,7 +778,7 @@ Function CheckPorts
 FunctionEnd
 
 Function PagePorts
-  Call SkipIfPassive
+  Call SkipForUpdate
   !insertmacro MUI_HEADER_TEXT "Server Ports" "Choose the HTTP and HTTPS ports for Wepics Server."
   nsDialogs::Create 1018
   Pop $0
@@ -766,7 +887,7 @@ Function BrowseMediaClick
 FunctionEnd
 
 Function PageStorage
-  Call SkipIfPassive
+  Call SkipForUpdate
   !insertmacro MUI_HEADER_TEXT "Storage Options" "Choose where the media library and database will be stored."
   nsDialogs::Create 1018
   Pop $0
@@ -876,7 +997,7 @@ FunctionEnd
 Page custom PageStorage PageStorageLeave
 
 ; 7. Start menu shortcut page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipForUpdate
 Var AppStartMenuFolder
 !insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
 
@@ -971,9 +1092,27 @@ FunctionEnd
 !macroend
 
 Function .onInit
+  StrCpy $PassiveMode "0"
+  StrCpy $UpdateRequested "0"
+  StrCpy $ExplicitAllUsers "0"
+  StrCpy $ExplicitCurrentUser "0"
+  StrCpy $InstallAction "new"
+  StrCpy $AutoNew "0"
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   IfErrors +2 0
     StrCpy $PassiveMode 1
+  ${GetOptions} $CMDLINE "/U" $R0
+  IfErrors +2 0
+    StrCpy $UpdateRequested "1"
+  ${GetOptions} $CMDLINE "/UPDATE" $R0
+  IfErrors +2 0
+    StrCpy $UpdateRequested "1"
+  ${GetOptions} $CMDLINE "/AllUsers" $R0
+  IfErrors +2 0
+    StrCpy $ExplicitAllUsers "1"
+  ${GetOptions} $CMDLINE "/CurrentUser" $R0
+  IfErrors +2 0
+    StrCpy $ExplicitCurrentUser "1"
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
     !insertmacro MUI_LANGDLL_DISPLAY
@@ -1038,10 +1177,41 @@ Function .onInit
     Call RestorePreviousInstallLocation
   ${EndIf}
 
-
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
   !endif
+
+  Call DetectExistingInstallation
+  ${If} $ExistingFound == "1"
+    ${If} $InstallPortableMode == "1"
+      StrCpy $AutoNew "1"
+    ${EndIf}
+    ${If} $ExplicitAllUsers == "1"
+    ${AndIf} $ExistingScope != "System"
+      StrCpy $AutoNew "1"
+    ${EndIf}
+    ${If} $ExplicitCurrentUser == "1"
+    ${AndIf} $ExistingScope != "User"
+      StrCpy $AutoNew "1"
+    ${EndIf}
+
+    ${If} $UpdateRequested == "1"
+      StrCpy $InstallAction "update"
+      Call UseExistingTarget
+    ${ElseIf} $AutoNew == "1"
+      StrCpy $InstallAction "new"
+    ${Else}
+      StrCpy $InstallAction "update"
+      Call UseExistingTarget
+    ${EndIf}
+  ${ElseIf} $UpdateRequested == "1"
+    IfSilent silent_no_update 0
+    MessageBox MB_OK|MB_ICONSTOP "No existing Wepics Server installation was found to update."
+    Abort
+    silent_no_update:
+      SetErrorLevel 2
+      Quit
+  ${EndIf}
 FunctionEnd
 
 
@@ -1355,10 +1525,30 @@ FunctionEnd
 !macroend
 
 Section Install
+  StrCpy $ServerWasRunning "0"
+  StrCpy $TrayWasRunning "0"
+  ${If} $InstallAction == "update"
+    nsis_tauri_utils::FindProcess "wepics-server.exe"
+    Pop $R0
+    ${If} $R0 == 0
+      StrCpy $ServerWasRunning "1"
+    ${EndIf}
+    nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
+    Pop $R0
+    ${If} $R0 == 0
+      StrCpy $TrayWasRunning "1"
+    ${EndIf}
+  ${EndIf}
+
   SetOutPath $INSTDIR
 
   !insertmacro CheckIfAppIsRunning
   !insertmacro CheckIfServerIsRunning
+  ${If} $InstallAction == "reinstall"
+    Call UninstallExistingForReinstall
+    CreateDirectory "$INSTDIR"
+    SetOutPath "$INSTDIR"
+  ${EndIf}
   Call ComputeInstallLayout
 
   ; Remove previous resource trees. Portable/all-in-one installs keep the
@@ -1395,17 +1585,22 @@ Section Install
     ${EndIf}
   ${EndIf}
 
-  ; Write launcher.toml only after the user has confirmed the installation
-  Call WriteLauncherConfig
-  Call WriteShims
-  ${If} $InstallPortable == "0"
-    ${If} $InstallAddPath == "1"
-      Call AddInstallToPath
-    ${EndIf}
-    ${If} $InstallAutostart == "1"
-      Call WriteAutostart
-    ${Else}
-      Call DisableAutostart
+  ; Update keeps the existing launcher/server configuration and integration.
+  ${If} $InstallAction == "update"
+    Call WriteShims
+  ${Else}
+    ; Write launcher.toml only after the user has confirmed the installation
+    Call WriteLauncherConfig
+    Call WriteShims
+    ${If} $InstallPortable == "0"
+      ${If} $InstallAddPath == "1"
+        Call AddInstallToPath
+      ${EndIf}
+      ${If} $InstallAutostart == "1"
+        Call WriteAutostart
+      ${Else}
+        Call DisableAutostart
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 
@@ -1467,6 +1662,19 @@ Section Install
         Call CreateDesktopShortcut
         Call CreateStartMenuShortcut
     shortcuts_done:
+  ${EndIf}
+
+  ; Update restores the server/tray state that existed before the update.
+  ${If} $InstallAction == "update"
+    ${If} $ServerWasRunning == "1"
+      ${If} $TrayWasRunning == "1"
+        Exec '"$INSTDIR\${MAINBINARYNAME}.exe" start --tray'
+      ${Else}
+        Exec '"$INSTDIR\${MAINBINARYNAME}.exe" start'
+      ${EndIf}
+    ${ElseIf} $TrayWasRunning == "1"
+      Exec '"$INSTDIR\${MAINBINARYNAME}.exe" tray'
+    ${EndIf}
   ${EndIf}
 
   ; Auto close this page for passive mode
@@ -1655,6 +1863,27 @@ FunctionEnd
 
 Function SkipIfPassive
   ${IfThen} $PassiveMode == 1  ${|} Abort ${|}
+FunctionEnd
+
+Function SkipInstallModePage
+  ${If} $PassiveMode == 1
+  ${OrIf} $InstallAction != "new"
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function SkipForUpdate
+  ${If} $PassiveMode == 1
+  ${OrIf} $InstallAction == "update"
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function SkipForExisting
+  ${If} $PassiveMode == 1
+  ${OrIf} $InstallAction != "new"
+    Abort
+  ${EndIf}
 FunctionEnd
 
 Function CreateDesktopShortcut
