@@ -36,15 +36,31 @@ pub fn prepare_process() -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, ShowWindow};
 
         let mut pids = [0_u32; 2];
         let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
         if count <= 1 {
             let window = unsafe { GetConsoleWindow() };
             if !window.is_null() {
-                unsafe {
-                    ShowWindow(window, SW_HIDE);
+                // A console created for a GUI-launched process (Explorer,
+                // Run key, double-click) becomes visible shortly after the
+                // process starts. An immediate ShowWindow(SW_HIDE) can run
+                // before that and be overridden, leaving the console on
+                // screen for the lifetime of the tray. Wait briefly for the
+                // window to appear and hide it as soon as it does.
+                let deadline = Instant::now() + Duration::from_millis(1000);
+                loop {
+                    if unsafe { IsWindowVisible(window) } != 0 {
+                        unsafe {
+                            ShowWindow(window, SW_HIDE);
+                        }
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
                 }
             }
             return false;

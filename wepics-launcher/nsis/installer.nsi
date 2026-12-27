@@ -506,7 +506,7 @@ Function PageOptions
   ${Else}
     StrCpy $InstallEngine "native"
     StrCpy $InstallAddPath "1"
-    StrCpy $InstallAutostart "1"
+    StrCpy $InstallAutostart "0"
     StrCpy $InstallTrustCert "0"
     ${If} $InstallPortableMode != "1"
       StrCpy $InstallPortableMode "0"
@@ -516,7 +516,7 @@ Function PageOptions
     ${NSD_SetText} $PortableDirEdit "$InstallPortableDir"
     SendMessage $NativeRadio ${BM_SETCHECK} ${BST_CHECKED} 0
     SendMessage $PathCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
-    SendMessage $AutostartCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+    SendMessage $AutostartCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
     EnableWindow $PortableDirEdit 0
     EnableWindow $PortableBrowseButton 0
   ${EndIf}
@@ -983,7 +983,7 @@ Function .onInit
 
   StrCpy $InstallEngine "native"
   StrCpy $InstallAddPath "1"
-  StrCpy $InstallAutostart "1"
+  StrCpy $InstallAutostart "0"
   StrCpy $InstallTrustCert "0"
   StrCpy $InstallMediaMode "internal"
   StrCpy $InstallMediaDir "$PROFILE\Pictures\Wepics"
@@ -1305,8 +1305,26 @@ Function WriteAutostart
       nsExec::ExecToStack 'schtasks /Create /TN "Wepics Server" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" start --wait" /F'
       Pop $0
       Pop $1
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Wepics"
     ${Else}
       WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Wepics" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" start --tray"
+    ${EndIf}
+  !endif
+FunctionEnd
+
+Function DisableAutostart
+  ; Clear a stale entry from an earlier installation when autostart is not
+  ; selected, so an unchecked box really disables it.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Wepics"
+  !if "${INSTALLMODE}" == "perMachine"
+    nsExec::ExecToStack 'schtasks /Delete /TN "Wepics Server" /F'
+    Pop $0
+    Pop $1
+  !else if "${INSTALLMODE}" == "both"
+    ${If} $MultiUser.InstallMode == "AllUsers"
+      nsExec::ExecToStack 'schtasks /Delete /TN "Wepics Server" /F'
+      Pop $0
+      Pop $1
     ${EndIf}
   !endif
 FunctionEnd
@@ -1386,6 +1404,8 @@ Section Install
     ${EndIf}
     ${If} $InstallAutostart == "1"
       Call WriteAutostart
+    ${Else}
+      Call DisableAutostart
     ${EndIf}
   ${EndIf}
 
