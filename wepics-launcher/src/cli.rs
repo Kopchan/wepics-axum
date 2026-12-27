@@ -84,6 +84,9 @@ pub enum Command {
         /// Database location: internal, inside or beside the media folder
         #[arg(long, value_enum)]
         database: Option<DatabaseLocation>,
+        /// Add the standard Pictures, Videos and Music folders as library sources
+        #[arg(long)]
+        default_sources: bool,
     },
     /// Set HTTP/HTTPS ports in launcher.toml and server.toml
     Ports {

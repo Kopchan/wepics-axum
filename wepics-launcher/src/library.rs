@@ -146,8 +146,73 @@ impl Store {
             &store.layout.media_dir,
         ))?;
         store.ensure_internal_binding_on_root()?;
+        store.bind_unbound_internal_albums()?;
         store.block(reconcile(&store.pool))?;
         Ok(store)
+    }
+
+    /// Attach legacy albums that predate library mode to the internal source
+    /// when their real folder still exists. This keeps old symlinked/static
+    /// albums visible with their real paths instead of as unbound virtual
+    /// albums. Explicitly unlinked albums already have a binding row (even if
+    /// soft-deleted) and are left untouched.
+    fn bind_unbound_internal_albums(&mut self) -> Result<()> {
+        let internal_path: Option<String> = self.block(async {
+            sqlx::query_scalar(
+                "SELECT real_path FROM media_sources \
+                 WHERE id = 'internal' AND deleted_at IS NULL LIMIT 1",
+            )
+            .fetch_optional(&self.pool)
+            .await
+        })?;
+        let Some(internal_path) = internal_path else {
+            return Ok(());
+        };
+        let internal_root = PathBuf::from(internal_path);
+        let albums = self.albums()?;
+        let mut additions: Vec<(i64, String)> = Vec::new();
+        for album in &albums {
+            if album.id == self.root_id || album.is_source_backed() || album.path.is_empty() {
+                continue;
+            }
+            let has_any_binding: bool = self.block(async {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM album_sources WHERE album_id = ?1",
+                )
+                .bind(album.id)
+                .fetch_one(&self.pool)
+                .await
+                .map(|count| count > 0)
+            })?;
+            if has_any_binding {
+                continue;
+            }
+            let candidate =
+                internal_root.join(album.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if candidate.is_dir() {
+                additions.push((album.id, album.path.clone()));
+            }
+        }
+        if additions.is_empty() {
+            return Ok(());
+        }
+        self.block(async {
+            let mut tx = self.pool.begin().await?;
+            for (album_id, rel_path) in additions {
+                sqlx::query(
+                    "INSERT INTO album_sources \
+                        (album_id, source_id, rel_path, mode, include_children, position, flat) \
+                     VALUES (?1, 'internal', ?2, 'inherit', 1, 0, 0)",
+                )
+                .bind(album_id)
+                .bind(rel_path)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(())
+        })?;
+        Ok(())
     }
 
     fn block<F: std::future::Future>(&self, future: F) -> F::Output {
@@ -1691,7 +1756,13 @@ async fn import_directory_tree(
             continue;
         }
         let path = entry.path();
-        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        let is_dir = match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => fs::metadata(&path)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false),
+            Ok(kind) => kind.is_dir(),
+            Err(_) => false,
+        };
         if !is_dir {
             continue;
         }
@@ -2538,7 +2609,7 @@ fn library_control_lines(width: usize) -> Vec<String> {
         key_control("add folder", 'a'),
         key_control("new album", 'n'),
         key_control("rename", 'r'),
-        key_control("delete album", 'd'),
+        key_control("unlink album", 'u'),
         key_control("reset", 's'),
         key_control("quit", 'q'),
     ];
@@ -2855,8 +2926,9 @@ pub fn initialize_library(cfg: &LauncherConfig, sources: &[PathBuf]) -> Result<(
     Ok(())
 }
 
-/// Opens the full-screen library editor. Existing default media folders are
-/// added automatically, with checkboxes the user can uncheck in the tree.
+/// Opens the full-screen library editor. Standard Pictures/Videos/Music folders
+/// are offered once when the library has no external sources, but never added
+/// without an explicit yes.
 pub fn run_editor(cfg: &mut LauncherConfig) -> Result<()> {
     if !ui::interactive() {
         bail!("`wepics library` is interactive; run it from a terminal");
@@ -2868,11 +2940,20 @@ pub fn run_editor(cfg: &mut LauncherConfig) -> Result<()> {
     }
     let mut store = Store::open(cfg)?;
     if store.external_source_count()? == 0 {
-        for dir in default_media_dirs() {
-            if !store.has_source_path(&dir).unwrap_or(false)
-                && let Err(err) = store.add_source(store.root_id(), &dir)
-            {
-                ui::warn(format!("could not add {}: {err:#}", dir.display()));
+        let defaults: Vec<PathBuf> = default_media_dirs()
+            .into_iter()
+            .filter(|dir| !store.has_source_path(dir).unwrap_or(false))
+            .collect();
+        if !defaults.is_empty()
+            && tui::confirm(
+                "Add standard Pictures, Videos and Music folders as sources?",
+                false,
+            )?
+        {
+            for dir in defaults {
+                if let Err(err) = store.add_source(store.root_id(), &dir) {
+                    ui::warn(format!("could not add {}: {err:#}", dir.display()));
+                }
             }
         }
     }
@@ -3454,6 +3535,50 @@ fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_albums_are_bound_to_internal_source_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("Wepics");
+        fs::create_dir_all(media.join("Trips").join("Day1")).unwrap();
+        let mut cfg = LauncherConfig::default();
+        cfg.native.install_dir = dir.path().to_path_buf();
+        cfg.storage.database = crate::config::DatabaseLocation::Internal;
+        cfg.native.media = media.clone();
+        let root_id = {
+            let store = Store::open(&cfg).unwrap();
+            let root = store.root_id();
+            store
+                .block(async {
+                    sqlx::query(
+                        "INSERT INTO albums (path_name, hash, sort_name, parent_id, path) \
+                         VALUES ('Trips', 'legacy-trips', 'trips', ?1, 'Trips')",
+                    )
+                    .bind(root)
+                    .execute(&store.pool)
+                    .await?;
+                    Ok::<_, sqlx::Error>(())
+                })
+                .unwrap();
+            root
+        };
+        let store = Store::open(&cfg).unwrap();
+        let albums = store.albums().unwrap();
+        let trips = albums
+            .iter()
+            .find(|album| album.path_name == "Trips")
+            .unwrap();
+        let binding = trips
+            .bindings
+            .iter()
+            .find(|binding| binding.source_id == "internal")
+            .expect("legacy album should be bound to the internal source");
+        assert_eq!(binding.rel_path, "Trips");
+        assert_ne!(
+            album_path_suffix(&albums, trips, root_id, None, &store.layout).as_deref(),
+            Some("virtual")
+        );
+    }
 
     #[test]
     fn library_toggle_move_and_order_only_touch_the_database() {

@@ -96,6 +96,7 @@ fn run(has_console: bool) -> Result<()> {
             media,
             media_dir,
             database,
+            default_sources,
         } => {
             let media = media.unwrap_or(cfg.storage.media);
             let database = database.unwrap_or(cfg.storage.database);
@@ -109,7 +110,7 @@ fn run(has_console: bool) -> Result<()> {
                 }
                 (MediaLocation::Internal | MediaLocation::Library, _) => None,
             };
-            let paths = storage::apply(&mut cfg, media, media_dir, database)?;
+            let paths = storage::apply(&mut cfg, media, media_dir, database, default_sources)?;
             if media == MediaLocation::Library {
                 println!("Media:    Virtual Library");
             } else {

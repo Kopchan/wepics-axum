@@ -164,6 +164,7 @@ pub fn apply(
     media: MediaLocation,
     media_dir: Option<PathBuf>,
     database: DatabaseLocation,
+    add_default_sources: bool,
 ) -> Result<StoragePaths> {
     let layout = select(cfg, media, media_dir, database)?;
     fs::create_dir_all(&layout.media_dir)
@@ -176,7 +177,11 @@ pub fn apply(
     cfg.save_to(&layout.config_path)?;
     write_server_storage(cfg, &layout)?;
     if media == MediaLocation::Library {
-        let defaults = crate::library::default_media_dirs();
+        let defaults = if add_default_sources {
+            crate::library::default_media_dirs()
+        } else {
+            Vec::new()
+        };
         crate::library::initialize_library(cfg, &defaults)?;
     }
     if layout.compose_file.is_file() {

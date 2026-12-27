@@ -498,7 +498,63 @@ pub async fn initialize(state: &AppState) -> Result<(), Box<dyn Error>> {
         .await?;
     }
 
+    bind_unbound_internal_albums(state, root_id).await?;
     reconcile_disabled(state).await?;
+    Ok(())
+}
+
+/// Attach legacy albums that predate library mode to the internal source when
+/// their real folder still exists. Explicitly unlinked albums already have a
+/// binding row (even if soft-deleted) and stay untouched.
+async fn bind_unbound_internal_albums(
+    state: &AppState,
+    root_id: i64,
+) -> Result<(), Box<dyn Error>> {
+    let internal_path: Option<String> = sqlx::query_scalar(
+        "SELECT real_path FROM media_sources \
+         WHERE id = 'internal' AND deleted_at IS NULL LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await?;
+    let Some(internal_path) = internal_path else {
+        return Ok(());
+    };
+    let root = PathBuf::from(internal_path);
+    let candidates: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT a.id, a.path FROM albums a \
+         WHERE a.deleted_at IS NULL AND a.id <> ?1 AND a.path <> '' \
+           AND NOT EXISTS (SELECT 1 FROM album_sources s WHERE s.album_id = a.id)",
+    )
+    .bind(root_id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut additions = Vec::new();
+    for (album_id, rel_path) in candidates {
+        let candidate = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if tokio::fs::metadata(&candidate)
+            .await
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            additions.push((album_id, rel_path));
+        }
+    }
+    if additions.is_empty() {
+        return Ok(());
+    }
+    let mut tx = state.db.begin().await?;
+    for (album_id, rel_path) in additions {
+        sqlx::query(
+            "INSERT INTO album_sources \
+                (album_id, source_id, rel_path, mode, include_children, position, flat) \
+             VALUES (?1, 'internal', ?2, 'inherit', 1, 0, 0)",
+        )
+        .bind(album_id)
+        .bind(rel_path)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

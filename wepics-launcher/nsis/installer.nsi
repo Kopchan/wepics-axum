@@ -70,6 +70,8 @@ Var DatabaseInsideRadio
 Var DatabaseBesideRadio
 Var InstallMediaMode
 Var InstallMediaDir
+Var InstallLibraryDefaults
+Var LibraryDefaultsCheckbox
 Var InstallDatabaseMode
 Var StoragePageVisited
 Var InstallAllUsers
@@ -870,11 +872,19 @@ FunctionEnd
 Function MediaInternalClick
   EnableWindow $MediaFolderEdit 0
   EnableWindow $MediaBrowseButton 0
+  EnableWindow $LibraryDefaultsCheckbox 0
 FunctionEnd
 
 Function MediaExternalClick
   EnableWindow $MediaFolderEdit 1
   EnableWindow $MediaBrowseButton 1
+  EnableWindow $LibraryDefaultsCheckbox 0
+FunctionEnd
+
+Function MediaLibraryClick
+  EnableWindow $MediaFolderEdit 0
+  EnableWindow $MediaBrowseButton 0
+  EnableWindow $LibraryDefaultsCheckbox 1
 FunctionEnd
 
 Function BrowseMediaClick
@@ -901,26 +911,28 @@ Function PageStorage
 
   ${NSD_CreateLabel} 0 0 100% 10u "Where should the media library live?"
   Pop $0
-  ${NSD_CreateRadioButton} 10u 12u 100% 12u "Internal ($R0)"
+  ${NSD_CreateRadioButton} 10u 11u 100% 12u "Internal ($R0)"
   Pop $MediaInternalRadio
   System::Call 'user32::GetWindowLongW(p$MediaInternalRadio, i -16) i .s'
   Pop $2
   IntOp $2 $2 | ${WS_GROUP}
   System::Call 'user32::SetWindowLongW(p$MediaInternalRadio, i -16, i $2)'
-  ${NSD_CreateRadioButton} 10u 26u 100% 12u "External folder:"
+  ${NSD_CreateRadioButton} 10u 23u 100% 12u "External folder:"
   Pop $MediaExternalRadio
-  ${NSD_CreateText} 30u 40u 190u 12u "$InstallMediaDir"
+  ${NSD_CreateText} 30u 35u 190u 12u "$InstallMediaDir"
   Pop $MediaFolderEdit
-  ${NSD_CreateButton} 225u 38u 50u 14u "Browse..."
+  ${NSD_CreateButton} 225u 33u 50u 14u "Browse..."
   Pop $MediaBrowseButton
-  ${NSD_CreateRadioButton} 10u 58u 100% 12u "Virtual Library (Pictures, Videos, Music; edit with wepics library)"
+  ${NSD_CreateRadioButton} 10u 49u 100% 12u "Virtual Library (Pictures, Videos, Music; edit with wepics library)"
   Pop $MediaLibraryRadio
+  ${NSD_CreateCheckbox} 10u 61u 100% 12u "Add Pictures, Videos and Music folders as library sources"
+  Pop $LibraryDefaultsCheckbox
   ${NSD_OnClick} $MediaBrowseButton BrowseMediaClick
   ${NSD_OnClick} $MediaInternalRadio MediaInternalClick
   ${NSD_OnClick} $MediaExternalRadio MediaExternalClick
-  ${NSD_OnClick} $MediaLibraryRadio MediaInternalClick
+  ${NSD_OnClick} $MediaLibraryRadio MediaLibraryClick
 
-  ${NSD_CreateLabel} 0 76u 100% 10u "Where should the database (metadata) live?"
+  ${NSD_CreateLabel} 0 77u 100% 10u "Where should the database (metadata) live?"
   Pop $0
   ${NSD_CreateRadioButton} 10u 88u 100% 12u "Internal ($R1\wepics.db)"
   Pop $DatabaseInternalRadio
@@ -941,6 +953,11 @@ Function PageStorage
     ${Else}
       SendMessage $MediaInternalRadio ${BM_SETCHECK} ${BST_CHECKED} 0
     ${EndIf}
+    ${If} $InstallLibraryDefaults == "1"
+      SendMessage $LibraryDefaultsCheckbox ${BM_SETCHECK} ${BST_CHECKED} 0
+    ${Else}
+      SendMessage $LibraryDefaultsCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
+    ${EndIf}
     ${If} $InstallDatabaseMode == "inside"
       SendMessage $DatabaseInsideRadio ${BM_SETCHECK} ${BST_CHECKED} 0
     ${ElseIf} $InstallDatabaseMode == "beside"
@@ -950,9 +967,11 @@ Function PageStorage
     ${EndIf}
   ${Else}
     StrCpy $InstallMediaMode "internal"
+    StrCpy $InstallLibraryDefaults "0"
     StrCpy $InstallDatabaseMode "internal"
     StrCpy $InstallMediaDir "$PROFILE\Pictures\Wepics"
     SendMessage $MediaInternalRadio ${BM_SETCHECK} ${BST_CHECKED} 0
+    SendMessage $LibraryDefaultsCheckbox ${BM_SETCHECK} ${BST_UNCHECKED} 0
     SendMessage $DatabaseInternalRadio ${BM_SETCHECK} ${BST_CHECKED} 0
   ${EndIf}
 
@@ -962,6 +981,11 @@ Function PageStorage
   ${Else}
     EnableWindow $MediaFolderEdit 0
     EnableWindow $MediaBrowseButton 0
+  ${EndIf}
+  ${If} $InstallMediaMode == "library"
+    EnableWindow $LibraryDefaultsCheckbox 1
+  ${Else}
+    EnableWindow $LibraryDefaultsCheckbox 0
   ${EndIf}
 
   nsDialogs::Show
@@ -990,6 +1014,12 @@ Function PageStorageLeave
     ${Else}
       StrCpy $InstallDatabaseMode "internal"
     ${EndIf}
+  ${EndIf}
+  ${If} $InstallMediaMode == "library"
+    ${NSD_GetState} $LibraryDefaultsCheckbox $0
+    StrCpy $InstallLibraryDefaults $0
+  ${Else}
+    StrCpy $InstallLibraryDefaults "0"
   ${EndIf}
   StrCpy $StoragePageVisited "1"
 FunctionEnd
@@ -1126,6 +1156,7 @@ Function .onInit
   StrCpy $InstallTrustCert "0"
   StrCpy $InstallMediaMode "internal"
   StrCpy $InstallMediaDir "$PROFILE\Pictures\Wepics"
+  StrCpy $InstallLibraryDefaults "0"
   StrCpy $InstallDatabaseMode "internal"
   StrCpy $StoragePageVisited "0"
   StrCpy $InstallPortableMode "0"
@@ -1311,6 +1342,9 @@ Function WriteLauncherConfig
     StrCpy $R0 '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" storage --media external --media-dir $\"$InstallMediaDir$\" --database $InstallDatabaseMode'
   ${ElseIf} $InstallMediaMode == "library"
     StrCpy $R0 '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" storage --media library --database $InstallDatabaseMode'
+    ${If} $InstallLibraryDefaults == "1"
+      StrCpy $R0 '$R0 --default-sources'
+    ${EndIf}
   ${Else}
     StrCpy $R0 '$\"$INSTDIR\${MAINBINARYNAME}.exe$\" storage --media internal --database $InstallDatabaseMode'
   ${EndIf}
