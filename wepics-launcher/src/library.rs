@@ -268,19 +268,6 @@ impl Store {
         Ok(())
     }
 
-    fn external_source_count(&self) -> Result<i64> {
-        self.block(async {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM media_sources \
-                     WHERE id <> 'internal' AND deleted_at IS NULL",
-            )
-            .fetch_one(&self.pool)
-            .await?;
-            Ok::<_, sqlx::Error>(count)
-        })
-        .map_err(Into::into)
-    }
-
     fn has_source_path(&self, path: &Path) -> Result<bool> {
         let text = path.to_string_lossy().to_string();
         self.block(async {
@@ -2326,18 +2313,44 @@ fn relative_short_path(path: &Path, base: &Path) -> Option<String> {
     }
 }
 
+fn symlink_target(path: &Path) -> Option<PathBuf> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() {
+        fs::read_link(path).ok()
+    } else {
+        None
+    }
+}
+
+fn binding_symlink(binding: &AlbumBinding) -> Option<(PathBuf, PathBuf)> {
+    let mut current = PathBuf::from(&binding.real_path);
+    if let Some(target) = symlink_target(&current) {
+        return Some((current, target));
+    }
+    for part in binding.rel_path.split('/').filter(|part| !part.is_empty()) {
+        current.push(part);
+        if let Some(target) = symlink_target(&current) {
+            return Some((current, target));
+        }
+    }
+    None
+}
+
 fn binding_source_row_path(
     album: &AlbumNode,
     binding: &AlbumBinding,
     root_id: i64,
     layout: &Layout,
 ) -> String {
+    let real = binding_real_path(binding);
+    if let Some(target) = symlink_target(&real) {
+        return format!("symlink -> {}", tui::display_path(&target));
+    }
     let base = if album.id == root_id {
         Some(layout.install_dir.clone())
     } else {
         album.primary_binding().map(binding_real_path)
     };
-    let real = binding_real_path(binding);
     let mut text = base
         .as_deref()
         .and_then(|base| relative_short_path(&real, base))
@@ -2409,14 +2422,31 @@ fn album_path_suffix(
         return None;
     }
     let is_root = album.id == root_id;
+    if is_root {
+        return None;
+    }
     let Some(binding) = album.primary_binding() else {
-        if is_root {
-            return None;
-        }
         return Some("virtual".to_string());
     };
+    let real = binding_real_path(binding);
+    if let Some(target) = symlink_target(&real) {
+        return Some(format!("symlink -> {}", tui::display_path(&target)));
+    }
+    if let Some(parent) = album
+        .parent_id
+        .and_then(|id| albums.iter().find(|node| node.id == id))
+        && let Some(parent_binding) = parent
+            .bindings
+            .iter()
+            .find(|candidate| candidate.source_id == binding.source_id)
+        && let Ok(relative) = real.strip_prefix(binding_real_path(parent_binding))
+        && relative.components().count() == 1
+    {
+        // A normal direct child folder under its parent source already has an
+        // obvious path from the tree hierarchy; no need to repeat it.
+        return None;
+    }
     if let Some(context) = source_context {
-        let real = binding_real_path(binding);
         let base = binding_real_path(context);
         if let Ok(relative) = real.strip_prefix(&base) {
             let components: Vec<String> = relative
@@ -2439,10 +2469,9 @@ fn album_path_suffix(
         }
         return Some(binding_suffix(binding, layout));
     }
-    if is_root || album.parent_id == Some(root_id) {
+    if album.parent_id == Some(root_id) {
         return Some(binding_suffix(binding, layout));
     }
-    let real = binding_real_path(binding);
     let names = virtual_names_until(albums, album, root_id, None);
     let basename = real
         .file_name()
@@ -2497,6 +2526,13 @@ fn binding_detail_lines(
         path.push_str("  flat: on");
     }
     lines.push(path);
+    if let Some((link_path, target)) = binding_symlink(binding) {
+        lines.push(format!(
+            "symlink: {} -> {} (Docker cannot resolve symlinks outside mounted sources)",
+            tui::display_path(&link_path),
+            tui::display_path(&target)
+        ));
+    }
     let indexed = binding.effective && binding.include_children;
     lines.push(format!(
         "include children: {}  new child albums: {}",
@@ -2927,36 +2963,18 @@ pub fn initialize_library(cfg: &LauncherConfig, sources: &[PathBuf]) -> Result<(
 }
 
 /// Opens the full-screen library editor. Standard Pictures/Videos/Music folders
-/// are offered once when the library has no external sources, but never added
-/// without an explicit yes.
-pub fn run_editor(cfg: &mut LauncherConfig) -> Result<()> {
+/// are never added automatically. Returns whether anything was changed.
+pub fn run_editor(cfg: &mut LauncherConfig) -> Result<bool> {
     if !ui::interactive() {
         bail!("`wepics library` is interactive; run it from a terminal");
     }
-    if cfg.storage.media != MediaLocation::Library {
+    let config_changed = cfg.storage.media != MediaLocation::Library;
+    if config_changed {
         cfg.storage.media = MediaLocation::Library;
         let layout = Layout::new(cfg);
         let _ = cfg.save_to(&layout.config_path);
     }
     let mut store = Store::open(cfg)?;
-    if store.external_source_count()? == 0 {
-        let defaults: Vec<PathBuf> = default_media_dirs()
-            .into_iter()
-            .filter(|dir| !store.has_source_path(dir).unwrap_or(false))
-            .collect();
-        if !defaults.is_empty()
-            && tui::confirm(
-                "Add standard Pictures, Videos and Music folders as sources?",
-                false,
-            )?
-        {
-            for dir in defaults {
-                if let Err(err) = store.add_source(store.root_id(), &dir) {
-                    ui::warn(format!("could not add {}: {err:#}", dir.display()));
-                }
-            }
-        }
-    }
 
     let snapshot = match store.snapshot() {
         Ok(path) => Some(path),
@@ -2975,16 +2993,16 @@ pub fn run_editor(cfg: &mut LauncherConfig) -> Result<()> {
     {
         ui::warn(format!("could not refresh compose.yaml: {err:#}"));
     }
-    result
+    result.map(|changed| changed || config_changed)
 }
 
 /// Entry point for `wepics library`.
 pub fn run(cfg: &mut LauncherConfig) -> Result<()> {
-    let result = run_editor(cfg);
-    if result.is_ok() {
+    let changed = run_editor(cfg)?;
+    if changed {
         println!("Restart the server to apply library changes.");
     }
-    result
+    Ok(())
 }
 
 fn prompt_line(raw: &RawTerminal, label: &str, default: &str) -> Result<String> {
@@ -3025,7 +3043,7 @@ fn start_move(store: &Store, albums: &[AlbumNode], album_id: i64) -> Option<Move
     })
 }
 
-fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<()> {
+fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<bool> {
     let mut state = TuiState {
         selected: RowKey::Album(store.root_id()),
         expanded: HashSet::new(),
@@ -3038,7 +3056,7 @@ fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<()> {
     let raw = RawTerminal::enter()?;
     print!("\x1b[?1049h\x1b[?25l");
     io::stdout().flush()?;
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<bool> {
         loop {
             let albums = store.albums()?;
             let moving_mode = state.moving.as_ref();
@@ -3234,6 +3252,7 @@ fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<()> {
                             if let Some(path) = snapshot {
                                 match store.restore_snapshot(path) {
                                     Ok(()) => {
+                                        state.dirty = false;
                                         state.message = "Changes discarded".to_string();
                                         break;
                                     }
@@ -3525,7 +3544,7 @@ fn tui_loop(store: &mut Store, snapshot: Option<&Path>) -> Result<()> {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(state.dirty)
     })();
     print!("\x1b[?25h\x1b[?1049l");
     let _ = io::stdout().flush();
@@ -3714,8 +3733,8 @@ mod tests {
         let layout = Layout::new(&cfg);
         let expected_internal = format!(".{sep}media (internal)", sep = std::path::MAIN_SEPARATOR);
         assert_eq!(
-            album_path_suffix(&albums, root_album, root, None, &layout).as_deref(),
-            Some(expected_internal.as_str())
+            album_path_suffix(&albums, root_album, root, None, &layout),
+            None
         );
         store
             .attach_additional_source(pictures_album, root)

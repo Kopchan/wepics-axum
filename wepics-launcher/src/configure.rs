@@ -226,7 +226,7 @@ fn choose_storage(
     };
     storage::select(cfg, media, media_dir.clone(), database)?;
     if media == MediaLocation::Library {
-        library::run_editor(cfg)?;
+        let _ = library::run_editor(cfg)?;
     }
     Ok((media, media_dir, database))
 }
