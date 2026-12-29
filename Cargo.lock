@@ -5243,6 +5243,7 @@ dependencies = [
  "ureq",
  "wepics-paths",
  "wepics-protocol",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

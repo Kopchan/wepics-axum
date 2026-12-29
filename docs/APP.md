@@ -12,15 +12,15 @@ In the file, a key such as `server.http_port` maps to `SERVER_HTTP_PORT` and to
 
 ## Paths
 
-| Layout | Config | Logs |
-| --- | --- | --- |
-| Windows user | `%APPDATA%\Wepics\App\Configs\app.toml` | `%LOCALAPPDATA%\Wepics\App\Logs` |
-| Windows system | `%PROGRAMDATA%\Wepics\App\Configs\app.toml` | `%PROGRAMDATA%\Wepics\App\Logs` |
-| Linux user | `~/.config/wepics/app/app.toml` | `~/.local/state/wepics/app/logs` |
-| macOS user | `~/Library/Application Support/Wepics/App/Configs/app.toml` | `~/Library/Logs/Wepics/App` |
-| Portable | `<root>/data/config/app.toml` | `<root>/data/logs` |
+| Layout | Config | Logs | Session |
+| --- | --- | --- | --- |
+| Windows user | `%APPDATA%\Wepics\App\Configs\app.toml` | `%LOCALAPPDATA%\Wepics\App\Logs` | `%LOCALAPPDATA%\Wepics\App\State\session.json` |
+| Windows system | `%PROGRAMDATA%\Wepics\App\Configs\app.toml` | `%PROGRAMDATA%\Wepics\App\Logs` | `%PROGRAMDATA%\Wepics\App\State\session.json` |
+| Linux user | `~/.config/wepics/app/app.toml` | `~/.local/state/wepics/app/logs` | `~/.local/state/wepics/app/session.json` |
+| macOS user | `~/Library/Application Support/Wepics/App/Configs/app.toml` | `~/Library/Logs/Wepics/App` | `~/Library/Application Support/Wepics/App/State/session.json` |
+| Portable | `<root>/data/config/app.toml` | `<root>/data/logs` | `<root>/data/app/session.json` |
 
-`PATH_CONFIG`, `PATH_LOGS` and `PATH_RUNTIME` override the defaults.
+`PATH_CONFIG`, `PATH_LOGS`, `PATH_RUNTIME` and `PATH_SESSION` override the defaults.
 `WEPICS_IPC` / `SERVER_ENDPOINT` override the local IPC endpoint.
 
 ## Configuration structure
@@ -82,3 +82,48 @@ The legacy `WEPICS_LOCAL`, `WEPICS_URL`, `WEPICS_VIDEO_URL`,
 `WEPICS_HTTP_PORT`, `WEPICS_ALBUM`, `WEPICS_INSECURE` and `WEPICS_IPC`
 environment variables remain supported as fallbacks for the corresponding
 settings.
+
+## Window, tabs and session
+
+The desktop app keeps its window and tab state in a versioned JSON session
+file (written atomically and flushed on close/quit):
+
+- every window restores its placement, backdrop, tabs and active tab;
+- each tab restores its album, display name, view mode/orientation/size mode,
+  card size, sort order, nested-media visibility, breadcrumbs and scroll
+  position;
+- middle-clicking a breadcrumb album or subalbum link opens it in a new tab
+  with the active tab's view, sort, nested-media and other settings copied;
+- the titlebar has no `+` button; tabs are created from breadcrumb/subalbum
+  actions (middle click or breadcrumb menu);
+- tabs are draggable between windows, close with `×` or a middle click, and a
+  single tab's title can be dragged into another window when multiple windows
+  are open;
+- dropping a tab onto the source window's content creates a new window.
+
+## Titlebar, breadcrumbs and controls
+
+- The titlebar stays pinned while the media view scrolls. Scrolling forward
+  slides it above the window edge without moving or reflowing the content;
+  scrolling back slides it in again, and the scroll-to-start button appears and
+  disappears with the same motion. Its background fades between transparent
+  and blurred/tinted over 0.2 s, and the right-side controls keep their reserved
+  space when the system caption buttons hide.
+- The album title is centered in the titlebar. Breadcrumbs appear at the left
+  in a compact font when the window is wide enough; otherwise they fall back
+  to the in-content or floating breadcrumb bar.
+- Breadcrumb albums and chevron-menu entries navigate normally, open in a new
+  tab on middle click, and open in a new window with `Shift` + left click.
+- The `Nested` switch sits to the left of `Sort` and is off by default. Sort,
+  nested visibility and view settings are per-tab and are copied from the
+  active tab when opening a tab or window from a breadcrumb.
+- The `Debug` switch (also toggled with `d`) controls card debug overlays and
+  the bottom-center blur HUD. Tabs are centered and labels are centered inside
+  tabs.
+- When an album has no direct media, the center view offers the `Nested`
+  switch when nested media exists, lists subalbums as links (click to open,
+  middle-click for a new tab, `Shift` + click for a new window), or states that
+  the album was indexed and contains no media. An indexing album shows its
+  indexing status instead of a permanent loading message.
+- Local media opens through the system default application without the Windows
+  "untrusted location" prompt for files marked as downloaded.

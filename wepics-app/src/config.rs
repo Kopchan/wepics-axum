@@ -68,6 +68,7 @@ pub(crate) struct PathConfig {
     pub(crate) config: PathBuf,
     pub(crate) logs: PathBuf,
     pub(crate) runtime: PathBuf,
+    pub(crate) session: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +111,7 @@ struct PathOverrides {
     config: Option<PathBuf>,
     logs: Option<PathBuf>,
     runtime: Option<PathBuf>,
+    session: Option<PathBuf>,
 }
 
 impl FileOverrides {
@@ -124,6 +126,7 @@ impl FileOverrides {
         overlay(&mut self.path.config, higher.path.config);
         overlay(&mut self.path.logs, higher.path.logs);
         overlay(&mut self.path.runtime, higher.path.runtime);
+        overlay(&mut self.path.session, higher.path.session);
         self.log.overlay(higher.log);
     }
 }
@@ -219,6 +222,10 @@ fn resolve(
         Some(path) => log::resolve_path(base, path),
         None => paths.runtime_dir.clone(),
     };
+    let session = match non_empty_path("path.session", overrides.path.session)? {
+        Some(path) => log::resolve_path(base, path),
+        None => paths.app_session_file(),
+    };
 
     let log = overrides.log.resolve(base, &logs)?;
 
@@ -240,6 +247,7 @@ fn resolve(
             config,
             logs,
             runtime,
+            session,
         },
         log,
     })
@@ -349,6 +357,7 @@ insecure = false
 # absolute OS defaults from the shared path resolver.
 # logs = "{logs}"
 # runtime = "{runtime}"  # server runtime directory for the Unix socket
+# session = "{session}"  # open tabs/windows and view preferences
 
 {log}"#,
         http_port = DEFAULT_HTTP_PORT,
@@ -356,6 +365,7 @@ insecure = false
         config = path.display(),
         logs = "data/logs",
         runtime = "data/run",
+        session = "data/app/session.json",
         log = log::DEFAULT_TOML,
     )
 }
@@ -391,9 +401,21 @@ fn env_overrides() -> Result<FileOverrides, Box<dyn Error>> {
             config: env_path("PATH_CONFIG"),
             logs: env_path("PATH_LOGS"),
             runtime: env_path("PATH_RUNTIME"),
+            session: env_path("PATH_SESSION"),
         },
         log: log::env_overrides()?,
     })
+}
+
+/// Whether the user explicitly requested an initial album (env or CLI).
+/// An explicit album overrides a restored session on startup.
+pub(crate) fn album_overridden() -> bool {
+    let env = Env::current();
+    env.non_empty("APP_ALBUM").is_some()
+        || env.non_empty("WEPICS_ALBUM").is_some()
+        || std::env::args().skip(1).any(|arg| {
+            arg == "--app-album" || arg.starts_with("--app-album=")
+        })
 }
 
 fn legacy_mode_env() -> Result<Option<String>, Box<dyn Error>> {
@@ -508,6 +530,10 @@ fn parse_cli() -> Result<FileOverrides, Box<dyn Error>> {
             }
             "--path-runtime" => {
                 overrides.path.runtime =
+                    Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?));
+            }
+            "--path-session" => {
+                overrides.path.session =
                     Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?));
             }
             "--log-level" => {
@@ -652,6 +678,7 @@ Options:
   --path-config <PATH>             Configuration file (PATH_CONFIG)
   --path-logs <PATH>               Log directory (PATH_LOGS)
   --path-runtime <PATH>            Server runtime directory for IPC (PATH_RUNTIME)
+  --path-session <PATH>            Session file path (PATH_SESSION)
   --log-level <LEVEL>              off|error|warn|info|debug|trace (LOG_LEVEL)
   --log-format <FORMAT>            text|json (LOG_FORMAT)
   --log-rotate <WHEN>              never|hourly|daily (LOG_ROTATE)

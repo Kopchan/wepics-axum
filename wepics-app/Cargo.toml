@@ -10,12 +10,21 @@ path = "src/main.rs"
 [build-dependencies]
 winresource = "0.1"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Registry",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
 [dependencies]
 wepics-protocol = { path = "../wepics-protocol" }
 wepics-paths = { path = "../wepics-paths" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd", default-features = false, features = [
   "accessibility",
   "css-grid",
+  "desktop-shell",
   "dx12-backend",
   "embedded-fonts",
   "headless",

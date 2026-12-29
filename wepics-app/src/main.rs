@@ -6,17 +6,25 @@
 
 mod config;
 mod logging;
+mod session;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use session::{
+    BreadcrumbChildSession, BreadcrumbSession, SavedPlacement, SessionFile, SessionStore,
+    TabSession, WindowSession,
+};
+
 use rune::{
-    Align, App, AppHandle, AppSpec, Cx, El, GrowthSpec, Image, ImageCache, Key, KeyEvent, Player,
-    ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Titlebar, Tx, VirtualFill, Waker,
-    WindowBackdrop, col, el, oklch, oklcha, row, text, text_input,
+    Align, App, AppHandle, AppSpec, Curve, Cx, Easing, El, GrowthSpec, Image, ImageCache, Key,
+    KeyEvent, Player, ScrollSpec, Side, SurfaceFit, TextStyle, Titlebar, Transition, Tx,
+    VirtualFill, Waker, WindowBackdrop, WindowOptions, WindowSpec, col, el, oklch, oklcha, row,
+    text,
 };
 use serde::Deserialize;
 
@@ -31,12 +39,16 @@ const MASONRY_BAND_W: f32 = 360.0;
 const PAGE_LIMIT: u32 = 100;
 const SERVER_SIZES: &[u32] = &[144, 240, 360, 480, 720, 1080];
 const WORKERS: usize = 6;
+const TAB_WIDTH: f32 = 176.0;
+const UI_MOTION_SECS: f32 = 0.10;
 
 #[derive(Clone, Debug, Deserialize)]
 struct AlbumRef {
     hash: String,
     #[serde(default)]
     alias: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -44,6 +56,10 @@ struct MediaItem {
     hash: String,
     sign: String,
     exp: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    ext: String,
     #[serde(rename = "type")]
     media_type: String,
     width: i64,
@@ -61,6 +77,19 @@ impl MediaItem {
             .as_ref()
             .map_or(context_album, |a| a.hash.as_str());
         format!("{album}:{}", self.hash)
+    }
+
+    fn file_name(&self) -> Option<String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let ext = self.ext.trim().trim_start_matches('.');
+        if ext.is_empty() {
+            Some(name.to_string())
+        } else {
+            Some(format!("{name}.{ext}"))
+        }
     }
 
     fn aspect(&self) -> f32 {
@@ -99,13 +128,6 @@ impl Backend {
     fn is_local(&self) -> bool {
         matches!(self, Self::Local { .. })
     }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Local { .. } => "Wepics Local",
-            Self::Remote { .. } => "Wepics Remote",
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -138,9 +160,6 @@ impl AppConnection {
         }
     }
 
-    fn mode_label(&self) -> &'static str {
-        self.backend.label()
-    }
 }
 
 fn ipc_call<T>(endpoint: &str, method: wepics_protocol::Method) -> Result<T, String>
@@ -169,6 +188,376 @@ where
         .map_err(|err| format!("{} ({}): {}", err.code, err.status, err.message))
 }
 
+#[derive(Clone, Debug)]
+struct BreadcrumbChild {
+    hash: String,
+    alias: Option<String>,
+    label: String,
+}
+
+#[derive(Clone, Debug)]
+struct Breadcrumb {
+    hash: String,
+    alias: Option<String>,
+    label: String,
+    children: Vec<BreadcrumbChild>,
+    has_children: bool,
+}
+
+impl Breadcrumb {
+    fn key(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.hash)
+    }
+
+    fn to_session(&self) -> BreadcrumbSession {
+        BreadcrumbSession {
+            hash: self.hash.clone(),
+            alias: self.alias.clone(),
+            label: self.label.clone(),
+            children: self
+                .children
+                .iter()
+                .map(|child| BreadcrumbChildSession {
+                    hash: child.hash.clone(),
+                    alias: child.alias.clone(),
+                    label: child.label.clone(),
+                })
+                .collect(),
+            has_children: self.has_children,
+        }
+    }
+
+    fn from_session(session: BreadcrumbSession) -> Self {
+        Self {
+            hash: session.hash,
+            alias: session.alias,
+            label: session.label,
+            children: session
+                .children
+                .into_iter()
+                .map(|child| BreadcrumbChild {
+                    hash: child.hash,
+                    alias: child.alias,
+                    label: child.label,
+                })
+                .collect(),
+            has_children: session.has_children,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TabState {
+    id: u64,
+    album: String,
+    album_display: String,
+    mode: LayoutMode,
+    orientation: Orientation,
+    fit_mode: FitMode,
+    target_size: f32,
+    sort_idx: usize,
+    nested: bool,
+    scroll_x: f32,
+    scroll_y: f32,
+    breadcrumbs: Vec<Breadcrumb>,
+    album_path: Option<String>,
+    album_info_loaded: bool,
+    album_indexed: bool,
+    album_syncing: bool,
+    album_direct_media: i64,
+    album_nested_media: i64,
+    media_loaded: bool,
+    media_error: Option<String>,
+    items: Vec<MediaItem>,
+    total: i64,
+    next_page: u32,
+    started: bool,
+}
+
+impl TabState {
+    fn from_session(session: TabSession, id: u64) -> Self {
+        let mode = if session.mode.eq_ignore_ascii_case("masonry") {
+            LayoutMode::Masonry
+        } else {
+            LayoutMode::Justified
+        };
+        let orientation = if session.orientation.eq_ignore_ascii_case("horizontal") {
+            Orientation::Horizontal
+        } else {
+            Orientation::Vertical
+        };
+        let fit_mode = if session.fit_mode.eq_ignore_ascii_case("strict") {
+            FitMode::StrictSize
+        } else {
+            FitMode::FillWindow
+        };
+        let sort_idx = SORT_OPTIONS
+            .iter()
+            .position(|(_, query)| *query == session.sort)
+            .unwrap_or(0);
+        Self {
+            id,
+            album: session.album,
+            album_display: if session.album_display.trim().is_empty() {
+                String::new()
+            } else {
+                session.album_display
+            },
+            mode,
+            orientation,
+            fit_mode,
+            target_size: session.target_size.clamp(120.0, 420.0),
+            sort_idx,
+            nested: session.nested,
+            scroll_x: session.scroll_x.max(0.0),
+            scroll_y: session.scroll_y.max(0.0),
+            breadcrumbs: session
+                .breadcrumbs
+                .into_iter()
+                .map(Breadcrumb::from_session)
+                .collect(),
+            album_path: None,
+            album_info_loaded: false,
+            album_indexed: false,
+            album_syncing: false,
+            album_direct_media: 0,
+            album_nested_media: 0,
+            media_loaded: false,
+            media_error: None,
+            items: Vec::new(),
+            total: 0,
+            next_page: 1,
+            started: false,
+        }
+    }
+
+    fn to_session(&self) -> TabSession {
+        TabSession {
+            album: self.album.clone(),
+            album_display: self.album_display.clone(),
+            mode: match self.mode {
+                LayoutMode::Justified => "justified",
+                LayoutMode::Masonry => "masonry",
+            }
+            .to_string(),
+            orientation: match self.orientation {
+                Orientation::Vertical => "vertical",
+                Orientation::Horizontal => "horizontal",
+            }
+            .to_string(),
+            fit_mode: match self.fit_mode {
+                FitMode::FillWindow => "fill",
+                FitMode::StrictSize => "strict",
+            }
+            .to_string(),
+            target_size: self.target_size,
+            sort: SORT_OPTIONS[self.sort_idx].1.to_string(),
+            nested: self.nested,
+            scroll_x: self.scroll_x,
+            scroll_y: self.scroll_y,
+            breadcrumbs: self
+                .breadcrumbs
+                .iter()
+                .map(Breadcrumb::to_session)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TabDragPayload {
+    source_window: String,
+    source_tab_id: u64,
+    tab: TabSession,
+}
+
+struct WindowRegistry {
+    windows: HashMap<String, WindowSession>,
+    order: Vec<String>,
+    active_window: Option<String>,
+    pending_tab_removals: Vec<(String, u64)>,
+    dirty: bool,
+    last_save: Option<Instant>,
+}
+
+struct AppShared {
+    connection: AppConnection,
+    session: SessionStore,
+    show_debug: AtomicBool,
+    next_tab_id: AtomicU64,
+    next_window_id: AtomicU64,
+    registry: Mutex<WindowRegistry>,
+}
+
+impl AppShared {
+    fn new(
+        connection: AppConnection,
+        session: SessionStore,
+        show_debug: bool,
+        windows: &[WindowSession],
+        active_window: Option<String>,
+    ) -> Arc<Self> {
+        let mut registry = WindowRegistry {
+            windows: HashMap::new(),
+            order: Vec::new(),
+            active_window,
+            pending_tab_removals: Vec::new(),
+            dirty: false,
+            last_save: None,
+        };
+        for window in windows {
+            registry.order.push(window.key.clone());
+            registry
+                .windows
+                .insert(window.key.clone(), window.clone());
+        }
+        Arc::new(Self {
+            connection,
+            session,
+            show_debug: AtomicBool::new(show_debug),
+            next_tab_id: AtomicU64::new(1),
+            next_window_id: AtomicU64::new(1),
+            registry: Mutex::new(registry),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WindowRegistry> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn new_tab_id(&self) -> u64 {
+        self.next_tab_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn allocate_window_key(&self) -> String {
+        loop {
+            let id = self.next_window_id.fetch_add(1, Ordering::Relaxed);
+            let key = format!("win-{id}");
+            if !self.lock().windows.contains_key(&key) {
+                return key;
+            }
+        }
+    }
+
+    fn show_debug(&self) -> bool {
+        self.show_debug.load(Ordering::Relaxed)
+    }
+
+    fn set_show_debug(&self, value: bool) {
+        self.show_debug.store(value, Ordering::Relaxed);
+        self.lock().dirty = true;
+    }
+
+    fn sync_window(&self, snapshot: WindowSession) {
+        let mut registry = self.lock();
+        if !registry.order.contains(&snapshot.key) {
+            registry.order.push(snapshot.key.clone());
+        }
+        registry.windows.insert(snapshot.key.clone(), snapshot);
+        registry.dirty = true;
+    }
+
+    fn restore_extra_windows(shared: Arc<AppShared>, windows: &[WindowSession]) {
+        for window in windows {
+            let focus = shared
+                .lock()
+                .active_window
+                .as_deref()
+                .is_some_and(|active| active == window.key);
+            open_window_session(shared.clone(), window.clone(), None, focus);
+        }
+    }
+
+    /// Remove a closed window from the live registry. When it was the last
+    /// open window, keep its snapshot so closing the final window still
+    /// persists the session for the next launch.
+    fn close_window(&self, key: &str, snapshot: WindowSession) {
+        let mut registry = self.lock();
+        let is_last = registry.order.len() <= 1
+            && registry.order.first().map(String::as_str) == Some(key);
+        if is_last {
+            registry.windows.insert(key.to_string(), snapshot);
+            if registry.order.is_empty() {
+                registry.order.push(key.to_string());
+            }
+            registry.dirty = true;
+            return;
+        }
+        registry.windows.remove(key);
+        registry.order.retain(|item| item != key);
+        if registry.active_window.as_deref() == Some(key) {
+            registry.active_window = registry.order.last().cloned();
+        }
+        registry.pending_tab_removals.retain(|(window, _)| window != key);
+        registry.dirty = true;
+    }
+
+    fn request_tab_removal(&self, source_window: String, tab_id: u64) {
+        let mut registry = self.lock();
+        registry.pending_tab_removals.push((source_window, tab_id));
+        registry.dirty = true;
+    }
+
+    fn take_tab_removals(&self, window: &str) -> Vec<u64> {
+        let mut registry = self.lock();
+        let mut removed = Vec::new();
+        registry.pending_tab_removals.retain(|(source, tab_id)| {
+            if source == window {
+                removed.push(*tab_id);
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    fn set_active_window(&self, key: &str) {
+        let mut registry = self.lock();
+        if registry.active_window.as_deref() != Some(key) {
+            registry.active_window = Some(key.to_string());
+            registry.dirty = true;
+        }
+    }
+
+    fn flush_session(&self, force: bool) {
+        let now = Instant::now();
+        let mut registry = self.lock();
+        if !registry.dirty {
+            return;
+        }
+        if !force
+            && registry
+                .last_save
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(450))
+        {
+            return;
+        }
+        let windows = registry
+            .order
+            .iter()
+            .filter_map(|key| registry.windows.get(key).cloned())
+            .collect::<Vec<_>>();
+        let session = SessionFile {
+            version: session::SESSION_VERSION,
+            active_window: registry.active_window.clone(),
+            windows,
+            show_debug: Some(self.show_debug()),
+        };
+        match self.session.save(&session) {
+            Ok(()) => {
+                registry.dirty = false;
+                registry.last_save = Some(now);
+            }
+            Err(err) => {
+                tracing::warn!(target: "core", error = %err, "cannot save app session");
+            }
+        }
+    }
+}
+
 const SORT_OPTIONS: &[(&str, &str)] = &[
     ("Newest", "-date"),
     ("Oldest", "date"),
@@ -178,25 +567,113 @@ const SORT_OPTIONS: &[(&str, &str)] = &[
     ("Name Z-A", "-name"),
 ];
 
-#[derive(Debug, Deserialize)]
-struct AlbumMeta {
-    #[serde(default)]
+fn smooth_interactive(el: El) -> El {
+    let curve = || Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT);
+    el.hover_motion(curve(), curve()).press_motion(curve(), curve())
+}
+
+fn subtle_hover_fill(dark: bool) -> rune::Color {
+    if dark {
+        oklcha(0.8, 0.0, 0.0, 0.10)
+    } else {
+        oklcha(0.1, 0.0, 0.0, 0.08)
+    }
+}
+
+fn subtle_press_fill(dark: bool) -> rune::Color {
+    if dark {
+        oklcha(0.8, 0.0, 0.0, 0.18)
+    } else {
+        oklcha(0.1, 0.0, 0.0, 0.15)
+    }
+}
+
+fn control_hover_fill(dark: bool) -> rune::Color {
+    if dark {
+        oklcha(0.82, 0.0, 0.0, 0.18)
+    } else {
+        oklcha(0.12, 0.0, 0.0, 0.14)
+    }
+}
+
+fn control_press_fill(dark: bool) -> rune::Color {
+    if dark {
+        oklcha(0.78, 0.0, 0.0, 0.26)
+    } else {
+        oklcha(0.12, 0.0, 0.0, 0.22)
+    }
+}
+
+fn control_hover_border(dark: bool) -> rune::Color {
+    if dark {
+        oklcha(0.8, 0.0, 0.0, 0.30)
+    } else {
+        oklcha(0.2, 0.0, 0.0, 0.26)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AlbumNode {
+    hash: String,
+    alias: Option<String>,
+    name: String,
+    path_name: String,
     title: Option<String>,
+    path: Option<String>,
+    ancestors: Option<Vec<AlbumNode>>,
+    children: Option<Vec<AlbumNode>>,
+    stats: AlbumStatsNode,
+    indexed_at: Option<String>,
+    sync: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AlbumStatsNode {
+    direct: AlbumCountsNode,
+    nested: AlbumCountsNode,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AlbumCountsNode {
+    medias_count: i64,
+    albums_count: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct AlbumChildrenPage {
     #[serde(default)]
-    name: Option<String>,
+    items: Vec<AlbumNode>,
+}
+
+#[derive(Clone, Debug)]
+struct FetchedAlbum {
+    display: String,
+    breadcrumbs: Vec<Breadcrumb>,
+    album_path: Option<String>,
+    indexed: bool,
+    syncing: bool,
+    direct_media: i64,
+    nested_media: i64,
 }
 
 #[derive(Debug)]
 enum Job {
     AlbumInfo {
+        tab_id: u64,
         album: String,
     },
     Page {
+        tab_id: u64,
         album: String,
         page: u32,
         sort: &'static str,
+        nested: bool,
     },
     Thumb {
+        tab_id: u64,
         album: String,
         key: String,
         url: String,
@@ -205,15 +682,156 @@ enum Job {
         media_hash: String,
         spec: String,
     },
+    OpenMedia {
+        sign_album: String,
+        media_hash: String,
+        sign: String,
+        exp: i64,
+        path_hint: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Debug)]
 struct VideoJob {
+    tab_id: u64,
     context_album: String,
     key: String,
     sign_album: String,
     media_hash: String,
     spec: String,
+}
+
+fn open_media_with_system(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, ShellExecuteExW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let path_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let verb_wide: Vec<u16> = "open"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOZONECHECKS;
+        info.lpVerb = verb_wide.as_ptr();
+        info.lpFile = path_wide.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("system open is not available here".to_string())
+    }
+}
+
+fn album_label(node: &AlbumNode, fallback: &str) -> String {
+    node.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let path_name = node.path_name.trim();
+            (!path_name.is_empty()).then_some(path_name)
+        })
+        .or_else(|| {
+            let name = node.name.trim();
+            (!name.is_empty()).then_some(name)
+        })
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn node_key(node: &AlbumNode) -> String {
+    node.alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| node.hash.clone())
+}
+
+fn clean_alias(alias: &Option<String>) -> Option<String> {
+    alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .map(str::to_string)
+}
+
+fn build_fetched_album(
+    root: AlbumNode,
+    fetched_children: &HashMap<String, Vec<AlbumNode>>,
+) -> FetchedAlbum {
+    let mut path: Vec<&AlbumNode> = root.ancestors.iter().flatten().collect();
+    path.push(&root);
+    let mut breadcrumbs = Vec::with_capacity(path.len());
+    for (index, node) in path.iter().enumerate() {
+        let mut child_nodes = fetched_children
+            .get(&node.hash)
+            .cloned()
+            .or_else(|| node.children.clone())
+            .unwrap_or_default();
+        if let Some(next) = path.get(index + 1)
+            && !child_nodes.iter().any(|child| child.hash == next.hash)
+        {
+            child_nodes.push((*next).clone());
+        }
+        let children = child_nodes
+            .iter()
+            .map(|child| BreadcrumbChild {
+                hash: child.hash.clone(),
+                alias: clean_alias(&child.alias),
+                label: album_label(child, &node_key(child)),
+            })
+            .collect::<Vec<_>>();
+        let has_children = !children.is_empty();
+        breadcrumbs.push(Breadcrumb {
+            hash: node.hash.clone(),
+            alias: clean_alias(&node.alias),
+            label: album_label(node, &node_key(node)),
+            children,
+            has_children,
+        });
+    }
+    let display = breadcrumbs
+        .last()
+        .map(|crumb| crumb.label.clone())
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or_else(|| album_label(&root, &node_key(&root)));
+    let album_path = root
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string);
+    FetchedAlbum {
+        display,
+        breadcrumbs,
+        album_path,
+        indexed: root
+            .indexed_at
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        syncing: root.sync.as_deref().is_some_and(|value| {
+            let value = value.trim();
+            !value.is_empty() && !value.eq_ignore_ascii_case("fresh")
+        }),
+        direct_media: root.stats.direct.medias_count,
+        nested_media: root.stats.nested.medias_count,
+    }
 }
 
 /// Shared, cancelable queue for Local-mode video transcodes.
@@ -961,12 +1579,8 @@ fn band_size_span(horizontal: bool, total_w: f32, total_h: f32) -> f32 {
     if horizontal { total_w } else { total_h }
 }
 
-fn initial_backdrop() -> WindowBackdrop {
-    match std::env::var("WEPICS_BACKDROP")
-        .unwrap_or_else(|_| "mica".to_string())
-        .to_ascii_lowercase()
-        .as_str()
-    {
+fn parse_backdrop(value: &str) -> WindowBackdrop {
+    match value.to_ascii_lowercase().as_str() {
         "none" => WindowBackdrop::None,
         "acrylic" => WindowBackdrop::Acrylic,
         "mica-alt" | "micaalt" => WindowBackdrop::MicaAlt,
@@ -975,32 +1589,76 @@ fn initial_backdrop() -> WindowBackdrop {
     }
 }
 
+fn initial_backdrop() -> WindowBackdrop {
+    parse_backdrop(
+        &std::env::var("WEPICS_BACKDROP").unwrap_or_else(|_| "mica".to_string()),
+    )
+}
+
+fn backdrop_name(backdrop: WindowBackdrop) -> &'static str {
+    match backdrop {
+        WindowBackdrop::None => "none",
+        WindowBackdrop::Acrylic => "acrylic",
+        WindowBackdrop::MicaAlt => "mica-alt",
+        WindowBackdrop::Blur => "blur",
+        WindowBackdrop::Mica => "mica",
+        _ => "mica",
+    }
+}
+
 struct AppState {
+    shared: Arc<AppShared>,
+    window_key: String,
+    titlebar_leading_inset: Cell<f32>,
+    titlebar_trailing_inset: Cell<f32>,
     http: AppConnection,
     job_tx: Option<crossbeam_channel::Sender<Job>>,
     video_queue: VideoQueue,
     video_ready: HashMap<String, String>,
+    tabs: Vec<TabState>,
+    active_tab: usize,
+    active_tab_id: u64,
+    placement: Option<SavedPlacement>,
+    breadcrumbs: Vec<Breadcrumb>,
+    album_path: Option<String>,
+    breadcrumb_menu: Option<usize>,
+    breadcrumb_zone_hover: bool,
+    breadcrumb_bar_hover: bool,
+    breadcrumb_reveal_until: Option<Instant>,
+    breadcrumb_scrolled_hidden: bool,
+    pending_scroll_restore: Option<(f32, f32)>,
+    dragging_tab: Option<TabDragPayload>,
+    tab_drop_hover: Option<usize>,
     mode: LayoutMode,
     orientation: Orientation,
     fit_mode: FitMode,
     window_backdrop: WindowBackdrop,
     album: String,
     album_display: String,
-    album_input: TextEdit,
     items: Vec<MediaItem>,
     total: i64,
     next_page: u32,
     page_in_flight: bool,
     started: bool,
+    album_info_loaded: bool,
+    album_indexed: bool,
+    album_syncing: bool,
+    album_direct_media: i64,
+    album_nested_media: i64,
+    media_loaded: bool,
+    media_error: Option<String>,
+    last_sync_poll: f64,
     status: String,
     target_size: f32,
     layout_target: f32,
     sort_idx: usize,
+    nested: bool,
     sort_open: bool,
     settings_open: bool,
     show_debug: bool,
     titlebar_scrolled: bool,
-    app_icon: Option<Image>,
+    titlebar_hidden: bool,
+    session_dirty: bool,
 
     layout: Layout,
     layout_width: f32,
@@ -1033,63 +1691,106 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(http: AppConnection, handle: AppHandle<AppState>, fps: Arc<Mutex<FpsMeter>>) -> Self {
+    fn new(
+        shared: Arc<AppShared>,
+        mut window_session: WindowSession,
+        handle: AppHandle<AppState>,
+        fps: Arc<Mutex<FpsMeter>>,
+    ) -> Self {
+        let http = shared.connection.clone();
         let tx = spawn_workers(http.clone(), handle.clone());
         let video_queue = VideoQueue::new();
         spawn_video_worker(http.clone(), handle, video_queue.clone());
-        let mode = match std::env::var("WEPICS_MODE").as_deref() {
-            Ok("masonry") => LayoutMode::Masonry,
-            _ => LayoutMode::Justified,
-        };
-        let orientation = match std::env::var("WEPICS_ORIENTATION").as_deref() {
-            Ok("horizontal") => Orientation::Horizontal,
-            _ => Orientation::Vertical,
-        };
-        let fit_mode = match std::env::var("WEPICS_FIT").as_deref() {
-            Ok("strict") => FitMode::StrictSize,
-            _ => FitMode::FillWindow,
-        };
-        let album = http.initial_album.clone();
+        if window_session.tabs.is_empty() {
+            window_session.tabs.push(TabSession {
+                album: http.initial_album.clone(),
+                ..TabSession::default()
+            });
+        }
+        let mut tabs = Vec::with_capacity(window_session.tabs.len());
+        for session in window_session.tabs {
+            let mut tab = TabState::from_session(session, shared.new_tab_id());
+            if tab.album.trim().is_empty() {
+                tab.album = http.initial_album.clone();
+            }
+            if tab.album_display.trim().is_empty() {
+                tab.album_display = tab.album.clone();
+            }
+            tabs.push(tab);
+        }
+        let active_tab = window_session.active_tab.min(tabs.len().saturating_sub(1));
+        let active = tabs[active_tab].clone();
+        let window_backdrop = window_session
+            .backdrop
+            .as_deref()
+            .map(parse_backdrop)
+            .unwrap_or_else(initial_backdrop);
+        let show_debug = shared.show_debug();
+        let pending_scroll_restore = (active.scroll_x > 0.5 || active.scroll_y > 0.5)
+            .then_some((active.scroll_x, active.scroll_y));
         Self {
+            shared,
+            window_key: window_session.key,
+            titlebar_leading_inset: Cell::new(0.0),
+            titlebar_trailing_inset: Cell::new(0.0),
             http,
             job_tx: Some(tx),
             video_queue,
             video_ready: HashMap::new(),
-            mode,
-            orientation,
-            fit_mode,
-            window_backdrop: initial_backdrop(),
-            album_display: album.clone(),
-            album_input: TextEdit::new(&album),
-            album,
+            tabs,
+            active_tab,
+            active_tab_id: active.id,
+            placement: window_session.placement,
+            breadcrumbs: active.breadcrumbs.clone(),
+            album_path: active.album_path.clone(),
+            breadcrumb_menu: None,
+            breadcrumb_zone_hover: false,
+            breadcrumb_bar_hover: false,
+            breadcrumb_reveal_until: None,
+            breadcrumb_scrolled_hidden: false,
+            pending_scroll_restore,
+            dragging_tab: None,
+            tab_drop_hover: None,
+            mode: active.mode,
+            orientation: active.orientation,
+            fit_mode: active.fit_mode,
+            window_backdrop,
+            album: active.album.clone(),
+            album_display: active.album_display.clone(),
             items: Vec::new(),
             total: 0,
             next_page: 1,
             page_in_flight: false,
             started: false,
+            album_info_loaded: active.album_info_loaded,
+            album_indexed: active.album_indexed,
+            album_syncing: active.album_syncing,
+            album_direct_media: active.album_direct_media,
+            album_nested_media: active.album_nested_media,
+            media_loaded: active.media_loaded,
+            media_error: active.media_error.clone(),
+            last_sync_poll: -100.0,
             status: "Starting…".to_string(),
-            target_size: std::env::var("WEPICS_SIZE")
-                .ok()
-                .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or(DEFAULT_TARGET)
-                .clamp(120.0, 420.0),
+            target_size: active.target_size,
             layout_target: 0.0,
-            sort_idx: 0,
+            sort_idx: active.sort_idx,
+            nested: active.nested,
             sort_open: false,
             settings_open: false,
-            show_debug: std::env::var("WEPICS_DEBUG_OVERLAY").as_deref() != Ok("0"),
+            show_debug,
             titlebar_scrolled: false,
-            app_icon: None,
+            titlebar_hidden: false,
+            session_dirty: false,
             layout: Layout::empty(),
             layout_width: 0.0,
             layout_height: 0.0,
             layout_items: usize::MAX,
-            layout_mode: LayoutMode::Justified,
-            layout_orientation: Orientation::Vertical,
-            layout_fit: FitMode::FillWindow,
+            layout_mode: active.mode,
+            layout_orientation: active.orientation,
+            layout_fit: active.fit_mode,
             layout_scale: 1.0,
-            scroll_y: Cell::new(0.0),
-            scroll_x: Cell::new(0.0),
+            scroll_y: Cell::new(active.scroll_y),
+            scroll_x: Cell::new(active.scroll_x),
             viewport_w: Cell::new(1200.0),
             viewport_h: Cell::new(800.0),
             scale: Cell::new(1.0),
@@ -1118,9 +1819,11 @@ impl AppState {
         self.status = format!("Loading page {page}…");
         if let Some(tx) = &self.job_tx {
             let _ = tx.send(Job::Page {
+                tab_id: self.active_tab_id,
                 album: self.album.clone(),
                 page,
                 sort: SORT_OPTIONS[self.sort_idx].1,
+                nested: self.nested,
             });
         }
     }
@@ -1130,6 +1833,8 @@ impl AppState {
             return;
         }
         self.page_in_flight = false;
+        self.media_loaded = true;
+        self.media_error = None;
         self.total = page.total;
         if requested_page == self.next_page {
             self.items.extend(page.items);
@@ -1148,6 +1853,7 @@ impl AppState {
             return;
         }
         self.page_in_flight = false;
+        self.media_error = Some(err.to_string());
         self.status = format!("Page {requested_page} failed: {err}");
     }
 
@@ -1156,6 +1862,8 @@ impl AppState {
         self.total = 0;
         self.next_page = 1;
         self.page_in_flight = false;
+        self.media_loaded = false;
+        self.media_error = None;
         if let Some(cache) = &self.cache {
             for img in self.images.values() {
                 cache.evict(img.id());
@@ -1182,42 +1890,99 @@ impl AppState {
         self.scroll_y.set(0.0);
         self.scroll_x.set(0.0);
         self.titlebar_scrolled = false;
+        self.titlebar_hidden = false;
         self.sort_open = false;
-        self.album_display = self.album.clone();
-        tx.set_title(format!(
-            "{} • {}",
-            self.album_display,
-            self.http.mode_label()
-        ));
+        self.pending_scroll_restore = None;
+        tx.set_title(self.window_title());
         tx.scroll_to("scroll", 0.0, 0.0);
         tx.instant();
         if let Some(tx_jobs) = &self.job_tx {
             let _ = tx_jobs.send(Job::AlbumInfo {
+                tab_id: self.active_tab_id,
                 album: self.album.clone(),
             });
         }
         self.request_page(1);
     }
 
-    fn apply_album_info(&mut self, album: &str, meta: AlbumMeta) -> bool {
+    fn window_title(&self) -> String {
+        let display = if self.album_display.trim().is_empty() {
+            self.album.trim()
+        } else {
+            self.album_display.trim()
+        };
+        format!("{display} • Wepics")
+    }
+
+    fn window_count(&self) -> usize {
+        self.shared.lock().order.len()
+    }
+
+    fn screen_point_for_window(&self, x: f32, y: f32) -> Option<(i32, i32)> {
+        let placement = self.placement.as_ref()?;
+        let scale = if placement.scale.is_finite() && placement.scale > 0.0 {
+            placement.scale as f32
+        } else {
+            1.0
+        };
+        Some((
+            placement.content_position.0 + (x * scale).round() as i32,
+            placement.content_position.1 + (y * scale).round() as i32,
+        ))
+    }
+
+    fn apply_album_info(&mut self, album: &str, meta: FetchedAlbum) -> bool {
         if self.album != album {
             return false;
         }
-        let title = meta
-            .title
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
-        let name = meta
-            .name
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty());
-        let display = title.or(name).unwrap_or_else(|| album.to_string());
+        let FetchedAlbum {
+            display,
+            breadcrumbs,
+            album_path,
+            indexed,
+            syncing,
+            direct_media,
+            nested_media,
+        } = meta;
+        let old_direct = self.album_direct_media;
+        let old_nested = self.album_nested_media;
+        let was_syncing = self.album_syncing;
         if display != self.album_display {
             self.album_display = display;
-            true
-        } else {
-            false
         }
+        self.breadcrumbs = breadcrumbs;
+        self.album_path = album_path;
+        self.album_info_loaded = true;
+        self.album_indexed = indexed;
+        self.album_syncing = syncing;
+        self.album_direct_media = direct_media;
+        self.album_nested_media = nested_media;
+        self.breadcrumb_menu = None;
+        self.breadcrumb_zone_hover = false;
+        self.breadcrumb_bar_hover = false;
+        self.breadcrumb_reveal_until = None;
+        self.breadcrumb_scrolled_hidden = false;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.album_display = self.album_display.clone();
+            tab.breadcrumbs = self.breadcrumbs.clone();
+            tab.album_path = self.album_path.clone();
+            tab.album_info_loaded = self.album_info_loaded;
+            tab.album_indexed = self.album_indexed;
+            tab.album_syncing = self.album_syncing;
+            tab.album_direct_media = self.album_direct_media;
+            tab.album_nested_media = self.album_nested_media;
+        }
+        let stats_changed = old_direct != direct_media || old_nested != nested_media;
+        let sync_finished = was_syncing && !syncing;
+        if self.started
+            && self.media_loaded
+            && self.items.is_empty()
+            && !self.page_in_flight
+            && (stats_changed || sync_finished)
+        {
+            self.request_page(1);
+        }
+        true
     }
 
     fn switch_album(&mut self, raw: &str, tx: &mut Tx) {
@@ -1226,14 +1991,25 @@ impl AppState {
             return;
         }
         self.album = album;
+        self.album_display = self.album.clone();
+        self.breadcrumbs.clear();
+        self.album_path = None;
+        self.album_info_loaded = false;
+        self.album_indexed = false;
+        self.album_syncing = false;
+        self.album_direct_media = 0;
+        self.album_nested_media = 0;
+        self.last_sync_poll = -100.0;
+        self.breadcrumb_menu = None;
+        self.breadcrumb_zone_hover = false;
+        self.breadcrumb_bar_hover = false;
+        self.breadcrumb_reveal_until = None;
+        self.breadcrumb_scrolled_hidden = false;
         self.status = format!("Loading album `{}`…", self.album);
         tracing::info!(target: "core", album = %self.album, "album selected");
         self.reset_media(tx);
-    }
-
-    fn submit_album_input(&mut self, tx: &mut Tx) {
-        let album = self.album_input.text.clone();
-        self.switch_album(&album, tx);
+        self.save_active_tab();
+        self.sync_window_session();
     }
 
     fn switch_sort(&mut self, idx: usize, tx: &mut Tx) {
@@ -1245,6 +2021,535 @@ impl AppState {
         self.status = format!("Sort: {}", SORT_OPTIONS[idx].0);
         tracing::info!(target: "core", sort = SORT_OPTIONS[idx].1, "sort changed");
         self.reset_media(tx);
+        self.save_active_tab();
+        self.sync_window_session();
+    }
+
+    fn toggle_nested(&mut self, tx: &mut Tx) {
+        self.nested = !self.nested;
+        self.status = if self.nested {
+            "Nested media: on".to_string()
+        } else {
+            "Nested media: off".to_string()
+        };
+        tracing::info!(target: "core", nested = self.nested, "nested media toggled");
+        self.reset_media(tx);
+        self.save_active_tab();
+        self.sync_window_session();
+    }
+
+    fn open_album_new_tab(&mut self, album_key: &str, tx: &mut Tx) {
+        let album_key = album_key.trim().trim_matches('/').to_string();
+        if album_key.is_empty() {
+            return;
+        }
+        self.save_active_tab();
+        let Some(active) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let mut tab = active.clone();
+        tab.id = self.shared.new_tab_id();
+        tab.album = album_key.clone();
+        tab.album_display = album_key;
+        tab.breadcrumbs.clear();
+        tab.album_path = None;
+        tab.album_info_loaded = false;
+        tab.album_indexed = false;
+        tab.album_syncing = false;
+        tab.album_direct_media = 0;
+        tab.album_nested_media = 0;
+        tab.media_loaded = false;
+        tab.media_error = None;
+        tab.items.clear();
+        tab.total = 0;
+        tab.next_page = 1;
+        tab.started = false;
+        tab.scroll_x = 0.0;
+        tab.scroll_y = 0.0;
+        self.tabs.push(tab);
+        let index = self.tabs.len() - 1;
+        self.breadcrumb_menu = None;
+        self.load_tab_runtime(index, Some(tx));
+        self.save_active_tab_meta();
+        self.sync_window_session();
+        tracing::info!(
+            target: "core",
+            window = %self.window_key,
+            album = %self.album,
+            tabs = self.tabs.len(),
+            "album opened in new tab"
+        );
+        tx.instant();
+    }
+
+    fn open_album_new_window(&mut self, album_key: &str, tx: &mut Tx) {
+        let album_key = album_key.trim().trim_matches('/').to_string();
+        if album_key.is_empty() {
+            return;
+        }
+        self.save_active_tab();
+        let mut tab = self.active_tab_session();
+        tab.album = album_key.clone();
+        tab.album_display = album_key.clone();
+        tab.breadcrumbs.clear();
+        tab.scroll_x = 0.0;
+        tab.scroll_y = 0.0;
+        self.breadcrumb_menu = None;
+        let screen = self
+            .placement
+            .as_ref()
+            .map(|placement| (placement.position.0 + 32, placement.position.1 + 32));
+        open_tab_window(
+            self.shared.clone(),
+            tab,
+            screen,
+            Some(backdrop_name(self.window_backdrop).to_string()),
+        );
+        tracing::info!(
+            target: "core",
+            from = %self.window_key,
+            album = %album_key,
+            "album opened in new window"
+        );
+        tx.instant();
+    }
+
+    fn save_active_tab_meta(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.album = self.album.clone();
+            tab.album_display = if self.album_display.trim().is_empty() {
+                self.album.clone()
+            } else {
+                self.album_display.clone()
+            };
+            tab.mode = self.mode;
+            tab.orientation = self.orientation;
+            tab.fit_mode = self.fit_mode;
+            tab.target_size = self.target_size;
+            tab.sort_idx = self.sort_idx;
+            tab.nested = self.nested;
+            tab.scroll_x = self.scroll_x.get().max(0.0);
+            tab.scroll_y = self.scroll_y.get().max(0.0);
+            tab.breadcrumbs = self.breadcrumbs.clone();
+            tab.album_path = self.album_path.clone();
+        }
+    }
+
+    fn save_active_tab(&mut self) {
+        self.save_active_tab_meta();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.items = self.items.clone();
+            tab.total = self.total;
+            tab.next_page = self.next_page;
+            tab.started = self.started;
+            tab.album_info_loaded = self.album_info_loaded;
+            tab.album_indexed = self.album_indexed;
+            tab.album_syncing = self.album_syncing;
+            tab.album_direct_media = self.album_direct_media;
+            tab.album_nested_media = self.album_nested_media;
+            tab.media_loaded = self.media_loaded;
+            tab.media_error = self.media_error.clone();
+        }
+    }
+
+    fn active_tab_session(&self) -> TabSession {
+        TabSession {
+            album: self.album.clone(),
+            album_display: if self.album_display.trim().is_empty() {
+                self.album.clone()
+            } else {
+                self.album_display.clone()
+            },
+            mode: match self.mode {
+                LayoutMode::Justified => "justified",
+                LayoutMode::Masonry => "masonry",
+            }
+            .to_string(),
+            orientation: match self.orientation {
+                Orientation::Vertical => "vertical",
+                Orientation::Horizontal => "horizontal",
+            }
+            .to_string(),
+            fit_mode: match self.fit_mode {
+                FitMode::FillWindow => "fill",
+                FitMode::StrictSize => "strict",
+            }
+            .to_string(),
+            target_size: self.target_size,
+            sort: SORT_OPTIONS[self.sort_idx].1.to_string(),
+            nested: self.nested,
+            scroll_x: self.scroll_x.get().max(0.0),
+            scroll_y: self.scroll_y.get().max(0.0),
+            breadcrumbs: self
+                .breadcrumbs
+                .iter()
+                .map(Breadcrumb::to_session)
+                .collect(),
+        }
+    }
+
+    fn build_window_session(&self) -> WindowSession {
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                if index == self.active_tab {
+                    self.active_tab_session()
+                } else {
+                    tab.to_session()
+                }
+            })
+            .collect();
+        WindowSession {
+            key: self.window_key.clone(),
+            placement: self.placement.clone(),
+            active_tab: self.active_tab,
+            tabs,
+            backdrop: Some(backdrop_name(self.window_backdrop).to_string()),
+        }
+    }
+
+    fn sync_window_session(&self) {
+        self.shared.sync_window(self.build_window_session());
+    }
+
+    fn clear_runtime_media(&mut self) {
+        if let Some(cache) = &self.cache {
+            for img in self.images.values() {
+                cache.evict(img.id());
+            }
+        }
+        self.images.clear();
+        self.requested.clear();
+        self.failed_images.clear();
+        self.videos.clear();
+        self.video_failed.clear();
+        self.video_monitor.clear();
+        self.video_queue.clear();
+        self.video_ready.clear();
+        self.thumb_stats.clear();
+        self.ready_count = 0;
+        self.layout = Layout::empty();
+        self.layout_width = 0.0;
+        self.layout_height = 0.0;
+        self.layout_items = usize::MAX;
+        self.layout_target = 0.0;
+        self.layout_scale = 1.0;
+        self.layout_mode = self.mode;
+        self.layout_orientation = self.orientation;
+        self.layout_fit = self.fit_mode;
+        self.ready_count = 0;
+    }
+
+    fn load_tab_runtime(&mut self, index: usize, tx: Option<&mut Tx>) {
+        let Some(tab) = self.tabs.get(index).cloned() else {
+            return;
+        };
+        self.clear_runtime_media();
+        self.active_tab = index;
+        self.active_tab_id = tab.id;
+        self.album = tab.album;
+        self.album_display = if tab.album_display.trim().is_empty() {
+            self.album.clone()
+        } else {
+            tab.album_display
+        };
+        self.mode = tab.mode;
+        self.orientation = tab.orientation;
+        self.fit_mode = tab.fit_mode;
+        self.target_size = tab.target_size;
+        self.sort_idx = tab.sort_idx;
+        self.nested = tab.nested;
+        self.breadcrumbs = tab.breadcrumbs;
+        self.album_path = tab.album_path;
+        self.breadcrumb_menu = None;
+        self.breadcrumb_zone_hover = false;
+        self.breadcrumb_bar_hover = false;
+        self.breadcrumb_reveal_until = None;
+        self.breadcrumb_scrolled_hidden = false;
+        self.titlebar_hidden = false;
+        self.album_info_loaded = tab.album_info_loaded;
+        self.album_indexed = tab.album_indexed;
+        self.album_syncing = tab.album_syncing;
+        self.album_direct_media = tab.album_direct_media;
+        self.album_nested_media = tab.album_nested_media;
+        self.media_loaded = tab.media_loaded;
+        self.media_error = tab.media_error;
+        self.last_sync_poll = -100.0;
+        self.items = tab.items;
+        self.total = tab.total;
+        self.next_page = tab.next_page;
+        self.started = tab.started;
+        self.page_in_flight = false;
+        self.status = if self.started {
+            format!("{} loaded / {} total", self.items.len(), self.total)
+        } else {
+            format!("Loading album `{}`…", self.album)
+        };
+        self.scroll_x.set(tab.scroll_x.max(0.0));
+        self.scroll_y.set(tab.scroll_y.max(0.0));
+        self.titlebar_scrolled = tab.scroll_y > 0.5;
+        self.pending_scroll_restore = (tab.scroll_x > 0.5 || tab.scroll_y > 0.5)
+            .then_some((tab.scroll_x.max(0.0), tab.scroll_y.max(0.0)));
+        self.sort_open = false;
+        self.settings_open = false;
+        self.show_debug = self.shared.show_debug();
+        if let Some(tx) = tx {
+            tx.set_title(self.window_title());
+            if self.pending_scroll_restore.is_none() {
+                tx.scroll_to("scroll", 0.0, 0.0);
+            }
+            tx.instant();
+        }
+    }
+
+    fn activate_tab(&mut self, index: usize, tx: &mut Tx) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        self.save_active_tab();
+        self.load_tab_runtime(index, Some(tx));
+        self.save_active_tab_meta();
+        self.sync_window_session();
+    }
+
+    fn activate_tab_by_id(&mut self, tab_id: u64, tx: &mut Tx) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+            self.activate_tab(index, tx);
+        }
+    }
+
+    fn close_tab_by_id(&mut self, tab_id: u64, tx: &mut Tx) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+            self.close_tab(index, tx);
+        }
+    }
+
+    fn tab_session_by_id(&self, tab_id: u64) -> Option<TabSession> {
+        let index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
+        if index == self.active_tab {
+            Some(self.active_tab_session())
+        } else {
+            Some(self.tabs[index].to_session())
+        }
+    }
+
+
+    fn close_tab(&mut self, index: usize, tx: &mut Tx) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() <= 1 {
+            tx.close_window();
+            return;
+        }
+        self.save_active_tab();
+        if index == self.active_tab {
+            self.tabs.remove(index);
+            let next = index.min(self.tabs.len() - 1);
+            self.active_tab = next;
+            self.load_tab_runtime(next, Some(tx));
+        } else {
+            self.tabs.remove(index);
+            if index < self.active_tab {
+                self.active_tab -= 1;
+            }
+            self.active_tab_id = self.tabs[self.active_tab].id;
+        }
+        self.save_active_tab_meta();
+        self.sync_window_session();
+        tracing::info!(target: "core", window = %self.window_key, tabs = self.tabs.len(), "tab closed");
+        tx.instant();
+    }
+
+    fn remove_tab_by_id(&mut self, tab_id: u64, tx: &mut Tx) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+            self.close_tab(index, tx);
+        }
+    }
+
+    fn reorder_tab(&mut self, tab_id: u64, target: Option<usize>, tx: &mut Tx) {
+        let Some(from) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        self.save_active_tab();
+        let active_id = self.active_tab_id;
+        let tab = self.tabs.remove(from);
+        let len = self.tabs.len();
+        let dest = match target {
+            Some(index) if from < index => index.saturating_sub(1),
+            Some(index) => index,
+            None => len,
+        }
+        .min(len);
+        self.tabs.insert(dest, tab);
+        if let Some(active) = self.tabs.iter().position(|tab| tab.id == active_id) {
+            self.active_tab = active;
+        }
+        self.save_active_tab_meta();
+        self.sync_window_session();
+        tx.instant();
+    }
+
+    fn accept_tab_drop(&mut self, payload: &TabDragPayload, target: Option<usize>, tx: &mut Tx) {
+        if payload.source_window == self.window_key {
+            self.reorder_tab(payload.source_tab_id, target, tx);
+            return;
+        }
+        self.save_active_tab();
+        let mut tab = TabState::from_session(payload.tab.clone(), self.shared.new_tab_id());
+        if tab.album.trim().is_empty() {
+            return;
+        }
+        if tab.album_display.trim().is_empty() {
+            tab.album_display = tab.album.clone();
+        }
+        let len = self.tabs.len();
+        let index = target.unwrap_or(len).min(len);
+        self.tabs.insert(index, tab);
+        self.load_tab_runtime(index, Some(tx));
+        self.shared
+            .request_tab_removal(payload.source_window.clone(), payload.source_tab_id);
+        self.save_active_tab_meta();
+        self.sync_window_session();
+        tracing::info!(
+            target: "core",
+            from = %payload.source_window,
+            to = %self.window_key,
+            "tab moved to window"
+        );
+        tx.focus_window(self.window_key.clone());
+        tx.instant();
+    }
+
+    fn detach_tab_to_new_window(
+        &mut self,
+        tab_id: u64,
+        screen: Option<(i32, i32)>,
+        tx: &mut Tx,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let backdrop = Some(backdrop_name(self.window_backdrop).to_string());
+        if self.tabs.len() <= 1 {
+            self.save_active_tab();
+            let session = self.tabs[index].to_session();
+            open_tab_window(self.shared.clone(), session, screen, backdrop);
+            tx.close_window();
+            tx.instant();
+            return;
+        }
+        self.save_active_tab();
+        let session = self.tabs[index].to_session();
+        let removed_active = index == self.active_tab;
+        self.tabs.remove(index);
+        if removed_active {
+            let next = index.min(self.tabs.len() - 1);
+            self.active_tab = next;
+            self.load_tab_runtime(next, Some(tx));
+        } else if index < self.active_tab {
+            self.active_tab -= 1;
+            self.active_tab_id = self.tabs[self.active_tab].id;
+        }
+        self.save_active_tab_meta();
+        self.sync_window_session();
+        open_tab_window(self.shared.clone(), session, screen, backdrop);
+        tx.instant();
+    }
+
+    fn handle_tab_drag_end(&mut self, outcome: rune::PayloadDragOutcome, tx: &mut Tx) {
+        let Some(payload) = self.dragging_tab.take() else {
+            self.tab_drop_hover = None;
+            return;
+        };
+        self.tab_drop_hover = None;
+        match outcome {
+            rune::PayloadDragOutcome::ReleasedOutside { screen } => {
+                self.detach_tab_to_new_window(payload.source_tab_id, screen, tx);
+            }
+            rune::PayloadDragOutcome::Dropped => {
+                self.process_tab_removals(tx);
+            }
+            _ => {}
+        }
+        tx.instant();
+    }
+
+    fn process_tab_removals(&mut self, tx: &mut Tx) {
+        let removed = self.shared.take_tab_removals(&self.window_key);
+        for tab_id in removed {
+            self.remove_tab_by_id(tab_id, tx);
+        }
+        // A tab dropped onto another window leaves its source via the shared
+        // registry; dragging is only enabled with at least two tabs, so the
+        // source window always keeps a remaining tab.
+    }
+
+    fn toggle_debug(&mut self) {
+        self.show_debug = !self.show_debug;
+        self.shared.set_show_debug(self.show_debug);
+    }
+
+    fn media_local_path_hint(&self, item: &MediaItem) -> Option<PathBuf> {
+        let album_dir = item
+            .album
+            .as_ref()
+            .and_then(|album| album.path.as_deref())
+            .or(self.album_path.as_deref())?
+            .trim();
+        if album_dir.is_empty() {
+            return None;
+        }
+        let file_name = item.file_name()?;
+        Some(PathBuf::from(album_dir).join(file_name))
+    }
+
+    fn open_media(&mut self, idx: usize, _tx: &mut Tx) {
+        let Some(item) = self.items.get(idx).cloned() else {
+            return;
+        };
+        let sign_album = self.sign_album(&item);
+        let path_hint = if self.http.backend.is_local() {
+            self.media_local_path_hint(&item)
+        } else {
+            None
+        };
+        if let Some(tx_jobs) = &self.job_tx {
+            let _ = tx_jobs.send(Job::OpenMedia {
+                sign_album,
+                media_hash: item.hash.clone(),
+                sign: item.sign.clone(),
+                exp: item.exp,
+                path_hint,
+            });
+        }
+    }
+
+    fn horizontal_breadcrumbs_visible(&self) -> bool {
+        if self.breadcrumb_menu.is_some() || self.breadcrumb_bar_hover {
+            return true;
+        }
+        if self.breadcrumb_scrolled_hidden {
+            return false;
+        }
+        self.breadcrumb_reveal_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn reveal_horizontal_breadcrumbs(&mut self) {
+        self.breadcrumb_scrolled_hidden = false;
+        self.breadcrumb_reveal_until = Some(Instant::now() + Duration::from_secs(3));
+    }
+
+    fn navigate_breadcrumb(&mut self, key: &str, tx: &mut Tx) {
+        self.breadcrumb_menu = None;
+        if self.album == key {
+            tx.instant();
+            return;
+        }
+        self.switch_album(key, tx);
     }
 
     fn recompute_layout(&mut self) {
@@ -1482,6 +2787,7 @@ impl AppState {
         let url = self.thumb_url(&item, spec);
         if let Some(tx) = &self.job_tx {
             let _ = tx.send(Job::Thumb {
+                tab_id: self.active_tab_id,
                 album: self.album.clone(),
                 key,
                 url,
@@ -1594,6 +2900,7 @@ impl AppState {
                         "video transcode requested"
                     );
                     self.video_queue.enqueue(VideoJob {
+                        tab_id: self.active_tab_id,
                         context_album: self.album.clone(),
                         key,
                         sign_album,
@@ -1755,46 +3062,35 @@ fn spawn_workers(
             };
             while let Ok(job) = rx.recv() {
                 match job {
-                    Job::AlbumInfo { album } => {
-                        let fetched = match &backend {
-                            Backend::Local { endpoint } => ipc_call::<AlbumMeta>(
-                                endpoint,
-                                wepics_protocol::Method::AlbumGet {
-                                    hash: album.clone(),
-                                    params: wepics_protocol::AlbumParams::default(),
-                                },
-                            ),
-                            Backend::Remote { base, .. } => {
-                                let url = format!("{base}/api/v1/album/{album}");
-                                fetch_album_meta(agent.as_ref().expect("remote HTTP agent"), &url)
-                            }
-                        };
+                    Job::AlbumInfo { tab_id, album } => {
+                        let fetched = fetch_fetched_album(&backend, agent.as_ref(), &album);
                         match fetched {
                             Ok(meta) => {
                                 if backend.is_local() {
                                     tracing::debug!(
                                         target: "ipc",
                                         album = %album,
-                                        title = ?meta.title,
-                                        name = ?meta.name,
+                                        display = %meta.display,
+                                        breadcrumbs = meta.breadcrumbs.len(),
                                         "album info loaded"
                                     );
                                 } else {
                                     tracing::debug!(
                                         target: "http",
                                         album = %album,
-                                        title = ?meta.title,
-                                        name = ?meta.name,
+                                        display = %meta.display,
+                                        breadcrumbs = meta.breadcrumbs.len(),
                                         "album info loaded"
                                     );
                                 }
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    if s.active_tab_id != tab_id || s.album != album {
+                                        return;
+                                    }
                                     if s.apply_album_info(&album, meta) {
-                                        tx.set_title(format!(
-                                            "{} • {}",
-                                            s.album_display,
-                                            s.http.mode_label()
-                                        ));
+                                        s.save_active_tab_meta();
+                                        s.sync_window_session();
+                                        tx.set_title(s.window_title());
                                         tx.instant();
                                     }
                                 });
@@ -1818,7 +3114,13 @@ fn spawn_workers(
                             }
                         }
                     }
-                    Job::Page { album, page, sort } => {
+                    Job::Page {
+                        tab_id,
+                        album,
+                        page,
+                        sort,
+                        nested,
+                    } => {
                         let fetched = match &backend {
                             Backend::Local { endpoint } => ipc_call::<MediaPage>(
                                 endpoint,
@@ -1828,14 +3130,15 @@ fn spawn_workers(
                                         page: Some(page),
                                         limit: Some(PAGE_LIMIT.to_string()),
                                         sort: (!sort.is_empty()).then(|| sort.to_string()),
-                                        nest: Some("1".to_string()),
+                                        nest: Some(if nested { "1" } else { "0" }.to_string()),
                                         ..wepics_protocol::MediaParams::default()
                                     },
                                 },
                             ),
                             Backend::Remote { base, .. } => {
                                 let mut url = format!(
-                                    "{base}/api/v1/album/{album}/media?nest=1&page={page}&limit={PAGE_LIMIT}"
+                                    "{base}/api/v1/album/{album}/media?nest={}&page={page}&limit={PAGE_LIMIT}",
+                                    if nested { 1 } else { 0 }
                                 );
                                 if !sort.is_empty() {
                                     url.push_str("&sort=");
@@ -1867,6 +3170,9 @@ fn spawn_workers(
                                 }
                                 let album = album.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    if s.active_tab_id != tab_id || s.nested != nested {
+                                        return;
+                                    }
                                     s.apply_page(&album, sort, page, resp);
                                     tx.instant();
                                 });
@@ -1891,13 +3197,89 @@ fn spawn_workers(
                                 }
                                 let msg = err.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    if s.active_tab_id != tab_id || s.nested != nested {
+                                        return;
+                                    }
                                     s.set_failed_page(&album, sort, page, &msg);
                                     tx.instant();
                                 });
                             }
                         }
                     }
+                    Job::OpenMedia {
+                        sign_album,
+                        media_hash,
+                        sign,
+                        exp,
+                        path_hint,
+                    } => match &backend {
+                        Backend::Local { endpoint } => {
+                            let path = path_hint.filter(|path| path.is_file()).or_else(|| {
+                                ipc_call::<wepics_protocol::FilePathInfo>(
+                                    endpoint,
+                                    wepics_protocol::Method::FilePath {
+                                        album: sign_album.clone(),
+                                        media: media_hash.clone(),
+                                    },
+                                )
+                                .ok()
+                                .map(|info| PathBuf::from(info.path))
+                            });
+                            match path {
+                                Some(path) => {
+                                    #[cfg(target_os = "windows")]
+                                    {
+                                        if let Err(err) = open_media_with_system(&path) {
+                                            tracing::warn!(
+                                                target: "core",
+                                                path = %path.display(),
+                                                error = %err,
+                                                "open media failed"
+                                            );
+                                        }
+                                    }
+                                    #[cfg(not(target_os = "windows"))]
+                                    {
+                                        handle.update(move |_s: &mut AppState, tx: &mut Tx| {
+                                            if let Err(err) = tx.open_path(&path) {
+                                                tracing::warn!(
+                                                    target: "core",
+                                                    path = %path.display(),
+                                                    error = %err,
+                                                    "open media failed"
+                                                );
+                                            }
+                                        });
+                                    }
+                                }
+                                None => {
+                                    tracing::warn!(
+                                        target: "ipc",
+                                        album = %sign_album,
+                                        media = %media_hash,
+                                        "cannot resolve media file path"
+                                    );
+                                }
+                            }
+                        }
+                        Backend::Remote { base, .. } => {
+                            let url = format!(
+                                "{base}/file/v1/{sign_album}/{media_hash}?sign={sign}&exp={exp}"
+                            );
+                            handle.update(move |_s: &mut AppState, tx: &mut Tx| {
+                                if let Err(err) = tx.open_url(&url) {
+                                    tracing::warn!(
+                                        target: "http",
+                                        url = %url,
+                                        error = %err,
+                                        "open media url failed"
+                                    );
+                                }
+                            });
+                        }
+                    },
                     Job::Thumb {
+                        tab_id,
                         album,
                         key,
                         url,
@@ -1941,7 +3323,7 @@ fn spawn_workers(
                                     "thumbnail ready"
                                 );
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.album != album {
+                                    if s.active_tab_id != tab_id || s.album != album {
                                         return;
                                     }
                                     if let Some(stat) = s.thumb_stats.get_mut(&key) {
@@ -1968,7 +3350,7 @@ fn spawn_workers(
                                 );
                                 let msg = err.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.album == album {
+                                    if s.active_tab_id == tab_id && s.album == album {
                                         if let Some(stat) = s.thumb_stats.get_mut(&key) {
                                             stat.error = Some(msg);
                                             stat.via = Some(via);
@@ -2063,8 +3445,12 @@ fn spawn_video_worker(connection: AppConnection, handle: AppHandle<AppState>, qu
 
                 let key = job.key.clone();
                 let context_album = job.context_album.clone();
+                let tab_id = job.tab_id;
                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                    if s.album != context_album || !s.video_queue.is_desired(&context_album, &key) {
+                    if s.active_tab_id != tab_id
+                        || s.album != context_album
+                        || !s.video_queue.is_desired(&context_album, &key)
+                    {
                         return;
                     }
                     match result {
@@ -2083,7 +3469,94 @@ fn spawn_video_worker(connection: AppConnection, handle: AppHandle<AppState>, qu
     }
 }
 
-fn fetch_album_meta(agent: &ureq::Agent, url: &str) -> Result<AlbumMeta, String> {
+fn fetch_fetched_album(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+    album: &str,
+) -> Result<FetchedAlbum, String> {
+    let root = match backend {
+        Backend::Local { endpoint } => ipc_call::<AlbumNode>(
+            endpoint,
+            wepics_protocol::Method::AlbumGet {
+                hash: album.to_string(),
+                params: wepics_protocol::AlbumParams {
+                    ancests: Some("1".to_string()),
+                    alimit: Some("1".to_string()),
+                    mlimit: Some("0".to_string()),
+                    ..wepics_protocol::AlbumParams::default()
+                },
+            },
+        )?,
+        Backend::Remote { base, .. } => {
+            let url = format!("{base}/api/v1/album/{album}?ancests=1&alimit=1&mlimit=0");
+            fetch_album_node(agent.expect("remote HTTP agent"), &url)?
+        }
+    };
+    let mut hashes: Vec<String> = root
+        .ancestors
+        .iter()
+        .flatten()
+        .map(|node| node.hash.clone())
+        .collect();
+    hashes.push(root.hash.clone());
+    let mut children_by_hash: HashMap<String, Vec<AlbumNode>> = HashMap::new();
+    for hash in hashes {
+        if hash.trim().is_empty() {
+            continue;
+        }
+        let fetched = match backend {
+            Backend::Local { endpoint } => ipc_call::<AlbumChildrenPage>(
+                endpoint,
+                wepics_protocol::Method::AlbumChildren {
+                    hash: hash.clone(),
+                    params: wepics_protocol::AlbumParams {
+                        alimit: Some("0".to_string()),
+                        limit: Some("*".to_string()),
+                        ..wepics_protocol::AlbumParams::default()
+                    },
+                },
+            )
+            .map(|page| page.items),
+            Backend::Remote { base, .. } => {
+                let url = format!("{base}/api/v1/album/{hash}/childs?limit=*&alimit=0");
+                fetch_album_children(agent.expect("remote HTTP agent"), &url).map(|page| page.items)
+            }
+        };
+        match fetched {
+            Ok(items) => {
+                children_by_hash.insert(hash, items);
+            }
+            Err(err) => {
+                if backend.is_local() {
+                    tracing::warn!(
+                        target: "ipc",
+                        album = %hash,
+                        error = %err,
+                        "album children failed"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "http",
+                        album = %hash,
+                        error = %err,
+                        "album children failed"
+                    );
+                }
+            }
+        }
+    }
+    Ok(build_fetched_album(root, &children_by_hash))
+}
+
+fn fetch_album_node(agent: &ureq::Agent, url: &str) -> Result<AlbumNode, String> {
+    let resp = agent.get(url).call().map_err(|e| e.to_string())?;
+    let mut body = resp.into_reader();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut body, &mut text).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+fn fetch_album_children(agent: &ureq::Agent, url: &str) -> Result<AlbumChildrenPage, String> {
     let resp = agent.get(url).call().map_err(|e| e.to_string())?;
     let mut body = resp.into_reader();
     let mut text = String::new();
@@ -2109,16 +3582,36 @@ fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
 
 fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    s.process_tab_removals(tx);
+    let debug = s.shared.show_debug();
+    if s.show_debug != debug {
+        s.show_debug = debug;
+        changed = true;
+    }
     if !s.started && s.cache.is_some() {
         s.started = true;
         if let Some(tx_jobs) = &s.job_tx {
             let _ = tx_jobs.send(Job::AlbumInfo {
+                tab_id: s.active_tab_id,
                 album: s.album.clone(),
             });
         }
-        tx.set_title(format!("{} • {}", s.album_display, s.http.mode_label()));
+        tx.set_title(s.window_title());
         s.request_page(1);
         changed = true;
+    }
+    if s.started && s.album_syncing && s.items.is_empty() {
+        if s.last_sync_poll < 0.0 {
+            s.last_sync_poll = now;
+        } else if now - s.last_sync_poll >= 2.0 && !s.page_in_flight {
+            s.last_sync_poll = now;
+            if let Some(tx_jobs) = &s.job_tx {
+                let _ = tx_jobs.send(Job::AlbumInfo {
+                    tab_id: s.active_tab_id,
+                    album: s.album.clone(),
+                });
+            }
+        }
     }
     let w = s.viewport_w.get();
     if s.cache.is_some()
@@ -2133,6 +3626,16 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     {
         s.layout_width = w;
         s.recompute_layout();
+        changed = true;
+    }
+    if let Some((sx, sy)) = s.pending_scroll_restore
+        && s.started
+        && !s.items.is_empty()
+        && s.layout_items == s.items.len()
+        && s.layout_width > 0.0
+    {
+        tx.scroll_to_instant("scroll", sx, sy);
+        s.pending_scroll_restore = None;
         changed = true;
     }
     let vh = s.viewport_h.get();
@@ -2251,6 +3754,18 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         s.last_fps_tick = now;
         changed = true;
     }
+    if let Some(until) = s.breadcrumb_reveal_until
+        && Instant::now() >= until
+    {
+        s.breadcrumb_reveal_until = None;
+        changed = true;
+    }
+    if s.session_dirty {
+        s.save_active_tab_meta();
+        s.sync_window_session();
+        s.session_dirty = false;
+    }
+    s.shared.flush_session(false);
     tx.wake_after(Duration::from_millis(500));
     if changed && !s.items.is_empty() {
         tx.instant();
@@ -2269,7 +3784,9 @@ fn build_card(s: &AppState, idx: usize, x: f32, y: f32, w: f32, h: f32, key: &st
         .size(w, h)
         .radius(10.0)
         .clip_rounded(10.0)
-        .fill(oklch(0.24, 0.01, (idx as f32 * 37.0) % 360.0));
+        .fill(oklch(0.24, 0.01, (idx as f32 * 37.0) % 360.0))
+        .hover_group_pointer()
+        .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_media(idx, tx));
     let item_key = item.key(&s.album);
     let spec = s.thumb_spec_for(w, h);
     let thumb_key = format!("{item_key}@{spec}");
@@ -2371,7 +3888,14 @@ fn debug_overlay(
                 .color(oklch(0.97, 0.0, 0.0)),
         );
     }
-    Some(overlay)
+    Some(
+        overlay
+            .group_opacity(0.0, 1.0)
+            .group_motion(
+                Curve::tween(0.15, Easing::EASE_OUT),
+                Curve::tween(0.15, Easing::EASE_OUT),
+            ),
+    )
 }
 
 fn build_justified_row(s: &AppState, row_idx: usize) -> El {
@@ -2453,6 +3977,64 @@ fn build_horizontal_band(s: &AppState, band_idx: usize) -> El {
         .children(cards)
 }
 
+fn approx_text_width(text: &str, size: f32) -> f32 {
+    let units: f32 = text
+        .chars()
+        .map(|ch| match ch {
+            ' ' => 0.30,
+            'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '\'' => 0.30,
+            'm' | 'w' | 'M' | 'W' => 0.86,
+            _ => 0.56,
+        })
+        .sum();
+    units * size
+}
+
+fn titlebar_center_width(s: &AppState) -> f32 {
+    if s.tabs.len() <= 1 {
+        let title = if s.album_display.trim().is_empty() {
+            s.album.trim()
+        } else {
+            s.album_display.trim()
+        };
+        approx_text_width(title, 14.0).min(320.0)
+    } else {
+        let count = s.tabs.len() as f32;
+        count * TAB_WIDTH + (count - 1.0) * 4.0
+    }
+}
+
+fn show_titlebar_breadcrumbs(s: &AppState, width: f32, leading: f32, _trailing: f32) -> bool {
+    if s.breadcrumbs.is_empty() || width <= 0.0 {
+        return false;
+    }
+    let center_width = titlebar_center_width(s);
+    let left_start = leading + 10.0;
+    let center_left = width * 0.5 - center_width * 0.5;
+    let available = center_left - left_start - 12.0;
+    if available <= 0.0 {
+        return false;
+    }
+    let mut needed = 0.0;
+    for (index, crumb) in s.breadcrumbs.iter().enumerate() {
+        let label = if crumb.label.trim().is_empty() {
+            &crumb.hash
+        } else {
+            &crumb.label
+        };
+        needed += approx_text_width(label, 11.0) + 8.0;
+        if crumb.has_children {
+            needed += 18.0;
+        }
+        if index + 1 < s.breadcrumbs.len() {
+            needed += 2.0;
+        }
+    }
+    // Keep breathing room before the centered title/tabs; the adaptive
+    // condition falls back to in-content/floating breadcrumbs when tight.
+    available >= needed + 8.0
+}
+
 fn titlebar(
     s: &AppState,
     dark: bool,
@@ -2461,16 +4043,12 @@ fn titlebar(
     accent: rune::Color,
     _backdrop_active: bool,
     elevated: bool,
+    show_breadcrumbs: bool,
 ) -> El {
     let fg = if dark {
         oklch(0.96, 0.003, 265.0)
     } else {
         oklch(0.16, 0.005, 265.0)
-    };
-    let muted = if dark {
-        oklch(0.72, 0.008, 265.0)
-    } else {
-        oklch(0.42, 0.008, 265.0)
     };
     let control_fill = if dark {
         oklcha(0.8, 0.0, 0.0, 0.10)
@@ -2480,174 +4058,410 @@ fn titlebar(
     let control_border = oklcha(0.5, 0.0, 0.0, 0.16);
     let active_fill = accent;
 
-    let input = text_input(&s.album_input, TextStyle::new(12.0, 450.0))
-        .key("album-input")
-        .label("Album alias or hash")
-        .single_line()
-        .grow(1.0)
-        .h(30.0)
-        .px(9.0)
-        .align_y(Align::Center)
-        .color(fg)
-        .placeholder("album alias / hash", muted)
-        .on_edit(|s: &mut AppState| &mut s.album_input)
-        .on_submit(|s: &mut AppState, tx: &mut Tx| s.submit_album_input(tx));
-    let load = row()
-        .key("load-album")
-        .no_window_drag()
-        .role("button")
-        .label("Load album")
-        .focusable(true)
-        .hit()
-        .h(30.0)
-        .px(11.0)
-        .center()
-        .radius(8.0)
-        .fill(control_fill)
-        .border(1.0, control_border)
-        .on_press(|s: &mut AppState, tx: &mut Tx| s.submit_album_input(tx))
-        .child(text("Load").font(TextStyle::new(12.0, 600.0)).color(fg));
 
-    let fps = s.fps.lock().ok().and_then(|m| m.active_fps());
-    let fps_text = match fps {
-        Some(fps) => format!("{fps:.0} fps · {:.1} ms", 1000.0 / fps),
-        None => "idle".to_string(),
-    };
+    let nested_switch = nested_switch_el(s, dark, accent, "nested-toggle", "Nested");
+
     let sort_label = SORT_OPTIONS[s.sort_idx].0;
-    let sort_btn = row()
-        .key("sort-button")
-        .no_window_drag()
-        .role("button")
-        .label("Sort media")
-        .focusable(true)
-        .hit()
-        .h(30.0)
-        .px(11.0)
-        .center()
-        .radius(8.0)
-        .fill(if s.sort_open {
-            active_fill
-        } else {
-            control_fill
-        })
-        .border(1.0, control_border)
-        .on_press(|s: &mut AppState, _tx: &mut Tx| {
-            s.sort_open = !s.sort_open;
-            s.settings_open = false;
-        })
-        .child(
-            text(format!("Sort: {sort_label} ▾"))
-                .font(TextStyle::new(12.0, 550.0))
-                .color(if s.sort_open {
-                    oklch(0.98, 0.0, 0.0)
-                } else {
-                    fg
-                }),
-        );
-    let view_btn = row()
-        .key("view-button")
-        .no_window_drag()
-        .role("button")
-        .label("View settings")
-        .focusable(true)
-        .hit()
-        .h(30.0)
-        .px(11.0)
-        .center()
-        .radius(8.0)
-        .fill(if s.settings_open {
-            active_fill
-        } else {
-            control_fill
-        })
-        .border(1.0, control_border)
-        .on_press(|s: &mut AppState, _tx: &mut Tx| {
-            s.settings_open = !s.settings_open;
-            s.sort_open = false;
-        })
-        .child(
-            text("View")
-                .font(TextStyle::new(12.0, 550.0))
-                .color(if s.settings_open {
-                    oklch(0.98, 0.0, 0.0)
-                } else {
-                    fg
-                }),
-        );
+    let sort_btn = smooth_interactive(
+        row()
+            .key("sort-button")
+            .no_window_drag()
+            .role("button")
+            .label("Sort media")
+            .focusable(true)
+            .hit()
+            .h(30.0)
+            .px(11.0)
+            .center()
+            .radius(8.0)
+            .fill(if s.sort_open {
+                active_fill
+            } else {
+                control_fill
+            })
+            .hover_fill(if s.sort_open {
+                active_fill.brightness(1.08)
+            } else {
+                control_hover_fill(dark)
+            })
+            .press_fill(if s.sort_open {
+                active_fill.brightness(0.92)
+            } else {
+                control_press_fill(dark)
+            })
+            .border(1.0, control_border)
+            .hover_border(control_hover_border(dark))
+            .on_press(|s: &mut AppState, _tx: &mut Tx| {
+                s.sort_open = !s.sort_open;
+                s.settings_open = false;
+                s.breadcrumb_menu = None;
+            })
+            .child(
+                text(format!("Sort: {sort_label} ▾"))
+                    .font(TextStyle::new(12.0, 550.0))
+                    .color(if s.sort_open {
+                        oklch(0.98, 0.0, 0.0)
+                    } else {
+                        fg
+                    }),
+            ),
+    );
+    let view_btn = smooth_interactive(
+        row()
+            .key("view-button")
+            .no_window_drag()
+            .role("button")
+            .label("View settings")
+            .focusable(true)
+            .hit()
+            .h(30.0)
+            .px(11.0)
+            .center()
+            .radius(8.0)
+            .fill(if s.settings_open {
+                active_fill
+            } else {
+                control_fill
+            })
+            .hover_fill(if s.settings_open {
+                active_fill.brightness(1.08)
+            } else {
+                control_hover_fill(dark)
+            })
+            .press_fill(if s.settings_open {
+                active_fill.brightness(0.92)
+            } else {
+                control_press_fill(dark)
+            })
+            .border(1.0, control_border)
+            .hover_border(control_hover_border(dark))
+            .on_press(|s: &mut AppState, _tx: &mut Tx| {
+                s.settings_open = !s.settings_open;
+                s.sort_open = false;
+                s.breadcrumb_menu = None;
+            })
+            .child(
+                text("View")
+                    .font(TextStyle::new(12.0, 550.0))
+                    .color(if s.settings_open {
+                        oklch(0.98, 0.0, 0.0)
+                    } else {
+                        fg
+                    }),
+            ),
+    );
 
-    let icon = match &s.app_icon {
-        Some(icon) if icon.is_ready() => el()
-            .key("app-icon")
-            .size(22.0, 22.0)
-            .radius(5.0)
-            .clip_rounded(5.0)
-            .pixels(icon.pixels()),
-        _ => el().key("app-icon").size(22.0, 22.0),
+    let mut center = row()
+        .key("titlebar-center")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .h(TITLEBAR_H)
+        .justify_center()
+        .items_center();
+
+    if s.tabs.len() <= 1 {
+        let title = if s.album_display.trim().is_empty() {
+            s.album.clone()
+        } else {
+            s.album_display.clone()
+        };
+        let single_tab_id = s.tabs.first().map(|tab| tab.id);
+        if s.window_count() >= 2
+            && let Some(tab_id) = single_tab_id
+        {
+            let preview_label = title.clone();
+            let drag_title = smooth_interactive(
+                row()
+                    .key("single-tab-title")
+                    .no_window_drag()
+                    .role("tab")
+                    .label(title.clone())
+                    .hit()
+                    .h(30.0)
+                    .px(6.0)
+                    .items_center()
+                    .radius(6.0)
+                    .fill(oklcha(0.5, 0.0, 0.0, 0.0))
+                    .hover_fill(subtle_hover_fill(dark))
+                    .press_fill(subtle_press_fill(dark))
+                    .on_drag_payload(move |s: &AppState| {
+                        let tab = s.tab_session_by_id(tab_id)?;
+                        Some(rune::DragPayload::new(TabDragPayload {
+                            source_window: s.window_key.clone(),
+                            source_tab_id: tab_id,
+                            tab,
+                        }))
+                    })
+                    .on_payload_drag_start(|s: &mut AppState, payload, tx: &mut Tx| {
+                        if let Some(payload) = payload.downcast_ref::<TabDragPayload>() {
+                            s.dragging_tab = Some(payload.clone());
+                        }
+                        s.tab_drop_hover = None;
+                        tx.instant();
+                    })
+                    .on_payload_drag_end(|s: &mut AppState, outcome, tx: &mut Tx| {
+                        s.handle_tab_drag_end(outcome, tx)
+                    })
+                    .drag_preview_label(preview_label)
+                    .child(
+                        text(title)
+                            .max_w(320.0)
+                            .truncate()
+                            .font(TextStyle::new(14.0, 700.0))
+                            .color(fg),
+                    ),
+            );
+            center = center.child(drag_title);
+        } else {
+            center = center.child(
+                text(title)
+                    .max_w(320.0)
+                    .truncate()
+                    .font(TextStyle::new(14.0, 700.0))
+                    .color(fg),
+            );
+        }
+    } else {
+        let mut group = row()
+            .key("tab-group")
+            .h(TITLEBAR_H)
+            .items_center()
+            .gap(4.0);
+        for (index, tab) in s.tabs.iter().enumerate() {
+            let active = index == s.active_tab;
+            let tab_id = tab.id;
+            let tab_label = if tab.album_display.trim().is_empty() {
+                tab.album.clone()
+            } else {
+                tab.album_display.clone()
+            };
+            let drop_target = s.tab_drop_hover == Some(index)
+                || s.tab_drop_hover == Some(index + 1);
+            let text_color = if active {
+                oklch(0.98, 0.0, 0.0)
+            } else {
+                fg
+            };
+            let close_btn = smooth_interactive(
+                row()
+                    .key(format!("tab-close-{tab_id}"))
+                    .no_window_drag()
+                    .role("button")
+                    .label("Close tab")
+                    .focusable(true)
+                    .hit()
+                    .size(18.0, 18.0)
+                    .center()
+                    .radius(5.0)
+                    .fill(oklcha(0.5, 0.0, 0.0, 0.0))
+                    .hover_fill(if active {
+                        oklcha(0.0, 0.0, 0.0, 0.18)
+                    } else {
+                        control_hover_fill(dark)
+                    })
+                    .press_fill(if active {
+                        oklcha(0.0, 0.0, 0.0, 0.28)
+                    } else {
+                        control_press_fill(dark)
+                    })
+                    .group_opacity(0.0, 1.0)
+                    .group_motion(
+                        Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT),
+                        Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT),
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| s.close_tab_by_id(tab_id, tx))
+                    .child(
+                        rune::icon(&rune_kit::glyphs::CLOSE, 10.0)
+                            .color(text_color)
+                            .a11y_hidden(),
+                    ),
+            );
+            let tab_el = smooth_interactive(
+                row()
+                    .key(format!("tab-{tab_id}"))
+                    .no_window_drag()
+                    .role("tab")
+                    .label(tab_label.clone())
+                    .focusable(true)
+                    .hit()
+                    .w(TAB_WIDTH)
+                    .h(30.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(if active { active_fill } else { control_fill })
+                    .hover_fill(if active {
+                        active_fill.brightness(1.08)
+                    } else {
+                        control_hover_fill(dark)
+                    })
+                    .press_fill(if active {
+                        active_fill.brightness(0.92)
+                    } else {
+                        control_press_fill(dark)
+                    })
+                    .border(
+                        1.0,
+                        if drop_target {
+                            accent
+                        } else {
+                            control_border
+                        },
+                    )
+                    .hover_border(if drop_target {
+                        accent
+                    } else {
+                        control_hover_border(dark)
+                    })
+                    .hover_group_pointer()
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.activate_tab_by_id(tab_id, tx)
+                    })
+                    .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.close_tab_by_id(tab_id, tx)
+                    })
+                    .on_drag_payload(move |s: &AppState| {
+                        if s.tabs.len() < 2 {
+                            return None;
+                        }
+                        let tab = s.tab_session_by_id(tab_id)?;
+                        Some(rune::DragPayload::new(TabDragPayload {
+                            source_window: s.window_key.clone(),
+                            source_tab_id: tab_id,
+                            tab,
+                        }))
+                    })
+                    .on_payload_drag_start(|s: &mut AppState, payload, tx: &mut Tx| {
+                        if let Some(payload) = payload.downcast_ref::<TabDragPayload>() {
+                            s.dragging_tab = Some(payload.clone());
+                        }
+                        s.tab_drop_hover = None;
+                        tx.instant();
+                    })
+                    .on_payload_drag_end(|s: &mut AppState, outcome, tx: &mut Tx| {
+                        s.handle_tab_drag_end(outcome, tx)
+                    })
+                    .drag_preview_label(tab_label.clone())
+                    .accepts_payload(|_s: &AppState, payload| payload.is::<TabDragPayload>())
+                    .on_payload_hover(move |s: &mut AppState, hover, tx: &mut Tx| {
+                        if hover.over() {
+                            let insert = hover
+                                .point()
+                                .map(|point| {
+                                    if point.x > point.w * 0.5 {
+                                        index + 1
+                                    } else {
+                                        index
+                                    }
+                                })
+                                .unwrap_or(index);
+                            if s.tab_drop_hover != Some(insert) {
+                                s.tab_drop_hover = Some(insert);
+                                tx.instant();
+                            }
+                        } else if hover.left() && s.tab_drop_hover.is_some() {
+                            s.tab_drop_hover = None;
+                            tx.instant();
+                        }
+                    })
+                    .on_payload_drop(move |s: &mut AppState, payload, point, tx: &mut Tx| {
+                        let Some(payload) = payload.downcast_ref::<TabDragPayload>() else {
+                            return;
+                        };
+                        let insert = if point.x > point.w * 0.5 {
+                            index + 1
+                        } else {
+                            index
+                        };
+                        s.tab_drop_hover = None;
+                        s.accept_tab_drop(payload, Some(insert), tx);
+                    })
+                    .child(el().w(18.0))
+                    .child(
+                        text(tab_label)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .align(Align::Center)
+                            .font(TextStyle::new(12.0, 550.0))
+                            .color(text_color),
+                    )
+                    .child(close_btn),
+            );
+            group = group.child(tab_el);
+        }
+        center = center.child(group);
+    }
+
+    let backdrop_fill = if dark {
+        oklcha(0.10, 0.004, 265.0, 0.55)
+    } else {
+        oklcha(0.98, 0.002, 265.0, 0.62)
     };
-    let mut tb = row()
+    let backdrop_border = oklcha(0.5, 0.0, 0.0, 0.12);
+    let backdrop = el()
+        .key("titlebar-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .backdrop_blur(18.0)
+        .fill(backdrop_fill)
+        .border(1.0, backdrop_border)
+        .opacity(if elevated { 1.0 } else { 0.0 })
+        .opacity_motion(Curve::tween(0.2, Easing::EASE_OUT));
+    let mut tb = el()
         .key("titlebar")
-        .pin(Some(0.0), Some(0.0), None, Some(0.0))
+        .pin(Some(0.0), Some(0.0), None, None)
         .w_full()
         .h(TITLEBAR_H)
-        .pl(leading + 12.0)
-        .pr(trailing + 10.0)
-        .gap(9.0)
-        .items_center()
         .window_drag()
-        .child(icon)
-        .child(
-            text(format!("{} • {}", s.album_display, s.http.mode_label()))
-                .max_w(240.0)
-                .truncate()
-                .font(TextStyle::new(14.0, 700.0))
-                .color(fg),
-        )
-        .child(
+        .offset(0.0, if s.titlebar_hidden { -TITLEBAR_H } else { 0.0 })
+        .offset_motion(Curve::tween(0.18, Easing::EASE_OUT))
+        .child(backdrop)
+        .child(center);
+    if show_breadcrumbs {
+        tb = tb.child(
             row()
-                .no_window_drag()
-                .w(220.0)
-                .h(30.0)
-                .radius(8.0)
+                .key("titlebar-breadcrumbs")
+                .pin(Some(leading + 10.0), Some(0.0), None, None)
+                .h(TITLEBAR_H)
                 .items_center()
-                .fill(if dark {
-                    oklch(0.11, 0.004, 265.0)
-                } else {
-                    oklch(0.99, 0.002, 265.0)
-                })
-                .border(1.0, control_border)
-                .child(input),
-        )
-        .child(load)
-        .child(el().grow(1.0))
-        .child(
-            text(s.status.clone())
-                .w(210.0)
-                .truncate()
-                .font(TextStyle::new(11.5, 450.0))
-                .color(muted),
-        )
-        .child(
-            text(fps_text)
-                .font(TextStyle::new(11.5, 600.0))
-                .color(muted),
-        )
-        .child(sort_btn)
-        .child(view_btn);
-    if elevated {
-        tb = tb
-            .backdrop_blur(18.0)
-            .fill(if dark {
-                oklcha(0.10, 0.004, 265.0, 0.55)
-            } else {
-                oklcha(0.98, 0.002, 265.0, 0.62)
-            })
-            .border(1.0, oklcha(0.5, 0.0, 0.0, 0.12));
-    } else {
-        tb = tb.fill(oklcha(0.0, 0.0, 0.0, 0.0));
+                .child(breadcrumb_bar(s, dark, false)),
+        );
     }
-    tb
-}
+    tb = tb.child(
+        row()
+            .key("titlebar-controls")
+            .pin(None, Some(0.0), Some(trailing + 10.0), None)
+            .h(TITLEBAR_H)
+            .items_center()
+            .gap(8.0)
+            .no_window_drag()
+            .child(nested_switch)
+            .child(sort_btn)
+            .child(view_btn),
+    );
 
+    tb = tb.fill(oklcha(0.0, 0.0, 0.0, 0.0));
+    tb.accepts_payload(|_s: &AppState, payload| payload.is::<TabDragPayload>())
+        .on_payload_hover(|s: &mut AppState, hover, tx: &mut Tx| {
+            if hover.over() {
+                let target = s.tabs.len();
+                if s.tab_drop_hover != Some(target) {
+                    s.tab_drop_hover = Some(target);
+                    tx.instant();
+                }
+            } else if hover.left() && s.tab_drop_hover.is_some() {
+                s.tab_drop_hover = None;
+                tx.instant();
+            }
+        })
+        .on_payload_drop(|s: &mut AppState, payload, _point, tx: &mut Tx| {
+            let Some(payload) = payload.downcast_ref::<TabDragPayload>() else {
+                return;
+            };
+            s.tab_drop_hover = None;
+            s.accept_tab_drop(payload, None, tx);
+        })
+}
 fn capsule_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
     let track = if dark {
         oklcha(0.04, 0.0, 0.0, 0.55)
@@ -2659,31 +4473,55 @@ fn capsule_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
     } else {
         oklch(0.40, 0.008, 265.0)
     };
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
     let make = |mode: LayoutMode, label: &'static str| {
         let active = s.mode == mode;
-        row()
-            .key(format!("mode-{label}"))
-            .role("button")
-            .label(format!("Layout: {label}"))
-            .focusable(true)
-            .hit()
-            .h(28.0)
-            .px(13.0)
-            .center()
-            .radius(14.0)
-            .fill(if active {
-                accent
-            } else {
-                oklch(0.0, 0.0, 0.0).alpha(0.0)
-            })
-            .on_press(move |s: &mut AppState, _tx: &mut Tx| {
-                s.mode = mode;
-            })
-            .child(
-                text(label)
-                    .font(TextStyle::new(12.0, 600.0))
-                    .color(if active { oklch(0.98, 0.0, 0.0) } else { muted }),
-            )
+        smooth_interactive(
+            row()
+                .key(format!("mode-{label}"))
+                .role("button")
+                .label(format!("Layout: {label}"))
+                .focusable(true)
+                .hit()
+                .h(28.0)
+                .px(13.0)
+                .center()
+                .radius(14.0)
+                .fill(if active {
+                    accent
+                } else {
+                    oklcha(0.5, 0.0, 0.0, 0.0)
+                })
+                .hover_fill(if active {
+                    accent.brightness(1.08)
+                } else {
+                    subtle_hover_fill(dark)
+                })
+                .press_fill(if active {
+                    accent.brightness(0.92)
+                } else {
+                    subtle_press_fill(dark)
+                })
+                .hover_group()
+                .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+                    s.mode = mode;
+                    s.session_dirty = true;
+                })
+                .child(
+                    text(label)
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(if active {
+                            oklch(0.98, 0.0, 0.0)
+                        } else {
+                            muted
+                        })
+                        .group_color(if active { oklch(0.98, 0.0, 0.0) } else { fg }),
+                ),
+        )
     };
     row()
         .key("mode-capsule")
@@ -2707,31 +4545,55 @@ fn orientation_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
     } else {
         oklch(0.40, 0.008, 265.0)
     };
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
     let make = |orientation: Orientation, label: &'static str| {
         let active = s.orientation == orientation;
-        row()
-            .key(format!("orientation-{label}"))
-            .role("button")
-            .label(format!("Orientation: {label}"))
-            .focusable(true)
-            .hit()
-            .h(28.0)
-            .px(13.0)
-            .center()
-            .radius(14.0)
-            .fill(if active {
-                accent
-            } else {
-                oklch(0.0, 0.0, 0.0).alpha(0.0)
-            })
-            .on_press(move |s: &mut AppState, _tx: &mut Tx| {
-                s.orientation = orientation;
-            })
-            .child(
-                text(label)
-                    .font(TextStyle::new(12.0, 600.0))
-                    .color(if active { oklch(0.98, 0.0, 0.0) } else { muted }),
-            )
+        smooth_interactive(
+            row()
+                .key(format!("orientation-{label}"))
+                .role("button")
+                .label(format!("Orientation: {label}"))
+                .focusable(true)
+                .hit()
+                .h(28.0)
+                .px(13.0)
+                .center()
+                .radius(14.0)
+                .fill(if active {
+                    accent
+                } else {
+                    oklcha(0.5, 0.0, 0.0, 0.0)
+                })
+                .hover_fill(if active {
+                    accent.brightness(1.08)
+                } else {
+                    subtle_hover_fill(dark)
+                })
+                .press_fill(if active {
+                    accent.brightness(0.92)
+                } else {
+                    subtle_press_fill(dark)
+                })
+                .hover_group()
+                .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+                    s.orientation = orientation;
+                    s.session_dirty = true;
+                })
+                .child(
+                    text(label)
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(if active {
+                            oklch(0.98, 0.0, 0.0)
+                        } else {
+                            muted
+                        })
+                        .group_color(if active { oklch(0.98, 0.0, 0.0) } else { fg }),
+                ),
+        )
     };
     row()
         .key("orientation-capsule")
@@ -2755,31 +4617,55 @@ fn fit_mode_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
     } else {
         oklch(0.40, 0.008, 265.0)
     };
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
     let make = |fit: FitMode, label: &'static str| {
         let active = s.fit_mode == fit;
-        row()
-            .key(format!("fit-{label}"))
-            .role("button")
-            .label(format!("Size mode: {label}"))
-            .focusable(true)
-            .hit()
-            .h(28.0)
-            .px(13.0)
-            .center()
-            .radius(14.0)
-            .fill(if active {
-                accent
-            } else {
-                oklch(0.0, 0.0, 0.0).alpha(0.0)
-            })
-            .on_press(move |s: &mut AppState, _tx: &mut Tx| {
-                s.fit_mode = fit;
-            })
-            .child(
-                text(label)
-                    .font(TextStyle::new(12.0, 600.0))
-                    .color(if active { oklch(0.98, 0.0, 0.0) } else { muted }),
-            )
+        smooth_interactive(
+            row()
+                .key(format!("fit-{label}"))
+                .role("button")
+                .label(format!("Size mode: {label}"))
+                .focusable(true)
+                .hit()
+                .h(28.0)
+                .px(13.0)
+                .center()
+                .radius(14.0)
+                .fill(if active {
+                    accent
+                } else {
+                    oklcha(0.5, 0.0, 0.0, 0.0)
+                })
+                .hover_fill(if active {
+                    accent.brightness(1.08)
+                } else {
+                    subtle_hover_fill(dark)
+                })
+                .press_fill(if active {
+                    accent.brightness(0.92)
+                } else {
+                    subtle_press_fill(dark)
+                })
+                .hover_group()
+                .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+                    s.fit_mode = fit;
+                    s.session_dirty = true;
+                })
+                .child(
+                    text(label)
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(if active {
+                            oklch(0.98, 0.0, 0.0)
+                        } else {
+                            muted
+                        })
+                        .group_color(if active { oklch(0.98, 0.0, 0.0) } else { fg }),
+                ),
+        )
     };
     row()
         .key("fit-capsule")
@@ -2803,6 +4689,11 @@ fn backdrop_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
     } else {
         oklch(0.40, 0.008, 265.0)
     };
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
     let options = [
         (WindowBackdrop::Mica, "Mica"),
         (WindowBackdrop::MicaAlt, "Mica Alt"),
@@ -2818,7 +4709,7 @@ fn backdrop_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
         .fill(track);
     for (wb, label) in options {
         let active = s.window_backdrop == wb;
-        row_el = row_el.child(
+        row_el = row_el.child(smooth_interactive(
             row()
                 .key(format!("backdrop-{label}"))
                 .role("button")
@@ -2832,18 +4723,35 @@ fn backdrop_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .fill(if active {
                     accent
                 } else {
-                    oklch(0.0, 0.0, 0.0).alpha(0.0)
+                    oklcha(0.5, 0.0, 0.0, 0.0)
                 })
+                .hover_fill(if active {
+                    accent.brightness(1.08)
+                } else {
+                    subtle_hover_fill(dark)
+                })
+                .press_fill(if active {
+                    accent.brightness(0.92)
+                } else {
+                    subtle_press_fill(dark)
+                })
+                .hover_group()
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.window_backdrop = wb;
+                    s.session_dirty = true;
                     tx.set_window_backdrop(wb);
                 })
                 .child(
                     text(label)
                         .font(TextStyle::new(11.5, 600.0))
-                        .color(if active { oklch(0.98, 0.0, 0.0) } else { muted }),
+                        .color(if active {
+                            oklch(0.98, 0.0, 0.0)
+                        } else {
+                            muted
+                        })
+                        .group_color(if active { oklch(0.98, 0.0, 0.0) } else { fg }),
                 ),
-        );
+        ));
     }
     row_el
 }
@@ -2877,39 +4785,56 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
         .width(240.0)
         .on_change(|s: &mut AppState, value: f32, _done: bool| {
             s.target_size = value.clamp(120.0, 420.0);
+            s.session_dirty = true;
         })
         .build(&kit);
-    let debug_switch = row()
-        .key("debug-toggle")
-        .role("switch")
-        .label("Card info overlay")
-        .checked(s.show_debug)
-        .focusable(true)
-        .hit()
-        .size(38.0, 22.0)
-        .radius(11.0)
-        .fill(if s.show_debug {
-            accent
-        } else if dark {
-            oklcha(0.5, 0.0, 0.0, 0.28)
-        } else {
-            oklcha(0.3, 0.0, 0.0, 0.20)
-        })
-        .on_press(|s: &mut AppState, _tx: &mut Tx| {
-            s.show_debug = !s.show_debug;
-        })
-        .child(
-            el().absolute(if s.show_debug { 18.0 } else { 2.0 }, 2.0)
-                .size(18.0, 18.0)
-                .radius(9.0)
-                .fill(oklch(1.0, 0.0, 0.0)),
-        );
+    let debug_switch = smooth_interactive(
+        row()
+            .key("debug-toggle")
+            .role("switch")
+            .label("Debug")
+            .checked(s.show_debug)
+            .focusable(true)
+            .hit()
+            .size(38.0, 22.0)
+            .radius(11.0)
+            .fill(if s.show_debug {
+                accent
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.28)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.20)
+            })
+            .hover_fill(if s.show_debug {
+                accent.brightness(1.08)
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.40)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.30)
+            })
+            .press_fill(if s.show_debug {
+                accent.brightness(0.92)
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.50)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.38)
+            })
+            .on_press(|s: &mut AppState, _tx: &mut Tx| {
+                s.toggle_debug();
+            })
+            .child(
+                el().absolute(if s.show_debug { 18.0 } else { 2.0 }, 2.0)
+                    .size(18.0, 18.0)
+                    .radius(9.0)
+                    .fill(oklch(1.0, 0.0, 0.0)),
+            ),
+    );
     let debug_row = row()
         .w_full()
         .center_y()
         .justify_between()
         .child(
-            text("Card info overlay")
+            text("Debug")
                 .font(TextStyle::new(12.0, 500.0))
                 .color(fg),
         )
@@ -2983,7 +4908,7 @@ fn sort_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
         .shadow(12.0, 30.0, oklcha(0.0, 0.0, 0.0, 0.35));
     for (idx, (label, _query)) in SORT_OPTIONS.iter().enumerate() {
         let selected = idx == s.sort_idx;
-        panel = panel.child(
+        panel = panel.child(smooth_interactive(
             row()
                 .key(format!("sort-{idx}"))
                 .role("button")
@@ -3001,21 +4926,723 @@ fn sort_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 } else {
                     oklcha(0.5, 0.0, 0.0, 0.0)
                 })
+                .hover_fill(if selected {
+                    accent.brightness(1.08)
+                } else {
+                    subtle_hover_fill(dark)
+                })
+                .press_fill(if selected {
+                    accent.brightness(0.92)
+                } else {
+                    subtle_press_fill(dark)
+                })
+                .hover_group()
                 .on_press(move |s: &mut AppState, tx: &mut Tx| s.switch_sort(idx, tx))
                 .child(
-                    text(if selected { "✓" } else { " " })
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(fg),
+                    rune::icon(
+                        if selected {
+                            &rune_kit::glyphs::CHECK_SMALL
+                        } else {
+                            &rune_kit::glyphs::DASH
+                        },
+                        10.0,
+                    )
+                    .color(if selected {
+                        oklch(0.98, 0.0, 0.0)
+                    } else {
+                        oklcha(0.5, 0.0, 0.0, 0.0)
+                    })
+                    .a11y_hidden(),
                 )
-                .child(text(*label).font(TextStyle::new(12.0, 550.0)).color(fg)),
-        );
+                .child(
+                    text(*label)
+                        .font(TextStyle::new(12.0, 550.0))
+                        .color(if selected {
+                            oklch(0.98, 0.0, 0.0)
+                        } else {
+                            fg
+                        }),
+                ),
+        ));
     }
     panel
+}
+fn breadcrumb_bar(s: &AppState, dark: bool, floating: bool) -> El {
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let muted = if dark {
+        oklch(0.72, 0.008, 265.0)
+    } else {
+        oklch(0.44, 0.008, 265.0)
+    };
+    let transparent = oklcha(0.5, 0.0, 0.0, 0.0);
+    let mut bar = row()
+        .key("breadcrumbs")
+        .h(if floating { 24.0 } else { 22.0 })
+        .px(if floating { 8.0 } else { 0.0 })
+        .gap(2.0)
+        .items_center()
+        .radius(if floating { 10.0 } else { 0.0 });
+    if floating {
+        bar = bar
+            .backdrop_blur(16.0)
+            .fill(if dark {
+                oklcha(0.10, 0.004, 265.0, 0.55)
+            } else {
+                oklcha(0.98, 0.002, 265.0, 0.62)
+            })
+            .border(1.0, oklcha(0.5, 0.0, 0.0, 0.12));
+    }
+    for (index, crumb) in s.breadcrumbs.iter().enumerate() {
+        let is_current = index + 1 == s.breadcrumbs.len();
+        let key = crumb.key().to_string();
+        let label_text = if crumb.label.trim().is_empty() {
+            crumb.hash.clone()
+        } else {
+            crumb.label.clone()
+        };
+        if is_current {
+            let nav_key = key.clone();
+            let tab_key = key.clone();
+            let window_key = key.clone();
+            bar = bar.child(
+                smooth_interactive(
+                    row()
+                        .key(format!("breadcrumb-current-{index}"))
+                        .no_window_drag()
+                        .role("button")
+                        .label(format!("Current album {label_text}"))
+                        .focusable(true)
+                        .hit()
+                        .h(20.0)
+                        .px(4.0)
+                        .items_center()
+                        .radius(5.0)
+                        .fill(transparent)
+                        .hover_fill(subtle_hover_fill(dark))
+                        .press_fill(subtle_press_fill(dark))
+                        .hover_group()
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.navigate_breadcrumb(&nav_key, tx)
+                        })
+                        .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.open_album_new_tab(&tab_key, tx)
+                        })
+                        .on_press_with(rune::Mods::SHIFT, move |s: &mut AppState, tx: &mut Tx| {
+                            s.open_album_new_window(&window_key, tx)
+                        })
+                        .child(
+                            text(label_text.clone())
+                                .font(TextStyle::new(11.0, 650.0))
+                                .color(fg)
+                                .group_color(fg),
+                        ),
+                ),
+            );
+        } else {
+            let nav_key = key.clone();
+            let tab_key = key.clone();
+            let window_key = key.clone();
+            let label = smooth_interactive(
+                row()
+                    .key(format!("breadcrumb-{index}"))
+                    .no_window_drag()
+                    .role("button")
+                    .label(format!("Go to {label_text}"))
+                    .focusable(true)
+                    .hit()
+                    .h(20.0)
+                    .px(4.0)
+                    .items_center()
+                    .radius(5.0)
+                    .fill(transparent)
+                    .hover_fill(subtle_hover_fill(dark))
+                    .press_fill(subtle_press_fill(dark))
+                    .hover_group()
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.navigate_breadcrumb(&nav_key, tx)
+                    })
+                    .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_album_new_tab(&tab_key, tx)
+                    })
+                    .on_press_with(rune::Mods::SHIFT, move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_album_new_window(&window_key, tx)
+                    })
+                    .child(
+                        text(label_text.clone())
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(muted)
+                            .group_color(fg),
+                    ),
+            );
+            bar = bar.child(label);
+        }
+        if crumb.has_children {
+            let chevron_key = format!("breadcrumb-chevron-{index}");
+            let open = s.breadcrumb_menu == Some(index);
+            let chevron = smooth_interactive(
+                row()
+                    .key(chevron_key)
+                    .no_window_drag()
+                    .role("button")
+                    .label(format!("Subalbums of {label_text}"))
+                    .focusable(true)
+                    .hit()
+                    .size(16.0, 18.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(if open { subtle_hover_fill(dark) } else { transparent })
+                    .hover_fill(subtle_hover_fill(dark))
+                    .press_fill(subtle_press_fill(dark))
+                    .hover_group()
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.breadcrumb_menu = if s.breadcrumb_menu == Some(index) {
+                            None
+                        } else {
+                            Some(index)
+                        };
+                        s.sort_open = false;
+                        s.settings_open = false;
+                        if let Some(until) = s.breadcrumb_reveal_until.as_mut() {
+                            *until = Instant::now() + Duration::from_secs(3);
+                        }
+                        tx.instant();
+                    })
+                    .child(
+                        rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, 10.0)
+                            .color(if open { fg } else { muted })
+                            .group_color(fg)
+                            .a11y_hidden(),
+                    ),
+            );
+            bar = bar.child(chevron);
+        }
+    }
+    bar
+}
+fn breadcrumb_menu(s: &AppState, dark: bool) -> Option<El> {
+    let index = s.breadcrumb_menu?;
+    let crumb = s.breadcrumbs.get(index)?;
+    if crumb.children.is_empty() {
+        return None;
+    }
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let panel_bg = if dark {
+        oklcha(0.10, 0.004, 265.0, 0.62)
+    } else {
+        oklcha(0.98, 0.002, 265.0, 0.70)
+    };
+    let mut list = col().w_full().gap(1.0);
+    for (child_index, child) in crumb.children.iter().enumerate() {
+        let key = child
+            .alias
+            .as_deref()
+            .filter(|alias| !alias.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| child.hash.clone());
+        let nav_key = key.clone();
+        let tab_key = key.clone();
+        let window_key = key.clone();
+        let label = if child.label.trim().is_empty() {
+            child.hash.clone()
+        } else {
+            child.label.clone()
+        };
+        list = list.child(smooth_interactive(
+            row()
+                .key(format!("breadcrumb-child-{index}-{child_index}"))
+                .no_window_drag()
+                .role("button")
+                .label(format!("Open {label}"))
+                .focusable(true)
+                .hit()
+                .h(28.0)
+                .w_full()
+                .px(9.0)
+                .items_center()
+                .radius(6.0)
+                .fill(oklcha(0.5, 0.0, 0.0, 0.0))
+                .hover_fill(subtle_hover_fill(dark))
+                .press_fill(subtle_press_fill(dark))
+                .hover_group()
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.navigate_breadcrumb(&nav_key, tx))
+                .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_album_new_tab(&tab_key, tx)
+                })
+                .on_press_with(rune::Mods::SHIFT, move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_album_new_window(&window_key, tx)
+                })
+                .child(
+                    text(label)
+                        .max_w(190.0)
+                        .truncate()
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(fg)
+                        .group_color(fg),
+                ),
+        ));
+    }
+    Some(
+        col()
+            .key("breadcrumb-menu")
+            .anchored_fit(
+                format!("breadcrumb-chevron-{index}"),
+                Side::Bottom,
+                Align::Start,
+                4.0,
+            )
+            .w(220.0)
+            .radius(10.0)
+            .backdrop_blur(18.0)
+            .fill(panel_bg)
+            .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
+            .shadow(12.0, 30.0, oklcha(0.0, 0.0, 0.0, 0.35))
+            .child(
+                col()
+                    .key("breadcrumb-menu-scroll")
+                    .w_full()
+                    .max_h(300.0)
+                    .padding(5.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            ),
+    )
+}
+
+fn scroll_to_start_fab(
+    s: &AppState,
+    dark: bool,
+    accent: rune::Color,
+    horizontal: bool,
+) -> Option<El> {
+    let scrolled = if horizontal {
+        s.scroll_x.get() > 0.5
+    } else {
+        s.scroll_y.get() > 0.5
+    };
+    if !scrolled {
+        return None;
+    }
+    let symbol = if horizontal { "←" } else { "↑" };
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let _ = accent;
+    Some(smooth_interactive(
+        row()
+            .key("scroll-start-fab")
+            .no_window_drag()
+            .role("button")
+            .label("Scroll to start")
+            .focusable(true)
+            .hit()
+            .size(44.0, 44.0)
+            .center()
+            .radius(22.0)
+            .backdrop_blur(18.0)
+            .fill(if dark {
+                oklcha(0.16, 0.004, 265.0, 0.72)
+            } else {
+                oklcha(0.98, 0.002, 265.0, 0.78)
+            })
+            .hover_fill(if dark {
+                oklcha(0.22, 0.004, 265.0, 0.82)
+            } else {
+                oklcha(0.93, 0.002, 265.0, 0.86)
+            })
+            .press_fill(if dark {
+                oklcha(0.12, 0.004, 265.0, 0.86)
+            } else {
+                oklcha(0.88, 0.002, 265.0, 0.90)
+            })
+            .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
+            .hover_border(oklcha(0.5, 0.0, 0.0, 0.30))
+            .shadow(8.0, 18.0, oklcha(0.0, 0.0, 0.0, 0.28))
+            .pin(None, None, Some(18.0), Some(18.0))
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.scroll_x.set(0.0);
+                s.scroll_y.set(0.0);
+                s.titlebar_scrolled = false;
+                s.titlebar_hidden = false;
+                s.session_dirty = true;
+                tx.scroll_to("scroll", 0.0, 0.0);
+                tx.animated();
+            })
+            .child(
+                text(symbol)
+                    .font(TextStyle::new(19.0, 650.0))
+                    .color(fg),
+            ),
+    )
+    .transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
+    .transition_motion(
+        Curve::tween(0.18, Easing::EASE_OUT),
+        Curve::tween(0.14, Easing::EASE_OUT),
+    ))
+}
+
+fn nested_switch_el(
+    s: &AppState,
+    dark: bool,
+    accent: rune::Color,
+    key: &str,
+    label: &str,
+) -> El {
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let muted = if dark {
+        oklch(0.70, 0.008, 265.0)
+    } else {
+        oklch(0.44, 0.008, 265.0)
+    };
+    let control_fill = if dark {
+        oklcha(0.8, 0.0, 0.0, 0.10)
+    } else {
+        oklcha(0.1, 0.0, 0.0, 0.08)
+    };
+    let control_border = oklcha(0.5, 0.0, 0.0, 0.16);
+    smooth_interactive(
+        row()
+            .key(key.to_string())
+            .no_window_drag()
+            .role("switch")
+            .label("Show nested media")
+            .checked(s.nested)
+            .focusable(true)
+            .hit()
+            .h(30.0)
+            .px(8.0)
+            .gap(6.0)
+            .items_center()
+            .radius(8.0)
+            .fill(control_fill)
+            .hover_fill(control_hover_fill(dark))
+            .press_fill(control_press_fill(dark))
+            .border(1.0, control_border)
+            .hover_border(control_hover_border(dark))
+            .hover_group()
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.toggle_nested(tx))
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.5, 550.0))
+                    .color(if s.nested { fg } else { muted })
+                    .group_color(fg),
+            )
+            .child(
+                row()
+                    .size(28.0, 16.0)
+                    .radius(8.0)
+                    .fill(if s.nested {
+                        accent
+                    } else if dark {
+                        oklcha(0.5, 0.0, 0.0, 0.30)
+                    } else {
+                        oklcha(0.3, 0.0, 0.0, 0.22)
+                    })
+                    .child(
+                        el().absolute(if s.nested { 14.0 } else { 2.0 }, 2.0)
+                            .size(12.0, 12.0)
+                            .radius(6.0)
+                            .fill(oklch(1.0, 0.0, 0.0)),
+                    ),
+            ),
+    )
+}
+
+fn empty_album_link(child: &BreadcrumbChild, index: usize, dark: bool, accent: rune::Color) -> El {
+    let key = child
+        .alias
+        .as_deref()
+        .filter(|alias| !alias.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| child.hash.clone());
+    let label = if child.label.trim().is_empty() {
+        child.hash.clone()
+    } else {
+        child.label.clone()
+    };
+    let nav_key = key.clone();
+    let tab_key = key.clone();
+    let window_key = key;
+    let transparent = oklcha(0.5, 0.0, 0.0, 0.0);
+    smooth_interactive(
+        row()
+            .key(format!("empty-subalbum-{index}-{window_key}"))
+            .no_window_drag()
+            .role("button")
+            .label(format!("Open {label}"))
+            .focusable(true)
+            .hit()
+            .h(30.0)
+            .px(10.0)
+            .gap(5.0)
+            .items_center()
+            .radius(8.0)
+            .fill(transparent)
+            .hover_fill(subtle_hover_fill(dark))
+            .press_fill(subtle_press_fill(dark))
+            .hover_group()
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.navigate_breadcrumb(&nav_key, tx)
+            })
+            .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.open_album_new_tab(&tab_key, tx)
+            })
+            .on_press_with(rune::Mods::SHIFT, move |s: &mut AppState, tx: &mut Tx| {
+                s.open_album_new_window(&window_key, tx)
+            })
+            .child(
+                text(label)
+                    .max_w(220.0)
+                    .truncate()
+                    .font(TextStyle::new(12.0, 550.0))
+                    .color(accent)
+                    .group_color(accent),
+            )
+            .child(
+                rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, 9.0)
+                    .color(accent)
+                    .group_color(accent)
+                    .a11y_hidden(),
+            ),
+    )
+}
+
+fn empty_state(s: &AppState, dark: bool, accent: rune::Color) -> El {
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let muted = if dark {
+        oklch(0.70, 0.008, 265.0)
+    } else {
+        oklch(0.44, 0.008, 265.0)
+    };
+    let children = s
+        .breadcrumbs
+        .last()
+        .map(|crumb| crumb.children.as_slice())
+        .unwrap_or(&[]);
+    let nested_offers_media = !s.nested && s.album_nested_media > 0;
+    let indexing = s.album_info_loaded && !s.album_indexed;
+    let mut content = col()
+        .key("empty-content")
+        .items_center()
+        .gap(10.0)
+        .max_w(560.0);
+    if let Some(err) = &s.media_error {
+        content = content
+            .child(
+                text("Could not load media")
+                    .font(TextStyle::new(15.0, 650.0))
+                    .color(fg),
+            )
+            .child(
+                text(err.clone())
+                    .max_w(520.0)
+                    .font(TextStyle::new(12.0, 450.0))
+                    .color(muted),
+            );
+    } else if !s.media_loaded {
+        content = content.child(
+            text(if s.started {
+                "Loading media…"
+            } else {
+                "Connecting…"
+            })
+            .font(TextStyle::new(14.0, 450.0))
+            .color(muted),
+        );
+    } else if indexing {
+        content = content
+            .child(
+                text("Indexing media…")
+                    .font(TextStyle::new(15.0, 650.0))
+                    .color(fg),
+            )
+            .child(
+                text("The album is being indexed. Media will appear automatically.")
+                    .font(TextStyle::new(12.0, 450.0))
+                    .color(muted),
+            );
+    } else if nested_offers_media {
+        content = content
+            .child(
+                text("No direct media")
+                    .font(TextStyle::new(15.0, 650.0))
+                    .color(fg),
+            )
+            .child(
+                text("Turn on Nested to include media from subalbums.")
+                    .font(TextStyle::new(12.0, 450.0))
+                    .color(muted),
+            )
+            .child(
+                row()
+                    .pt(2.0)
+                    .child(nested_switch_el(
+                        s,
+                        dark,
+                        accent,
+                        "empty-nested-toggle",
+                        "Show nested media",
+                    )),
+            );
+    } else {
+        content = content
+            .child(
+                text("No media in this album")
+                    .font(TextStyle::new(15.0, 650.0))
+                    .color(fg),
+            )
+            .child(
+                text(if s.album_info_loaded && s.album_indexed {
+                    "The album is indexed and contains no media."
+                } else {
+                    "Nothing to show here yet."
+                })
+                .font(TextStyle::new(12.0, 450.0))
+                .color(muted),
+            );
+    }
+    if s.media_loaded && s.media_error.is_none() && !indexing && !children.is_empty() {
+        let mut links = row().flex_wrap().justify_center().gap(6.0);
+        for (index, child) in children.iter().enumerate() {
+            links = links.child(empty_album_link(child, index, dark, accent));
+        }
+        content = content.child(
+            col()
+                .items_center()
+                .gap(4.0)
+                .pt(6.0)
+                .child(
+                    text("Subalbums")
+                        .font(TextStyle::new(11.0, 650.0))
+                        .color(muted),
+                )
+                .child(links)
+                .child(
+                    text("Click to open · middle-click for a new tab · Shift+click for a new window")
+                        .font(TextStyle::new(11.0, 450.0))
+                        .color(muted),
+                ),
+        );
+    }
+    col()
+        .key("empty")
+        .w_full()
+        .grow(1.0)
+        .pt(TITLEBAR_H)
+        .center()
+        .child(content)
+}
+
+fn debug_hud(s: &AppState, dark: bool) -> El {
+    let fg = if dark {
+        oklch(0.95, 0.003, 265.0)
+    } else {
+        oklch(0.18, 0.005, 265.0)
+    };
+    let capsule_bg = if dark {
+        oklcha(0.10, 0.004, 265.0, 0.55)
+    } else {
+        oklcha(0.98, 0.002, 265.0, 0.62)
+    };
+    let capsule_border = oklcha(0.5, 0.0, 0.0, 0.14);
+    let fps = s.fps.lock().ok().and_then(|meter| meter.active_fps());
+    let fps_text = match fps {
+        Some(fps) => format!("{fps:.0} fps · {:.1} ms", 1000.0 / fps),
+        None => "idle".to_string(),
+    };
+    let items_text = if s.total > 0 {
+        format!("{} / {} items", s.items.len(), s.total)
+    } else {
+        format!("{} items", s.items.len())
+    };
+    let status_text = if s.media_error.is_some() && !s.status.trim().is_empty() {
+        format!("{} · {}", items_text, s.status.trim())
+    } else if s.page_in_flight {
+        format!("{} · loading page {}", items_text, s.next_page.max(1))
+    } else if s.next_page > 1 {
+        format!("{} · page {}", items_text, s.next_page - 1)
+    } else {
+        items_text
+    };
+    let status_capsule = row()
+        .key("debug-status-capsule")
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(14.0)
+        .backdrop_blur(18.0)
+        .fill(capsule_bg)
+        .border(1.0, capsule_border)
+        .child(
+            text(status_text)
+                .max_w(520.0)
+                .truncate()
+                .font(TextStyle::new(11.0, 500.0))
+                .color(fg),
+        );
+    let fps_capsule = row()
+        .key("debug-fps-capsule")
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(14.0)
+        .backdrop_blur(18.0)
+        .fill(capsule_bg)
+        .border(1.0, capsule_border)
+        .child(
+            text(fps_text)
+                .font(TextStyle::new(11.0, 600.0))
+                .color(fg),
+        );
+    row()
+        .key("debug-hud")
+        .pin(Some(0.0), None, Some(0.0), Some(14.0))
+        .h(28.0)
+        .justify_center()
+        .items_center()
+        .gap(8.0)
+        .no_window_drag()
+        .child(status_capsule)
+        .child(fps_capsule)
 }
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let win = cx.window_size();
     let insets = cx.chrome_insets();
+    if insets.leading > s.titlebar_leading_inset.get() {
+        s.titlebar_leading_inset.set(insets.leading);
+    }
+    if insets.trailing > s.titlebar_trailing_inset.get() {
+        s.titlebar_trailing_inset.set(insets.trailing);
+    }
+    let leading_inset = s.titlebar_leading_inset.get();
+    #[cfg(target_os = "windows")]
+    let default_trailing_inset = Titlebar::CAPTION_BUTTON_WIDTH * 3.0;
+    #[cfg(not(target_os = "windows"))]
+    let default_trailing_inset = 0.0;
+    let trailing_inset = s
+        .titlebar_trailing_inset
+        .get()
+        .max(default_trailing_inset);
     s.viewport_w.set(win.0);
     s.viewport_h.set(win.1 - TITLEBAR_H);
     s.scale.set(cx.env().scale.max(1.0));
@@ -3026,22 +5653,28 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         oklch(0.16, 0.005, 265.0)
     };
     cx.caption_color(fg);
-    cx.titlebar_height(TITLEBAR_H);
+    let hide_titlebar = s.titlebar_hidden;
+    cx.set_titlebar(Titlebar::new(TITLEBAR_H).controls(!hide_titlebar));
+    let accent = cx.accent();
+    let horizontal = s.is_horizontal();
+    let has_breadcrumbs = !s.breadcrumbs.is_empty();
+    let breadcrumbs_in_titlebar =
+        show_titlebar_breadcrumbs(s, win.0, leading_inset, trailing_inset);
+    let in_content_breadcrumbs = has_breadcrumbs && !breadcrumbs_in_titlebar;
+    let top_pad = if horizontal {
+        TITLEBAR_H + PAD_Y
+    } else if in_content_breadcrumbs {
+        4.0
+    } else {
+        TITLEBAR_H + PAD_Y
+    };
     let bg = if dark {
         oklch(0.145, 0.005, 265.0)
     } else {
         oklch(0.985, 0.002, 265.0)
     };
     let body = if s.items.is_empty() {
-        col().key("empty").w_full().grow(1.0).center().child(
-            text(if s.started {
-                "Loading media…"
-            } else {
-                "Connecting…"
-            })
-            .font(TextStyle::new(14.0, 450.0))
-            .color(oklch(0.7, 0.01, 265.0)),
-        )
+        empty_state(s, dark, accent)
     } else {
         let version = s.layout.version;
         match s.mode {
@@ -3050,7 +5683,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     row()
                         .key("justified-h")
                         .h_full()
-                        .pt(TITLEBAR_H + PAD_Y)
+                        .pt(top_pad)
                         .pb(PAD_Y)
                         .pl(PAD_X)
                         .pr(PAD_X)
@@ -3075,7 +5708,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .key("justified")
                         .w_full()
                         .px(PAD_X)
-                        .pt(TITLEBAR_H + PAD_Y)
+                        .pt(top_pad)
                         .pb(PAD_Y)
                         .growth(GrowthSpec::default())
                         .virtual_rows_key_with(
@@ -3101,7 +5734,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     row()
                         .key("masonry-h")
                         .h_full()
-                        .pt(TITLEBAR_H + PAD_Y)
+                        .pt(top_pad)
                         .pb(PAD_Y)
                         .pl(PAD_X)
                         .pr(PAD_X)
@@ -3123,7 +5756,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .key("masonry")
                         .w_full()
                         .px(PAD_X)
-                        .pt(TITLEBAR_H + PAD_Y)
+                        .pt(top_pad)
                         .pb(PAD_Y)
                         .growth(GrowthSpec::default())
                         .virtual_rows_key_with(
@@ -3143,7 +5776,6 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             }
         }
     };
-    let accent = cx.accent();
     let active_backdrop = cx.window_backdrop();
     let root_bg = if active_backdrop.is_active() {
         oklcha(0.0, 0.0, 0.0, 0.0)
@@ -3153,7 +5785,22 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         oklch(1.0, 0.0, 0.0)
     };
     let _ = bg;
-    let scroll = if s.is_horizontal() {
+    let scroll_content = if !horizontal && in_content_breadcrumbs {
+        col()
+            .key("scroll-content")
+            .w_full()
+            .child(
+                row()
+                    .w_full()
+                    .pt(TITLEBAR_H + 2.0)
+                    .pl(PAD_X - 4.0)
+                    .child(breadcrumb_bar(s, dark, false)),
+            )
+            .child(body)
+    } else {
+        body
+    };
+    let scroll = if horizontal {
         row()
             .key("scroll")
             .w_full()
@@ -3163,14 +5810,37 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .scroll_x()
             .scroll_x_wheel(true)
             .on_scroll_offset_state(|s: &mut AppState, pos, tx| {
+                let old_x = s.scroll_x.get();
+                let old_y = s.scroll_y.get();
                 s.scroll_x.set(pos.offset[0]);
                 s.scroll_y.set(pos.offset[1]);
+                if (old_x - pos.offset[0]).abs() > 0.01
+                    || (old_y - pos.offset[1]).abs() > 0.01
+                {
+                    s.session_dirty = true;
+                    s.breadcrumb_scrolled_hidden = true;
+                    s.breadcrumb_reveal_until = None;
+                    s.breadcrumb_bar_hover = false;
+                    s.breadcrumb_menu = None;
+                }
+                let delta_x = pos.offset[0] - old_x;
+                if delta_x > 0.01 {
+                    if !s.titlebar_hidden {
+                        s.titlebar_hidden = true;
+                        s.settings_open = false;
+                        s.sort_open = false;
+                        s.breadcrumb_menu = None;
+                        tx.animated();
+                    }
+                } else if delta_x < -0.01 && s.titlebar_hidden {
+                    s.titlebar_hidden = false;
+                    tx.animated();
+                }
                 if s.titlebar_scrolled {
                     s.titlebar_scrolled = false;
-                    tx.instant();
                 }
             })
-            .child(body)
+            .child(scroll_content)
     } else {
         col()
             .key("scroll")
@@ -3181,37 +5851,127 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 stick_bottom: false,
             })
             .on_scroll_offset_state(|s: &mut AppState, pos, tx| {
+                let old_x = s.scroll_x.get();
+                let old_y = s.scroll_y.get();
                 s.scroll_x.set(pos.offset[0]);
                 s.scroll_y.set(pos.offset[1]);
+                if (old_x - pos.offset[0]).abs() > 0.01
+                    || (old_y - pos.offset[1]).abs() > 0.01
+                {
+                    s.session_dirty = true;
+                }
+                let delta_y = pos.offset[1] - old_y;
+                if delta_y > 0.01 {
+                    if !s.titlebar_hidden {
+                        s.titlebar_hidden = true;
+                        s.settings_open = false;
+                        s.sort_open = false;
+                        s.breadcrumb_menu = None;
+                        tx.animated();
+                    }
+                } else if delta_y < -0.01 && s.titlebar_hidden {
+                    s.titlebar_hidden = false;
+                    tx.animated();
+                }
                 let scrolled = pos.offset[1] > 0.5;
                 if s.titlebar_scrolled != scrolled {
                     s.titlebar_scrolled = scrolled;
-                    tx.instant();
+                    tx.animated();
                 }
             })
-            .child(body)
+            .child(scroll_content)
     };
+    let scroll = scroll
+        .accepts_payload(|s: &AppState, payload| {
+            payload
+                .downcast_ref::<TabDragPayload>()
+                .is_some_and(|payload| payload.source_window == s.window_key)
+        })
+        .on_payload_drop(|s: &mut AppState, payload, point, tx: &mut Tx| {
+            let Some(payload) = payload.downcast_ref::<TabDragPayload>() else {
+                return;
+            };
+            if payload.source_window != s.window_key {
+                return;
+            }
+            let screen = s.screen_point_for_window(point.window_x, point.window_y);
+            s.tab_drop_hover = None;
+            s.detach_tab_to_new_window(payload.source_tab_id, screen, tx);
+        });
     let mut root = col()
         .w_full()
         .h_full()
         .fill(root_bg)
-        .child(scroll)
-        .child(titlebar(
-            s,
-            dark,
-            insets.leading,
-            insets.trailing,
-            accent,
-            active_backdrop.is_active(),
-            !s.is_horizontal() && s.titlebar_scrolled,
-        ));
+        .child(scroll);
+    if horizontal && in_content_breadcrumbs {
+        root = root.child(
+            el().key("breadcrumb-zone")
+                .pin(Some(0.0), Some(TITLEBAR_H), Some(0.0), None)
+                .h(72.0)
+                .on_hover_change(|s: &mut AppState, inside, tx: &mut Tx| {
+                    if inside {
+                        s.breadcrumb_zone_hover = true;
+                        s.reveal_horizontal_breadcrumbs();
+                    } else {
+                        s.breadcrumb_zone_hover = false;
+                        if !s.breadcrumb_bar_hover && s.breadcrumb_menu.is_none() {
+                            s.breadcrumb_reveal_until = None;
+                        }
+                    }
+                    tx.instant();
+                }),
+        );
+        let visible = s.horizontal_breadcrumbs_visible();
+        root = root.child(
+            breadcrumb_bar(s, dark, true)
+                .opacity(if visible { 1.0 } else { 0.0 })
+                .opacity_motion(Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT))
+                .on_hover_change(|s: &mut AppState, inside, tx: &mut Tx| {
+                    if inside {
+                        s.breadcrumb_bar_hover = true;
+                        s.reveal_horizontal_breadcrumbs();
+                    } else {
+                        s.breadcrumb_bar_hover = false;
+                        if !s.breadcrumb_zone_hover && s.breadcrumb_menu.is_none() {
+                            s.breadcrumb_reveal_until = None;
+                        }
+                    }
+                    tx.instant();
+                })
+                .pin(Some(PAD_X), Some(TITLEBAR_H + 6.0), None, None),
+        );
+    }
+    root = root.child(titlebar(
+        s,
+        dark,
+        leading_inset,
+        trailing_inset,
+        accent,
+        active_backdrop.is_active(),
+        !horizontal && s.titlebar_scrolled && !s.titlebar_hidden,
+        breadcrumbs_in_titlebar,
+    ));
+    if !hide_titlebar
+        && let Some(fab) = scroll_to_start_fab(s, dark, accent, horizontal)
+    {
+        root = root.child(fab);
+    }
+    if s.show_debug {
+        root = root.child(debug_hud(s, dark));
+    }
     if s.settings_open {
         root = root.child(settings_panel(s, dark, accent));
     }
     if s.sort_open {
         root = root.child(sort_panel(s, dark, accent));
     }
-    root
+    if let Some(menu) = breadcrumb_menu(s, dark) {
+        root = root.child(menu);
+    }
+    root.hover_motion_within(
+        Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT),
+        Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT),
+    )
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -3219,21 +5979,25 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match &ev.key {
-        Key::Escape if s.settings_open || s.sort_open => {
+        Key::Escape if s.settings_open || s.sort_open || s.breadcrumb_menu.is_some() => {
             s.settings_open = false;
             s.sort_open = false;
+            s.breadcrumb_menu = None;
+            tx.instant();
             true
         }
         Key::Text(ch) if ch == "1" => {
             s.mode = LayoutMode::Justified;
+            s.session_dirty = true;
             true
         }
         Key::Text(ch) if ch == "2" => {
             s.mode = LayoutMode::Masonry;
+            s.session_dirty = true;
             true
         }
         Key::Text(ch) if ch == "d" => {
-            s.show_debug = !s.show_debug;
+            s.toggle_debug();
             true
         }
         Key::Text(ch) if ch == "b" => {
@@ -3246,11 +6010,268 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     WindowBackdrop::Mica
                 }
             };
+            s.session_dirty = true;
             tx.set_window_backdrop(s.window_backdrop);
             true
         }
         _ => false,
     }
+}
+
+fn fresh_tab_session(album: &str) -> TabSession {
+    let mode = match std::env::var("WEPICS_MODE").as_deref() {
+        Ok("masonry") => "masonry",
+        _ => "justified",
+    };
+    let orientation = match std::env::var("WEPICS_ORIENTATION").as_deref() {
+        Ok("horizontal") => "horizontal",
+        _ => "vertical",
+    };
+    let fit_mode = match std::env::var("WEPICS_FIT").as_deref() {
+        Ok("strict") => "strict",
+        _ => "fill",
+    };
+    let target_size = std::env::var("WEPICS_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .unwrap_or(DEFAULT_TARGET)
+        .clamp(120.0, 420.0);
+    TabSession {
+        album: album.to_string(),
+        album_display: album.to_string(),
+        mode: mode.to_string(),
+        orientation: orientation.to_string(),
+        fit_mode: fit_mode.to_string(),
+        target_size,
+        sort: "-date".to_string(),
+        nested: false,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        breadcrumbs: Vec::new(),
+    }
+}
+
+fn fresh_window_session(key: String, album: &str) -> WindowSession {
+    WindowSession {
+        key,
+        placement: None,
+        active_tab: 0,
+        tabs: vec![fresh_tab_session(album)],
+        backdrop: Some(backdrop_name(initial_backdrop()).to_string()),
+    }
+}
+
+fn normalize_loaded_windows(
+    windows: &mut Vec<WindowSession>,
+    active_window: &mut Option<String>,
+    default_album: &str,
+) {
+    if windows.is_empty() {
+        windows.push(fresh_window_session("main".to_string(), default_album));
+        *active_window = Some("main".to_string());
+        return;
+    }
+    let mut used = HashSet::new();
+    for (index, window) in windows.iter_mut().enumerate() {
+        let mut key = window.key.trim().to_string();
+        if key.is_empty() {
+            key = format!("win-{}", index + 1);
+        }
+        while used.contains(&key) {
+            key = format!("win-{}-{}", index + 1, used.len() + 1);
+        }
+        used.insert(key.clone());
+        window.key = key;
+
+        window.tabs.retain(|tab| !tab.album.trim().is_empty());
+        if window.tabs.is_empty() {
+            window.tabs.push(fresh_tab_session(default_album));
+        }
+        for tab in &mut window.tabs {
+            tab.album = tab.album.trim().to_string();
+            if tab.album_display.trim().is_empty() {
+                tab.album_display = tab.album.clone();
+            }
+            if tab.mode.trim().is_empty() {
+                tab.mode = "justified".to_string();
+            }
+            if tab.orientation.trim().is_empty() {
+                tab.orientation = "vertical".to_string();
+            }
+            if tab.fit_mode.trim().is_empty() {
+                tab.fit_mode = "fill".to_string();
+            }
+            if tab.sort.trim().is_empty() {
+                tab.sort = "-date".to_string();
+            }
+            if !tab.target_size.is_finite() || tab.target_size <= 0.0 {
+                tab.target_size = DEFAULT_TARGET;
+            } else {
+                tab.target_size = tab.target_size.clamp(120.0, 420.0);
+            }
+            tab.scroll_x = if tab.scroll_x.is_finite() {
+                tab.scroll_x.max(0.0)
+            } else {
+                0.0
+            };
+            tab.scroll_y = if tab.scroll_y.is_finite() {
+                tab.scroll_y.max(0.0)
+            } else {
+                0.0
+            };
+        }
+        if window.active_tab >= window.tabs.len() {
+            window.active_tab = 0;
+        }
+        if window
+            .backdrop
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            window.backdrop = Some(backdrop_name(initial_backdrop()).to_string());
+        }
+    }
+    let valid_active = active_window
+        .as_deref()
+        .is_some_and(|key| used.contains(key));
+    if !valid_active {
+        *active_window = Some(windows[0].key.clone());
+    }
+}
+
+fn build_window_app(
+    shared: Arc<AppShared>,
+    window_session: WindowSession,
+    key: &str,
+    position: Option<(i32, i32)>,
+) -> App<AppState> {
+    let backdrop = window_session
+        .backdrop
+        .as_deref()
+        .map(parse_backdrop)
+        .unwrap_or_else(initial_backdrop);
+    let placement = window_session.placement.clone();
+    let initial_tab = window_session
+        .tabs
+        .get(window_session.active_tab)
+        .or_else(|| window_session.tabs.first());
+    let initial_album = initial_tab
+        .map(|tab| {
+            if tab.album_display.trim().is_empty() {
+                tab.album.trim()
+            } else {
+                tab.album_display.trim()
+            }
+        })
+        .filter(|display| !display.is_empty())
+        .unwrap_or_else(|| shared.connection.initial_album.trim());
+    let initial_title = format!("{initial_album} • Wepics");
+    let spec = AppSpec {
+        min_size: Some((720.0, 480.0)),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        setup: Some(|s: &mut AppState, waker: Waker| {
+            s.cache = Some(ImageCache::new(waker));
+        }),
+        ..AppSpec::new(initial_title, (1280.0, 840.0), || unreachable!(), view)
+    };
+    let fps = Arc::new(Mutex::new(FpsMeter::new()));
+    let fps_hook = fps.clone();
+    let mut app = App::new(spec)
+        .titlebar(Titlebar::new(TITLEBAR_H))
+        .transparent(true)
+        .window_backdrop(backdrop)
+        .on_frame_presented(move |_| {
+            if let Ok(mut meter) = fps_hook.lock() {
+                meter.tick();
+            }
+        })
+        .on_placement(on_placement)
+        .on_focus(on_focus)
+        .on_close(on_close)
+        .on_quit(on_quit)
+        .window_key(key.to_string());
+    if let Some(placement) = placement {
+        let placement: rune::WindowPlacement = placement.into();
+        app = app.window_placement(placement);
+    } else if let Some(position) = position {
+        app = app.window_options(
+            WindowOptions::default()
+                .position(position)
+                .transparent(true),
+        );
+    }
+    let state_handle = app.handle();
+    app.init(move || AppState::new(shared, window_session, state_handle, fps))
+}
+
+fn open_window_session(
+    shared: Arc<AppShared>,
+    window_session: WindowSession,
+    position: Option<(i32, i32)>,
+    focus: bool,
+) {
+    let key = window_session.key.clone();
+    shared.sync_window(window_session.clone());
+    let app = build_window_app(shared, window_session, &key, position);
+    let handle = rune::open_window(WindowSpec::from_app(key, app));
+    if focus {
+        handle.focus();
+    }
+}
+
+fn open_tab_window(
+    shared: Arc<AppShared>,
+    tab: TabSession,
+    screen: Option<(i32, i32)>,
+    backdrop: Option<String>,
+) {
+    let key = shared.allocate_window_key();
+    let session = WindowSession {
+        key,
+        placement: None,
+        active_tab: 0,
+        tabs: vec![tab],
+        backdrop,
+    };
+    let position = screen.map(|(x, y)| (x.saturating_sub(120), y.saturating_sub(16)));
+    open_window_session(shared, session, position, true);
+}
+
+fn on_placement(s: &mut AppState, placement: rune::WindowPlacement, tx: &mut Tx) -> bool {
+    s.placement = Some(SavedPlacement::from(placement));
+    s.sync_window_session();
+    s.shared.flush_session(false);
+    tx.wake_after(Duration::from_millis(500));
+    false
+}
+
+fn on_focus(s: &mut AppState, focused: bool, tx: &mut Tx) {
+    if !focused {
+        return;
+    }
+    s.shared.set_active_window(&s.window_key);
+    s.save_active_tab_meta();
+    s.sync_window_session();
+    s.shared.flush_session(false);
+    tx.wake_after(Duration::from_millis(500));
+}
+
+fn on_close(s: &mut AppState, _tx: &mut Tx) {
+    s.save_active_tab();
+    s.sync_window_session();
+    if !rune::quitting() {
+        let snapshot = s.build_window_session();
+        s.shared.close_window(&s.window_key, snapshot);
+    }
+    s.shared.flush_session(true);
+}
+
+fn on_quit(s: &mut AppState, _tx: &mut Tx) {
+    s.save_active_tab();
+    s.sync_window_session();
+    s.shared.flush_session(true);
 }
 
 fn main() {
@@ -3276,6 +6297,7 @@ fn main() {
         album = %cfg.app.album,
         config = %cfg.path.config.display(),
         logs = %cfg.path.logs.display(),
+        session = %cfg.path.session.display(),
         "app starting"
     );
     let connection = AppConnection::from_config(&cfg);
@@ -3297,35 +6319,53 @@ fn main() {
             );
         }
     }
-    let spec = AppSpec {
-        min_size: Some((720.0, 480.0)),
-        poll: Some(poll),
-        on_key: Some(on_key),
-        setup: Some(|s: &mut AppState, waker: Waker| {
-            let cache = ImageCache::new(waker);
-            let icon_bytes: Arc<[u8]> =
-                Arc::from(&include_bytes!("../../site/assets/icon/app64.png")[..]);
-            s.app_icon = Some(cache.load(icon_bytes));
-            s.cache = Some(cache);
-        }),
-        ..AppSpec::new("Wepics App", (1280.0, 840.0), || unreachable!(), view)
-    };
-    let fps = Arc::new(Mutex::new(FpsMeter::new()));
-    let fps_hook = fps.clone();
-    let app = App::new(spec)
-        .titlebar(Titlebar::new(TITLEBAR_H))
-        .transparent(true)
-        .window_backdrop(initial_backdrop())
-        .on_frame_presented(move |_| {
-            if let Ok(mut meter) = fps_hook.lock() {
-                meter.tick();
+    let store = SessionStore::from_path(cfg.path.session.clone());
+    let mut loaded = store.load();
+    let show_debug = loaded.show_debug.unwrap_or_else(|| {
+        std::env::var("WEPICS_DEBUG_OVERLAY").as_deref() != Ok("0")
+    });
+    let mut active_window = loaded.active_window.take();
+    let override_album = config::album_overridden();
+    let mut windows = if override_album {
+        let previous = loaded.windows.first().cloned();
+        let mut primary = fresh_window_session("main".to_string(), &connection.initial_album);
+        if let Some(previous) = previous {
+            primary.placement = previous.placement;
+            if previous.backdrop.is_some() {
+                primary.backdrop = previous.backdrop;
             }
+        }
+        active_window = Some("main".to_string());
+        vec![primary]
+    } else {
+        std::mem::take(&mut loaded.windows)
+    };
+    if !override_album {
+        normalize_loaded_windows(&mut windows, &mut active_window, &connection.initial_album);
+    }
+    let registry_windows = windows.clone();
+    let shared = AppShared::new(
+        connection,
+        store,
+        show_debug,
+        &registry_windows,
+        active_window,
+    );
+    let primary = windows.remove(0);
+    let extras = windows;
+    let primary_key = primary.key.clone();
+    let mut app = build_window_app(shared.clone(), primary, &primary_key, None);
+    if !extras.is_empty() {
+        let shared_ready = shared.clone();
+        let once = Arc::new(AtomicBool::new(false));
+        app = app.on_ready(move |_| {
+            if once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            AppShared::restore_extra_windows(shared_ready.clone(), &extras);
         });
-    let handle = app.handle();
-    let state_handle = handle.clone();
-    let fps_state = fps.clone();
-    app.init(move || AppState::new(connection, state_handle, fps_state.clone()))
-        .run();
+    }
+    app.run();
 }
 
 #[cfg(test)]
@@ -3334,6 +6374,7 @@ mod tests {
 
     fn job(album: &str, key: &str) -> VideoJob {
         VideoJob {
+            tab_id: 1,
             context_album: album.to_string(),
             key: key.to_string(),
             sign_album: album.to_string(),
@@ -3384,5 +6425,123 @@ mod tests {
         assert_eq!(picked.key, "k1");
         queue.sync_visible("a", HashSet::from(["k1".to_string()]));
         assert_eq!(queue.lock().queued.len(), 0);
+    }
+
+    #[test]
+    fn breadcrumbs_include_ancestor_children_and_direct_child_dropdown() {
+        let ancestor = AlbumNode {
+            hash: "root".into(),
+            path_name: "Root".into(),
+            ..AlbumNode::default()
+        };
+        let current = AlbumNode {
+            hash: "child".into(),
+            alias: Some("child-alias".into()),
+            title: Some("Child".into()),
+            path_name: "Child".into(),
+            ancestors: Some(vec![ancestor]),
+            ..AlbumNode::default()
+        };
+        let mut children = HashMap::new();
+        children.insert(
+            "child".to_string(),
+            vec![AlbumNode {
+                hash: "grand".into(),
+                title: Some("Grand".into()),
+                ..AlbumNode::default()
+            }],
+        );
+        let fetched = build_fetched_album(current, &children);
+        assert_eq!(fetched.display, "Child");
+        assert_eq!(fetched.breadcrumbs.len(), 2);
+        assert_eq!(fetched.breadcrumbs[0].label, "Root");
+        assert!(fetched.breadcrumbs[0].has_children);
+        assert_eq!(fetched.breadcrumbs[0].children[0].hash, "child");
+        assert_eq!(fetched.breadcrumbs[1].key(), "child-alias");
+        assert!(fetched.breadcrumbs[1].has_children);
+        assert_eq!(fetched.breadcrumbs[1].children[0].label, "Grand");
+    }
+
+    #[test]
+    fn breadcrumbs_hide_chevron_without_subalbums() {
+        let current = AlbumNode {
+            hash: "leaf".into(),
+            path_name: "Leaf".into(),
+            ..AlbumNode::default()
+        };
+        let fetched = build_fetched_album(current, &HashMap::new());
+        assert_eq!(fetched.breadcrumbs.len(), 1);
+        assert!(!fetched.breadcrumbs[0].has_children);
+        assert!(fetched.breadcrumbs[0].children.is_empty());
+    }
+
+    #[test]
+    fn album_info_deserializes_index_state_and_media_counts() {
+        let node: AlbumNode = serde_json::from_str(
+            r#"{
+                "hash": "album",
+                "alias": "good",
+                "name": "Good",
+                "pathName": "Good",
+                "stats": {
+                    "direct": {"albumsCount": 4},
+                    "nested": {"mediasCount": 4223, "albumsCount": 14}
+                },
+                "indexedAt": "2026-12-29T10:26:41Z",
+                "sync": "running"
+            }"#,
+        )
+        .unwrap();
+        let fetched = build_fetched_album(node, &HashMap::new());
+        assert!(fetched.indexed);
+        assert!(fetched.syncing);
+        assert_eq!(fetched.direct_media, 0);
+        assert_eq!(fetched.nested_media, 4223);
+
+        let fresh: AlbumNode = serde_json::from_str(
+            r#"{"hash":"new","name":"New","pathName":"New","stats":{"nested":{"mediasCount":12}}}"#,
+        )
+        .unwrap();
+        let fetched = build_fetched_album(fresh, &HashMap::new());
+        assert!(!fetched.indexed);
+        assert!(!fetched.syncing);
+        assert_eq!(fetched.direct_media, 0);
+        assert_eq!(fetched.nested_media, 12);
+    }
+
+    #[test]
+    fn loaded_session_windows_are_normalized() {
+        let mut windows = vec![
+            WindowSession {
+                key: "  ".into(),
+                active_tab: 9,
+                tabs: vec![TabSession {
+                    album: "  ".into(),
+                    target_size: -5.0,
+                    scroll_x: -1.0,
+                    ..TabSession::default()
+                }],
+                ..WindowSession::default()
+            },
+            WindowSession {
+                key: "win-1".into(),
+                active_tab: 0,
+                tabs: vec![TabSession {
+                    album: "second".into(),
+                    ..TabSession::default()
+                }],
+                ..WindowSession::default()
+            },
+        ];
+        let mut active = Some("missing".into());
+        normalize_loaded_windows(&mut windows, &mut active, "good");
+        assert_eq!(windows[0].key, "win-1");
+        assert_ne!(windows[1].key, "win-1");
+        assert_eq!(windows[0].tabs[0].album, "good");
+        assert_eq!(windows[0].tabs[0].target_size, DEFAULT_TARGET);
+        assert_eq!(windows[0].tabs[0].scroll_x, 0.0);
+        assert_eq!(windows[0].active_tab, 0);
+        assert_eq!(windows[1].tabs[0].album, "second");
+        assert_eq!(active.as_deref(), Some(windows[0].key.as_str()));
     }
 }

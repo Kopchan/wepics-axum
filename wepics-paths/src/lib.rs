@@ -257,6 +257,34 @@ impl AppPaths {
         }
         sibling_subapp(&self.logs_dir).unwrap_or_else(|| self.logs_dir.clone())
     }
+
+    /// Path of the desktop app session file (`session.json`).
+    ///
+    /// Windows/macOS keep it under the local app data/state root, Linux user
+    /// scope under `$XDG_STATE_HOME/wepics/app`, and portable builds under
+    /// `<root>/data/app`.
+    pub fn app_session_file(&self) -> PathBuf {
+        if self.portable {
+            return self.data_dir.join("app").join("session.json");
+        }
+        match self.host {
+            HostOs::Windows | HostOs::MacOs => {
+                let app_root = sibling_subapp(&self.data_dir).unwrap_or_else(|| self.data_dir.clone());
+                app_root.join("State").join("session.json")
+            }
+            HostOs::Linux => {
+                let app_root = if self.scope == Scope::System {
+                    sibling_subapp(&self.data_dir).unwrap_or_else(|| self.data_dir.clone())
+                } else {
+                    self.app_logs_dir()
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.app_logs_dir())
+                };
+                app_root.join("session.json")
+            }
+        }
+    }
 }
 
 /// Replaces the `server`/`Server` component of a path with `app`/`App`,
@@ -1115,6 +1143,10 @@ mod tests {
             p.app_logs_dir(),
             PathBuf::from(r"C:\Users\alice\AppData\Local\Wepics\App\Logs")
         );
+        assert_eq!(
+            p.app_session_file(),
+            PathBuf::from(r"C:\Users\alice\AppData\Local\Wepics\App\State\session.json")
+        );
         assert!(p.uninstall_registration.unwrap().starts_with("HKCU\\"));
     }
 
@@ -1178,6 +1210,10 @@ mod tests {
             p.app_logs_dir(),
             PathBuf::from("/tmp/state/wepics/app/logs")
         );
+        assert_eq!(
+            p.app_session_file(),
+            PathBuf::from("/tmp/state/wepics/app/session.json")
+        );
     }
 
     #[test]
@@ -1207,6 +1243,10 @@ mod tests {
         assert_eq!(
             p.logs_dir,
             PathBuf::from("/home/alice/.local/state/wepics/server/logs")
+        );
+        assert_eq!(
+            p.app_session_file(),
+            PathBuf::from("/home/alice/.local/state/wepics/app/session.json")
         );
         assert_eq!(
             p.runtime_dir,
@@ -1264,6 +1304,12 @@ mod tests {
             p.runtime_dir,
             PathBuf::from("/var/folders/aa/T/WepicsServer")
         );
+        assert_eq!(
+            p.app_session_file(),
+            PathBuf::from(
+                "/Users/alice/Library/Application Support/Wepics/App/State/session.json"
+            )
+        );
     }
 
     #[test]
@@ -1310,6 +1356,7 @@ mod tests {
             assert!(p.shim_dir.ends_with("shims"));
             assert!(p.cache_dir.ends_with("data/cache"));
             assert!(p.site_override_dir.ends_with("site-override"));
+            assert_eq!(p.app_session_file(), dir.path().join("data/app/session.json"));
         }
     }
 

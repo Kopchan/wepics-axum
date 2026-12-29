@@ -9,7 +9,7 @@
 //! act with local owner privileges. The HTTP API and its auth/ACL rules are
 //! unchanged.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,7 +22,9 @@ use wepics_protocol::{
 
 use crate::auth::Viewer;
 use crate::config::LibraryMode;
-use crate::controllers::v1::types::{AlbumQuery, MediaListQuery};
+use crate::controllers::v1::types::{
+    AlbumItem, AlbumQuery, MediaItem, MediaListQuery,
+};
 use crate::error::AppError;
 use crate::helpers::process::spawn_preview_thread;
 use crate::helpers::thumb::{NO_COVER, parse_spec, render, render_cover};
@@ -202,36 +204,57 @@ async fn dispatch(
             library_mode: info.library_mode.clone(),
             modes: info.modes.clone(),
         }),
-        Method::AlbumGet { hash, params } => serde_json::to_value(
-            crate::controllers::v1::album::get_album_item(
+        Method::AlbumGet { hash, params } => {
+            let mut item = crate::controllers::v1::album::get_album_item(
                 state,
                 &hash,
                 album_query(params),
                 &owner,
             )
-            .await?,
-        ),
-        Method::AlbumChildren { hash, params } => serde_json::to_value(
-            crate::controllers::v1::album::list_children_page(
+            .await?;
+            let mut cache = HashMap::new();
+            apply_full_album_paths(state, &mut item, &mut cache).await;
+            serde_json::to_value(item)
+        }
+        Method::AlbumChildren { hash, params } => {
+            let mut page = crate::controllers::v1::album::list_children_page(
                 state,
                 &hash,
                 album_query(params),
                 &owner,
             )
-            .await?,
-        ),
-        Method::AlbumMedia { hash, params } => serde_json::to_value(
-            crate::controllers::v1::media::list_media_page(
+            .await?;
+            let mut cache = HashMap::new();
+            for item in &mut page.items {
+                Box::pin(apply_full_album_paths(state, item, &mut cache)).await;
+            }
+            serde_json::to_value(page)
+        }
+        Method::AlbumMedia { hash, params } => {
+            let mut page = crate::controllers::v1::media::list_media_page(
                 state,
                 &hash,
                 media_query(params),
                 &owner,
             )
-            .await?,
-        ),
-        Method::MediaGet { album, media } => serde_json::to_value(
-            crate::controllers::v1::media::get_media_item(state, &album, &media, &owner).await?,
-        ),
+            .await?;
+            let mut cache = HashMap::new();
+            apply_full_media_paths(state, &mut page.items, &mut cache).await;
+            serde_json::to_value(page)
+        }
+        Method::MediaGet { album, media } => {
+            let mut item =
+                crate::controllers::v1::media::get_media_item(state, &album, &media, &owner)
+                    .await?;
+            let mut cache = HashMap::new();
+            apply_full_media_paths(
+                state,
+                std::slice::from_mut(&mut item),
+                &mut cache,
+            )
+            .await;
+            serde_json::to_value(item)
+        }
         Method::ThumbPath { album, media, spec } => {
             serde_json::to_value(thumb_path(state, &album, &media, &spec).await?)
         }
@@ -250,6 +273,58 @@ async fn dispatch(
         result: Some(result),
         error: None,
     })
+}
+
+async fn full_album_dir(
+    state: &AppState,
+    album_hash: &str,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(found) = cache.get(album_hash) {
+        return found.clone();
+    }
+    let path = match resolve_album(state, album_hash).await {
+        Ok(album) => state
+            .album_dir(&album)
+            .await
+            .map(|dir| dir.to_string_lossy().into_owned()),
+        Err(_) => None,
+    };
+    cache.insert(album_hash.to_string(), path.clone());
+    path
+}
+
+async fn apply_full_album_paths(
+    state: &AppState,
+    item: &mut AlbumItem,
+    cache: &mut HashMap<String, Option<String>>,
+) {
+    item.path = full_album_dir(state, &item.hash, cache).await;
+    if let Some(ancestors) = &mut item.ancestors {
+        for ancestor in ancestors {
+            Box::pin(apply_full_album_paths(state, ancestor, cache)).await;
+        }
+    }
+    if let Some(children) = &mut item.children {
+        for child in children {
+            Box::pin(apply_full_album_paths(state, child, cache)).await;
+        }
+    }
+    if let Some(media) = &mut item.media {
+        apply_full_media_paths(state, media, cache).await;
+    }
+}
+
+async fn apply_full_media_paths(
+    state: &AppState,
+    items: &mut [MediaItem],
+    cache: &mut HashMap<String, Option<String>>,
+) {
+    for item in items {
+        if let Some(album) = &mut item.album {
+            album.path = full_album_dir(state, &album.hash, cache).await;
+        }
+    }
 }
 
 async fn resolve_local_media(
