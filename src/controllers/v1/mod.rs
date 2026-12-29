@@ -1,12 +1,12 @@
 //! Partial `v1` API: album info, media pages, previews and originals.
 
 mod access;
-mod album;
+pub(crate) mod album;
 mod auth;
 mod file;
 mod filter;
 mod index;
-mod media;
+pub(crate) mod media;
 mod secure;
 mod tags;
 mod thumb;

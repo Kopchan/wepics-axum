@@ -21,7 +21,8 @@ Environment/CLI: `SERVE_MODES=both`, `--serve-modes rest,ipc`.
 ## Endpoint and trust model
 
 - **Windows:** named pipe `\\.\pipe\wepics-server-<http_port>` (default port
-  `33680`), rejecting remote pipe clients.
+  `33680`), with a DACL granting only the current user and SYSTEM, multiple
+  concurrent pipe instances, and remote pipe clients rejected.
 - **Unix:** `<runtime>/wepics-server-<http_port>.sock`, mode `0600`, same-UID
   `SO_PEERCRED` check, stale socket cleanup, removed on clean shutdown.
 
@@ -60,18 +61,29 @@ An unsupported `v` returns `unsupported_version` (400).
 
 - `ping` — version, pid, ports, media/cache/runtime paths, library mode,
   enabled modes.
+- `album_get {hash, params}` — album info with optional child/media previews
+  (`params` mirrors the REST `AlbumQuery` fields; defaults to no layers).
+- `album_children {hash, params}` — paginated direct children.
+- `album_media {hash, params}` — paginated media (`page`, `limit`, `sort`,
+  `type`, `nest`, `tag`, `filter`, `exclude`), nested by default only when
+  `nest` is set, matching REST.
+- `media_get {album, media}` — one media item.
 - `thumb_path {album, media, spec}` — resolves the cached WebP preview; on a
   miss renders it through the thumbnail pipeline and returns the absolute path.
 - `file_path {album, media}` — returns the absolute path of the original file.
-- `transcode_path {album, media, spec}` — returns the cached video preview path
-  when it already exists (generation on miss is the next step).
+- `transcode_path {album, media, spec}` — returns the cached video preview path;
+  on a miss generates the preview through `TranscodeHub` and returns the path.
+
+All methods run with local owner privileges (documents/ACL/roles of REST are
+unchanged for REST clients).
 
 The protocol types and blocking client live in `wepics-protocol`.
 
 ## Desktop app Local mode
 
 Set `WEPICS_LOCAL=1` (or `WEPICS_IPC=<endpoint>`) in the app environment. In
-Local mode thumbnail workers call `thumb_path` over IPC and read the returned
-file directly from disk; on an IPC error they fall back to HTTP
-`/thumb/v1/...`. `WEPICS_HTTP_PORT` selects the pipe/socket port (default
-`33680`). The card debug overlay shows `fs` or `http` as the source.
+Local mode album info and media pages use `album_get`/`album_media` over IPC,
+and thumbnail workers call `thumb_path` and read the returned file directly
+from disk; on an IPC error they fall back to HTTP. `WEPICS_HTTP_PORT` selects
+the pipe/socket port (default `33680`). The card debug overlay shows `fs` or
+`http` as the source. Video previews still use the HTTP transcode URL for now.

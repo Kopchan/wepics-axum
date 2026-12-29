@@ -49,6 +49,17 @@ pub async fn list_media(
     Query(query): Query<MediaListQuery>,
     viewer: Viewer,
 ) -> Result<Json<PaginateRes<MediaItem>>, AppError> {
+    Ok(Json(
+        list_media_page(&state, &album_hash, query, &viewer).await?,
+    ))
+}
+
+pub(crate) async fn list_media_page(
+    state: &AppState,
+    album_hash: &str,
+    query: MediaListQuery,
+    viewer: &Viewer,
+) -> Result<PaginateRes<MediaItem>, AppError> {
     let album = resolve_album(&state, &album_hash).await?;
     if !can_view_album(&state.db, &viewer, album.id).await? {
         return Err(AppError::Forbidden("no access to this album".into()));
@@ -117,7 +128,7 @@ pub async fn list_media(
     )
     .await?;
 
-    Ok(Json(PaginateRes { total, items }))
+    Ok(PaginateRes { total, items })
 }
 
 /// `GET /api/v1/album/{hash}/media/{media}`.
@@ -139,17 +150,28 @@ pub async fn get_media(
     Path((album_hash, media_hash)): Path<(String, String)>,
     viewer: Viewer,
 ) -> Result<Json<MediaItem>, AppError> {
+    Ok(Json(
+        get_media_item(&state, &album_hash, &media_hash, &viewer).await?,
+    ))
+}
+
+pub(crate) async fn get_media_item(
+    state: &AppState,
+    album_hash: &str,
+    media_hash: &str,
+    viewer: &Viewer,
+) -> Result<MediaItem, AppError> {
     let album = resolve_album(&state, &album_hash).await?;
     if !can_view_album(&state.db, &viewer, album.id).await? {
         return Err(AppError::Forbidden("no access to this album".into()));
     }
     let media = resolve_media(&state, &album, &media_hash).await?;
 
-    Ok(Json(MediaItem::new(
+    Ok(MediaItem::new(
         &state,
         &album,
         &media,
         &album_hash,
         link_expiry(),
-    )))
+    ))
 }

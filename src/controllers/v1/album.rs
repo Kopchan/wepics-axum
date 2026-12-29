@@ -274,6 +274,17 @@ pub async fn update_album(
     viewer: Viewer,
     Json(patch): Json<AlbumPatch>,
 ) -> Result<Json<AlbumItem>, AppError> {
+    Ok(Json(
+        update_album_item(&state, &hash, &viewer, patch).await?,
+    ))
+}
+
+pub(crate) async fn update_album_item(
+    state: &AppState,
+    hash: &str,
+    viewer: &Viewer,
+    patch: AlbumPatch,
+) -> Result<AlbumItem, AppError> {
     viewer.require_admin()?;
     let album = resolve_album(&state, &hash).await?;
 
@@ -382,7 +393,7 @@ pub async fn update_album(
     let album = resolve_album(&state, &hash).await?;
     let stats = load_album_stats_map(&state.db, &[album.id]).await?;
     let stats = stats.get(&album.id).copied().unwrap_or_default();
-    Ok(Json(AlbumItem::new(&album, stats)))
+    Ok(AlbumItem::new(&album, stats))
 }
 
 /// GET /api/v1/album/{hash}.
@@ -417,6 +428,15 @@ pub async fn get_album(
     Query(query): Query<AlbumQuery>,
     viewer: Viewer,
 ) -> Result<Json<AlbumItem>, AppError> {
+    Ok(Json(get_album_item(&state, &hash, query, &viewer).await?))
+}
+
+pub(crate) async fn get_album_item(
+    state: &AppState,
+    hash: &str,
+    query: AlbumQuery,
+    viewer: &Viewer,
+) -> Result<AlbumItem, AppError> {
     let album = resolve_album(&state, &hash).await?;
     if !can_view_album(&state.db, &viewer, album.id).await? {
         return Err(AppError::Forbidden("no access to this album".into()));
@@ -495,7 +515,7 @@ pub async fn get_album(
         );
     }
 
-    Ok(Json(item))
+    Ok(item)
 }
 
 /// `GET /api/v1/album/{hash}/childs` - a page of direct children, each with
@@ -530,6 +550,17 @@ pub async fn list_children(
     Query(query): Query<AlbumQuery>,
     viewer: Viewer,
 ) -> Result<Json<PaginateRes<AlbumItem>>, AppError> {
+    Ok(Json(
+        list_children_page(&state, &hash, query, &viewer).await?,
+    ))
+}
+
+pub(crate) async fn list_children_page(
+    state: &AppState,
+    hash: &str,
+    query: AlbumQuery,
+    viewer: &Viewer,
+) -> Result<PaginateRes<AlbumItem>, AppError> {
     let album = resolve_album(&state, &hash).await?;
     if !can_view_album(&state.db, &viewer, album.id).await? {
         return Err(AppError::Forbidden("no access to this album".into()));
@@ -591,7 +622,7 @@ pub async fn list_children(
         .map(|child| tree.build_item(child.id))
         .collect();
 
-    Ok(Json(PaginateRes { total, items }))
+    Ok(PaginateRes { total, items })
 }
 
 fn is_disabled(limit: Limit) -> bool {

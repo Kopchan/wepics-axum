@@ -99,6 +99,8 @@ pub struct Viewer {
     pub user: Option<User>,
     /// The bearer token that authenticated this request, if any.
     pub token: Option<String>,
+    /// Local IPC owner: trusted OS user, admin rights without a database row.
+    pub local_owner: bool,
 }
 
 impl Viewer {
@@ -106,6 +108,22 @@ impl Viewer {
         Self {
             user: None,
             token: None,
+            local_owner: false,
+        }
+    }
+
+    /// Local named-pipe/socket peer running as the same OS user.
+    pub fn local_owner() -> Self {
+        Self {
+            user: Some(User {
+                id: 0,
+                login: "local".to_string(),
+                nickname: "Local".to_string(),
+                role: UserRole::Admin,
+                created_at: Utc::now(),
+            }),
+            token: None,
+            local_owner: true,
         }
     }
 
@@ -124,7 +142,11 @@ impl Viewer {
     }
 
     pub fn user_id(&self) -> Option<i64> {
-        self.user.as_ref().map(|user| user.id)
+        if self.local_owner {
+            None
+        } else {
+            self.user.as_ref().map(|user| user.id)
+        }
     }
 
     pub fn is_admin(&self) -> bool {
@@ -158,6 +180,7 @@ impl FromRequestParts<AppState> for Viewer {
             Some(user) => Ok(Self {
                 user: Some(user),
                 token: Some(token.to_string()),
+                local_owner: false,
             }),
             None => Err(AppError::Unauthorized(
                 "invalid or expired token".to_string(),

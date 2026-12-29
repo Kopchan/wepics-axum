@@ -62,11 +62,66 @@ impl Request {
     }
 }
 
+/// Query parameters for `album.get` and `album.children` (mirrors REST).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlbumParams {
+    pub msort: Option<String>,
+    pub asort: Option<String>,
+    pub mlimit: Option<String>,
+    pub alimit: Option<String>,
+    pub mnest: Option<String>,
+    pub mtype: Option<String>,
+    pub mtag: Option<String>,
+    pub mrating: Option<String>,
+    pub mfilter: Option<String>,
+    pub mexclude: Option<String>,
+    pub ancests: Option<String>,
+    pub page: Option<u32>,
+    pub limit: Option<String>,
+}
+
+/// Query parameters for `album.media` (mirrors REST).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaParams {
+    pub page: Option<u32>,
+    pub limit: Option<String>,
+    pub sort: Option<String>,
+    #[serde(rename = "type")]
+    pub media_type: Option<String>,
+    pub nest: Option<String>,
+    pub tag: Option<String>,
+    pub rating: Option<String>,
+    pub filter: Option<String>,
+    pub exclude: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum Method {
     /// Health/status information for local discovery and diagnostics.
     Ping,
+    /// Album info with optional child/media preview layers.
+    AlbumGet {
+        hash: String,
+        #[serde(default)]
+        params: AlbumParams,
+    },
+    /// Paginated direct children of an album.
+    AlbumChildren {
+        hash: String,
+        #[serde(default)]
+        params: AlbumParams,
+    },
+    /// Paginated media of an album, optionally nested.
+    AlbumMedia {
+        hash: String,
+        #[serde(default)]
+        params: MediaParams,
+    },
+    /// Single media item of an album.
+    MediaGet { album: String, media: String },
     /// Resolve (and generate on a miss) a thumbnail file on disk.
     ThumbPath {
         album: String,
@@ -242,6 +297,27 @@ pub fn call(endpoint: &str, request: &Request) -> Result<Response, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn album_and_media_params_round_trip() {
+        let request = Request::new(
+            9,
+            Method::AlbumMedia {
+                hash: "good".into(),
+                params: MediaParams {
+                    page: Some(2),
+                    limit: Some("100".into()),
+                    sort: Some("-date".into()),
+                    nest: Some("1".into()),
+                    ..MediaParams::default()
+                },
+            },
+        );
+        let line = serde_json::to_string(&request).unwrap();
+        assert!(line.contains("\"method\":\"album_media\""));
+        let decoded: Request = serde_json::from_str(&line).unwrap();
+        assert!(matches!(decoded.request, Method::AlbumMedia { .. }));
+    }
 
     #[test]
     fn request_and_response_round_trip() {

@@ -1318,8 +1318,28 @@ fn spawn_workers(http: HttpConfig, handle: AppHandle<AppState>) -> crossbeam_cha
             while let Ok(job) = rx.recv() {
                 match job {
                     Job::AlbumInfo { album } => {
-                        let url = format!("{}/api/v1/album/{}", http.base, album);
-                        if let Ok(meta) = fetch_album_meta(&agent, &url) {
+                        let fetched = ipc_endpoint.as_deref().and_then(|endpoint| {
+                            let request = wepics_protocol::Request::new(
+                                1,
+                                wepics_protocol::Method::AlbumGet {
+                                    hash: album.clone(),
+                                    params: wepics_protocol::AlbumParams::default(),
+                                },
+                            );
+                            wepics_protocol::call(endpoint, &request)
+                                .and_then(|response| {
+                                    response
+                                        .into_result::<serde_json::Value>()
+                                        .map_err(|err| err.message)
+                                })
+                                .ok()
+                                .and_then(|value| serde_json::from_value::<AlbumMeta>(value).ok())
+                        });
+                        let meta = fetched.or_else(|| {
+                            let url = format!("{}/api/v1/album/{}", http.base, album);
+                            fetch_album_meta(&agent, &url).ok()
+                        });
+                        if let Some(meta) = meta {
                             handle.update(move |s: &mut AppState, tx: &mut Tx| {
                                 if s.apply_album_info(&album, meta) {
                                     tx.set_title(format!("{} • Wepics Local", s.album_display));
@@ -1337,7 +1357,36 @@ fn spawn_workers(http: HttpConfig, handle: AppHandle<AppState>) -> crossbeam_cha
                             url.push_str("&sort=");
                             url.push_str(sort);
                         }
-                        match fetch_page(&agent, &url) {
+                        let fetched = ipc_endpoint
+                            .as_deref()
+                            .and_then(|endpoint| {
+                                let request = wepics_protocol::Request::new(
+                                    1,
+                                    wepics_protocol::Method::AlbumMedia {
+                                        hash: album.clone(),
+                                        params: wepics_protocol::MediaParams {
+                                            page: Some(page),
+                                            limit: Some(PAGE_LIMIT.to_string()),
+                                            sort: (!sort.is_empty()).then(|| sort.to_string()),
+                                            nest: Some("1".to_string()),
+                                            ..wepics_protocol::MediaParams::default()
+                                        },
+                                    },
+                                );
+                                wepics_protocol::call(endpoint, &request)
+                                    .and_then(|response| {
+                                        response
+                                            .into_result::<serde_json::Value>()
+                                            .map_err(|err| err.message)
+                                    })
+                                    .ok()
+                                    .and_then(|value| {
+                                        serde_json::from_value::<MediaPage>(value).ok()
+                                    })
+                            })
+                            .map(Ok)
+                            .unwrap_or_else(|| fetch_page(&agent, &url));
+                        match fetched {
                             Ok(resp) => {
                                 let album = album.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
