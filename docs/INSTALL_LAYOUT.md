@@ -48,7 +48,8 @@ resolution model used by the launcher and the server.
     Server\Configs\
         launcher.toml
         server.toml
-    App\{...}
+    App\Configs\
+        app.toml                       desktop app configuration
 
 %LOCALAPPDATA%\Wepics\                 local data/state
     Server\
@@ -64,7 +65,7 @@ resolution model used by the launcher and the server.
         Cache\{Thumbs,Transc,Frames,Site}\
         Logs\
         Run\                           pid files; named pipe in the future
-    App\{...}
+    App\Logs\                          wepics-app.<date>.log
 
 %APPDATA%\Microsoft\Windows\Start Menu\Programs\Wepics\
     Wepics Server.lnk -> %LOCALAPPDATA%\Programs\Wepics\Server\wepics-launcher.exe
@@ -115,7 +116,7 @@ Windows notes:
 ~/.config/wepics/                      $XDG_CONFIG_HOME/wepics
     server/launcher.toml
     server/server.toml
-    app/{...}
+    app/app.toml
 
 ~/.local/share/wepics/                 $XDG_DATA_HOME/wepics
     server/
@@ -135,7 +136,7 @@ Windows notes:
 
 ~/.local/state/wepics/                 $XDG_STATE_HOME/wepics
     server/logs/
-    app/logs/
+    app/logs/wepics-app.<date>.log
 
 $XDG_RUNTIME_DIR/wepics/               /run/user/<uid>/wepics
     server/{server.sock,*.pid}

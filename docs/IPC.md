@@ -81,9 +81,18 @@ The protocol types and blocking client live in `wepics-protocol`.
 
 ## Desktop app Local mode
 
-Set `WEPICS_LOCAL=1` (or `WEPICS_IPC=<endpoint>`) in the app environment. In
-Local mode album info and media pages use `album_get`/`album_media` over IPC,
-and thumbnail workers call `thumb_path` and read the returned file directly
-from disk; on an IPC error they fall back to HTTP. `WEPICS_HTTP_PORT` selects
-the pipe/socket port (default `33680`). The card debug overlay shows `fs` or
-`http` as the source. Video previews still use the HTTP transcode URL for now.
+The app defaults to `app.mode = "local"` in `app.toml` (config and log paths
+follow `docs/APP.md`). In Local mode everything uses IPC:
+
+- album info and media pages: `album_get` / `album_media`;
+- thumbnails: `thumb_path`, then reading the returned WebP file from disk;
+- videos: `transcode_path` (generated on a cache miss), then
+  `Player::file(path)` from the returned MP4 file.
+
+Local mode has **no HTTP fallback**: if an IPC call fails, the request fails
+and is logged. `WEPICS_LOCAL=1`, `WEPICS_IPC=<endpoint>` and
+`WEPICS_HTTP_PORT=<port>` remain supported as environment overrides; the
+equivalent config keys are `app.mode`, `server.endpoint` and
+`server.http_port`. The card debug overlay shows `fs` as the preview source in
+Local mode. Set `app.mode = "remote"` (`APP_MODE=remote`, or the legacy
+`WEPICS_LOCAL=0`) to use the REST/HTTPS backend.

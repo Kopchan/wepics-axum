@@ -29,6 +29,7 @@ pub const SITE_OVERRIDE_DIR: &str = "site-override";
 pub const CONFIG_DIR: &str = "config";
 pub const LAUNCHER_CONFIG_FILE: &str = "launcher.toml";
 pub const SERVER_CONFIG_FILE: &str = "server.toml";
+pub const APP_CONFIG_FILE: &str = "app.toml";
 pub const LEGACY_SERVER_CONFIG_FILE: &str = "config.toml";
 
 /// Host operating system conventions. Kept explicit so tests can exercise all
@@ -228,6 +229,61 @@ impl AppPaths {
     pub fn app_dir(&self) -> PathBuf {
         join(self.host, &self.install_root, &[APP_SUBAPP])
     }
+
+    /// Directory holding the desktop app's roaming configuration.
+    ///
+    /// Installed layouts keep `Wepics/App` beside `Wepics/Server`; portable
+    /// layouts share `<root>/data/config` with the server config.
+    pub fn app_config_dir(&self) -> PathBuf {
+        if self.portable {
+            return self.config_dir.clone();
+        }
+        sibling_subapp(&self.config_dir).unwrap_or_else(|| self.config_dir.clone())
+    }
+
+    /// Path of the desktop app configuration file (`app.toml`).
+    pub fn app_config(&self) -> PathBuf {
+        self.app_config_dir().join(APP_CONFIG_FILE)
+    }
+
+    /// Directory holding the desktop app's log files.
+    ///
+    /// Installed layouts use `LocalAppData/Wepics/App/Logs` (or the platform
+    /// equivalent), beside the server logs; portable layouts share
+    /// `<root>/data/logs`.
+    pub fn app_logs_dir(&self) -> PathBuf {
+        if self.portable {
+            return self.logs_dir.clone();
+        }
+        sibling_subapp(&self.logs_dir).unwrap_or_else(|| self.logs_dir.clone())
+    }
+}
+
+/// Replaces the `server`/`Server` component of a path with `app`/`App`,
+/// keeping the same case convention.
+fn sibling_subapp(path: &Path) -> Option<PathBuf> {
+    let components: Vec<_> = path.components().collect();
+    let index = components.iter().rposition(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|part| part.eq_ignore_ascii_case(SERVER_NAME))
+    })?;
+    let original = components[index].as_os_str().to_str()?;
+    let replacement = if original == original.to_ascii_lowercase() {
+        APP_SUBAPP.to_ascii_lowercase()
+    } else {
+        APP_SUBAPP.to_string()
+    };
+    let mut result = PathBuf::new();
+    for (position, component) in components.iter().enumerate() {
+        if position == index {
+            result.push(&replacement);
+        } else {
+            result.push(component.as_os_str());
+        }
+    }
+    Some(result)
 }
 
 /// Computes the installed layout without touching the filesystem.
@@ -1051,6 +1107,14 @@ mod tests {
             p.shim_dir,
             PathBuf::from(r"C:\Users\alice\AppData\Local\Programs\Wepics\Shims")
         );
+        assert_eq!(
+            p.app_config(),
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming\Wepics\App\Configs\app.toml")
+        );
+        assert_eq!(
+            p.app_logs_dir(),
+            PathBuf::from(r"C:\Users\alice\AppData\Local\Wepics\App\Logs")
+        );
         assert!(p.uninstall_registration.unwrap().starts_with("HKCU\\"));
     }
 
@@ -1106,6 +1170,14 @@ mod tests {
         assert_eq!(p.logs_dir, PathBuf::from("/tmp/state/wepics/server/logs"));
         assert_eq!(p.runtime_dir, PathBuf::from("/run/user/1000/wepics/server"));
         assert_eq!(p.shim_dir, PathBuf::from("/tmp/bin"));
+        assert_eq!(
+            p.app_config(),
+            PathBuf::from("/tmp/cfg/wepics/app/app.toml")
+        );
+        assert_eq!(
+            p.app_logs_dir(),
+            PathBuf::from("/tmp/state/wepics/app/logs")
+        );
     }
 
     #[test]

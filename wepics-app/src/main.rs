@@ -1,11 +1,15 @@
-//! Wepics media wall spike on Rune.
+//! Wepics desktop app on Rune.
 //!
-//! Connects to the real Wepics server over REST, loads the nested media of the root
-//! album, lays it out as a justified wall or shortest-column masonry strips, and
-//! virtualizes rows with Rune's `virtual_rows`.
+//! Local mode talks to the local Wepics server exclusively over IPC and reads
+//! previews/files directly from disk; remote mode uses the REST/HTTPS API.
+//! The media wall is laid out as a justified wall or shortest-column masonry.
+
+mod config;
+mod logging;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,59 +83,75 @@ struct MediaPage {
     items: Vec<MediaItem>,
 }
 
-#[derive(Clone)]
-struct HttpConfig {
-    base: String,
-    video_base: String,
-    initial_album: String,
-    ipc_endpoint: Option<String>,
+#[derive(Clone, Debug)]
+enum Backend {
+    /// Local server over named pipe / Unix socket only; no HTTP requests.
+    Local { endpoint: String },
+    /// Remote server over REST/HTTPS.
+    Remote {
+        base: String,
+        video_base: String,
+        insecure: bool,
+    },
 }
 
-impl HttpConfig {
-    fn from_env() -> Self {
-        let base =
-            std::env::var("WEPICS_URL").unwrap_or_else(|_| "https://localhost:33643".to_string());
-        let base = base.trim_end_matches('/').to_string();
-        let video_base = std::env::var("WEPICS_VIDEO_URL")
-            .unwrap_or_else(|_| base.clone())
-            .trim_end_matches('/')
-            .to_string();
-        let initial_album = std::env::var("WEPICS_ALBUM").unwrap_or_else(|_| "good".to_string());
-        let local_mode = matches!(
-            std::env::var("WEPICS_LOCAL").as_deref(),
-            Ok("1") | Ok("true") | Ok("yes") | Ok("on")
-        );
-        let ipc_endpoint = std::env::var(wepics_protocol::ENDPOINT_ENV)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                if !local_mode {
-                    return None;
-                }
-                let port = std::env::var("WEPICS_HTTP_PORT")
-                    .ok()
-                    .and_then(|value| value.parse::<u16>().ok())
-                    .unwrap_or(wepics_protocol::DEFAULT_HTTP_PORT);
-                let runtime = std::env::current_exe().ok().map(|exe| {
-                    wepics_paths::resolve_paths(&exe, &wepics_paths::Env::current()).runtime_dir
+impl Backend {
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Local { .. } => "Wepics Local",
+            Self::Remote { .. } => "Wepics Remote",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppConnection {
+    backend: Backend,
+    initial_album: String,
+}
+
+impl AppConnection {
+    fn from_config(cfg: &config::AppConfig) -> Self {
+        let backend = match cfg.app.mode {
+            config::AppMode::Local => {
+                let endpoint = cfg.server.endpoint.clone().unwrap_or_else(|| {
+                    wepics_protocol::endpoint_for_port(
+                        cfg.server.http_port,
+                        Some(&cfg.path.runtime),
+                    )
                 });
-                Some(wepics_protocol::endpoint_for_port(port, runtime.as_deref()))
-            });
+                Backend::Local { endpoint }
+            }
+            config::AppMode::Remote => Backend::Remote {
+                base: cfg.server.url.clone(),
+                video_base: cfg.server.video_url.clone(),
+                insecure: cfg.server.insecure,
+            },
+        };
         Self {
-            base,
-            video_base,
-            initial_album: initial_album.trim_matches('/').to_string(),
-            ipc_endpoint,
+            backend,
+            initial_album: cfg.app.album.clone(),
         }
     }
 
-    fn insecure(&self) -> bool {
-        matches!(
-            std::env::var("WEPICS_INSECURE").as_deref(),
-            Ok("1") | Ok("true") | Ok("yes")
-        )
+    fn mode_label(&self) -> &'static str {
+        self.backend.label()
     }
+}
+
+fn ipc_call<T>(endpoint: &str, method: wepics_protocol::Method) -> Result<T, String>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let request = wepics_protocol::Request::new(0, method);
+    let response = wepics_protocol::call(endpoint, &request)?;
+    response
+        .into_result::<T>()
+        .map_err(|err| format!("{} ({}): {}", err.code, err.status, err.message))
 }
 
 const SORT_OPTIONS: &[(&str, &str)] = &[
@@ -170,6 +190,15 @@ enum Job {
         media_hash: String,
         spec: String,
     },
+}
+
+#[derive(Debug)]
+struct VideoJob {
+    context_album: String,
+    key: String,
+    sign_album: String,
+    media_hash: String,
+    spec: String,
 }
 
 #[derive(Clone, Debug)]
@@ -739,8 +768,11 @@ fn initial_backdrop() -> WindowBackdrop {
 }
 
 struct AppState {
-    http: HttpConfig,
+    http: AppConnection,
     job_tx: Option<crossbeam_channel::Sender<Job>>,
+    video_tx: Option<crossbeam_channel::Sender<VideoJob>>,
+    video_inflight: HashSet<String>,
+    video_ready: HashMap<String, String>,
     mode: LayoutMode,
     orientation: Orientation,
     fit_mode: FitMode,
@@ -792,8 +824,9 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(http: HttpConfig, handle: AppHandle<AppState>, fps: Arc<Mutex<FpsMeter>>) -> Self {
-        let tx = spawn_workers(http.clone(), handle);
+    fn new(http: AppConnection, handle: AppHandle<AppState>, fps: Arc<Mutex<FpsMeter>>) -> Self {
+        let tx = spawn_workers(http.clone(), handle.clone());
+        let video_tx = spawn_video_worker(http.clone(), handle);
         let mode = match std::env::var("WEPICS_MODE").as_deref() {
             Ok("masonry") => LayoutMode::Masonry,
             _ => LayoutMode::Justified,
@@ -810,6 +843,9 @@ impl AppState {
         Self {
             http,
             job_tx: Some(tx),
+            video_tx: Some(video_tx),
+            video_inflight: HashSet::new(),
+            video_ready: HashMap::new(),
             mode,
             orientation,
             fit_mode,
@@ -919,6 +955,8 @@ impl AppState {
         self.failed_images.clear();
         self.videos.clear();
         self.video_failed.clear();
+        self.video_inflight.clear();
+        self.video_ready.clear();
         self.thumb_stats.clear();
         self.ready_count = 0;
         self.layout = Layout::empty();
@@ -934,7 +972,11 @@ impl AppState {
         self.titlebar_scrolled = false;
         self.sort_open = false;
         self.album_display = self.album.clone();
-        tx.set_title(format!("{} • Wepics Local", self.album_display));
+        tx.set_title(format!(
+            "{} • {}",
+            self.album_display,
+            self.http.mode_label()
+        ));
         tx.scroll_to("scroll", 0.0, 0.0);
         tx.instant();
         if let Some(tx_jobs) = &self.job_tx {
@@ -973,6 +1015,7 @@ impl AppState {
         }
         self.album = album;
         self.status = format!("Loading album `{}`…", self.album);
+        tracing::info!(target: "core", album = %self.album, "album selected");
         self.reset_media(tx);
     }
 
@@ -988,6 +1031,7 @@ impl AppState {
         self.sort_idx = idx;
         self.sort_open = false;
         self.status = format!("Sort: {}", SORT_OPTIONS[idx].0);
+        tracing::info!(target: "core", sort = SORT_OPTIONS[idx].1, "sort changed");
         self.reset_media(tx);
     }
 
@@ -1150,19 +1194,29 @@ impl AppState {
     }
 
     fn thumb_url(&self, item: &MediaItem, spec: &str) -> String {
-        let album = self.sign_album(item);
-        format!(
-            "{}/thumb/v1/{}/{}/{}?sign={}&exp={}",
-            self.http.base, album, item.hash, spec, item.sign, item.exp
-        )
+        match &self.http.backend {
+            Backend::Remote { base, .. } => {
+                let album = self.sign_album(item);
+                format!(
+                    "{}/thumb/v1/{}/{}/{}?sign={}&exp={}",
+                    base, album, item.hash, spec, item.sign, item.exp
+                )
+            }
+            Backend::Local { .. } => String::new(),
+        }
     }
 
     fn video_url(&self, item: &MediaItem) -> String {
-        let album = self.sign_album(item);
-        format!(
-            "{}/transc/v1/{}/{}/w480?sign={}&exp={}",
-            self.http.video_base, album, item.hash, item.sign, item.exp
-        )
+        match &self.http.backend {
+            Backend::Remote { video_base, .. } => {
+                let album = self.sign_album(item);
+                format!(
+                    "{}/transc/v1/{}/{}/w480?sign={}&exp={}",
+                    video_base, album, item.hash, item.sign, item.exp
+                )
+            }
+            Backend::Local { .. } => String::new(),
+        }
     }
 
     fn request_thumb(&mut self, idx: usize, spec: &str) {
@@ -1268,13 +1322,44 @@ impl AppState {
             if self.videos.contains_key(&key) || self.video_failed.contains(&key) {
                 continue;
             }
-            let url = self.video_url(&item);
-            eprintln!("[video] start {key} {url}");
-            let player = Player::request(url).video_only();
-            player.set_looping(true);
-            player.play();
-            self.videos.insert(key, player);
-            changed = true;
+            if self.http.backend.is_local() {
+                if let Some(path) = self.video_ready.remove(&key) {
+                    tracing::info!(target: "transcode", %key, %path, "video start (file)");
+                    let player = Player::video_only(rune::MediaSource::File(PathBuf::from(&path)));
+                    player.set_looping(true);
+                    player.play();
+                    self.videos.insert(key, player);
+                    changed = true;
+                } else if !self.video_inflight.contains(&key) {
+                    self.video_inflight.insert(key.clone());
+                    let sign_album = self.sign_album(&item);
+                    tracing::info!(
+                        target: "transcode",
+                        %key,
+                        album = %sign_album,
+                        media = %item.hash,
+                        "video transcode requested"
+                    );
+                    if let Some(tx) = &self.video_tx {
+                        let _ = tx.send(VideoJob {
+                            context_album: self.album.clone(),
+                            key: key.clone(),
+                            sign_album,
+                            media_hash: item.hash.clone(),
+                            spec: "w480".to_string(),
+                        });
+                    }
+                    changed = true;
+                }
+            } else {
+                let url = self.video_url(&item);
+                tracing::info!(target: "transcode", %key, %url, "video start (http)");
+                let player = Player::request(url).video_only();
+                player.set_looping(true);
+                player.play();
+                self.videos.insert(key, player);
+                changed = true;
+            }
         }
         let stale: Vec<String> = self
             .videos
@@ -1284,9 +1369,11 @@ impl AppState {
             .collect();
         for key in stale {
             if let Some(player) = self.videos.remove(&key) {
+                tracing::debug!(target: "transcode", %key, "video stopped");
                 player.pause();
                 changed = true;
             }
+            self.video_ready.remove(&key);
         }
         let failed: Vec<String> = self
             .videos
@@ -1296,7 +1383,7 @@ impl AppState {
             .collect();
         for key in failed {
             if let Some(player) = self.videos.remove(&key) {
-                eprintln!("[video] failed {key}: {:?}", player.state());
+                tracing::error!(target: "transcode", %key, state = ?player.state(), "video playback failed");
                 player.pause();
                 changed = true;
             }
@@ -1306,88 +1393,132 @@ impl AppState {
     }
 }
 
-fn spawn_workers(http: HttpConfig, handle: AppHandle<AppState>) -> crossbeam_channel::Sender<Job> {
+fn spawn_workers(
+    connection: AppConnection,
+    handle: AppHandle<AppState>,
+) -> crossbeam_channel::Sender<Job> {
     let (tx, rx) = crossbeam_channel::unbounded::<Job>();
     for _ in 0..WORKERS {
         let rx = rx.clone();
-        let http = http.clone();
+        let backend = connection.backend.clone();
         let handle = handle.clone();
         std::thread::spawn(move || {
-            let agent = build_agent(http.insecure());
-            let ipc_endpoint = http.ipc_endpoint.clone();
+            let agent = match &backend {
+                Backend::Remote { insecure, .. } => Some(build_agent(*insecure)),
+                Backend::Local { .. } => None,
+            };
             while let Ok(job) = rx.recv() {
                 match job {
                     Job::AlbumInfo { album } => {
-                        let fetched = ipc_endpoint.as_deref().and_then(|endpoint| {
-                            let request = wepics_protocol::Request::new(
-                                1,
+                        let fetched = match &backend {
+                            Backend::Local { endpoint } => ipc_call::<AlbumMeta>(
+                                endpoint,
                                 wepics_protocol::Method::AlbumGet {
                                     hash: album.clone(),
                                     params: wepics_protocol::AlbumParams::default(),
                                 },
-                            );
-                            wepics_protocol::call(endpoint, &request)
-                                .and_then(|response| {
-                                    response
-                                        .into_result::<serde_json::Value>()
-                                        .map_err(|err| err.message)
-                                })
-                                .ok()
-                                .and_then(|value| serde_json::from_value::<AlbumMeta>(value).ok())
-                        });
-                        let meta = fetched.or_else(|| {
-                            let url = format!("{}/api/v1/album/{}", http.base, album);
-                            fetch_album_meta(&agent, &url).ok()
-                        });
-                        if let Some(meta) = meta {
-                            handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                if s.apply_album_info(&album, meta) {
-                                    tx.set_title(format!("{} • Wepics Local", s.album_display));
-                                    tx.instant();
+                            ),
+                            Backend::Remote { base, .. } => {
+                                let url = format!("{base}/api/v1/album/{album}");
+                                fetch_album_meta(agent.as_ref().expect("remote HTTP agent"), &url)
+                            }
+                        };
+                        match fetched {
+                            Ok(meta) => {
+                                if backend.is_local() {
+                                    tracing::debug!(
+                                        target: "ipc",
+                                        album = %album,
+                                        title = ?meta.title,
+                                        name = ?meta.name,
+                                        "album info loaded"
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        target: "http",
+                                        album = %album,
+                                        title = ?meta.title,
+                                        name = ?meta.name,
+                                        "album info loaded"
+                                    );
                                 }
-                            });
+                                handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    if s.apply_album_info(&album, meta) {
+                                        tx.set_title(format!(
+                                            "{} • {}",
+                                            s.album_display,
+                                            s.http.mode_label()
+                                        ));
+                                        tx.instant();
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                if backend.is_local() {
+                                    tracing::error!(
+                                        target: "ipc",
+                                        album = %album,
+                                        error = %err,
+                                        "album info failed"
+                                    );
+                                } else {
+                                    tracing::error!(
+                                        target: "http",
+                                        album = %album,
+                                        error = %err,
+                                        "album info failed"
+                                    );
+                                }
+                            }
                         }
                     }
                     Job::Page { album, page, sort } => {
-                        let mut url = format!(
-                            "{}/api/v1/album/{}/media?nest=1&page={}&limit={}",
-                            http.base, album, page, PAGE_LIMIT
-                        );
-                        if !sort.is_empty() {
-                            url.push_str("&sort=");
-                            url.push_str(sort);
-                        }
-                        let fetched = ipc_endpoint
-                            .as_deref()
-                            .and_then(|endpoint| {
-                                let request = wepics_protocol::Request::new(
-                                    1,
-                                    wepics_protocol::Method::AlbumMedia {
-                                        hash: album.clone(),
-                                        params: wepics_protocol::MediaParams {
-                                            page: Some(page),
-                                            limit: Some(PAGE_LIMIT.to_string()),
-                                            sort: (!sort.is_empty()).then(|| sort.to_string()),
-                                            nest: Some("1".to_string()),
-                                            ..wepics_protocol::MediaParams::default()
-                                        },
+                        let fetched = match &backend {
+                            Backend::Local { endpoint } => ipc_call::<MediaPage>(
+                                endpoint,
+                                wepics_protocol::Method::AlbumMedia {
+                                    hash: album.clone(),
+                                    params: wepics_protocol::MediaParams {
+                                        page: Some(page),
+                                        limit: Some(PAGE_LIMIT.to_string()),
+                                        sort: (!sort.is_empty()).then(|| sort.to_string()),
+                                        nest: Some("1".to_string()),
+                                        ..wepics_protocol::MediaParams::default()
                                     },
+                                },
+                            ),
+                            Backend::Remote { base, .. } => {
+                                let mut url = format!(
+                                    "{base}/api/v1/album/{album}/media?nest=1&page={page}&limit={PAGE_LIMIT}"
                                 );
-                                wepics_protocol::call(endpoint, &request)
-                                    .and_then(|response| {
-                                        response
-                                            .into_result::<serde_json::Value>()
-                                            .map_err(|err| err.message)
-                                    })
-                                    .ok()
-                                    .and_then(|value| {
-                                        serde_json::from_value::<MediaPage>(value).ok()
-                                    })
-                            })
-                            .map(Ok)
-                            .unwrap_or_else(|| fetch_page(&agent, &url));
+                                if !sort.is_empty() {
+                                    url.push_str("&sort=");
+                                    url.push_str(sort);
+                                }
+                                fetch_page(agent.as_ref().expect("remote HTTP agent"), &url)
+                            }
+                        };
                         match fetched {
                             Ok(resp) => {
+                                if backend.is_local() {
+                                    tracing::info!(
+                                        target: "ipc",
+                                        album = %album,
+                                        page,
+                                        total = resp.total,
+                                        items = resp.items.len(),
+                                        "media page loaded"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        target: "http",
+                                        album = %album,
+                                        page,
+                                        total = resp.total,
+                                        items = resp.items.len(),
+                                        "media page loaded"
+                                    );
+                                }
                                 let album = album.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
                                     s.apply_page(&album, sort, page, resp);
@@ -1395,7 +1526,23 @@ fn spawn_workers(http: HttpConfig, handle: AppHandle<AppState>) -> crossbeam_cha
                                 });
                             }
                             Err(err) => {
-                                eprintln!("[page] album={album} page={page} failed: {err}");
+                                if backend.is_local() {
+                                    tracing::error!(
+                                        target: "ipc",
+                                        album = %album,
+                                        page,
+                                        error = %err,
+                                        "media page failed"
+                                    );
+                                } else {
+                                    tracing::error!(
+                                        target: "http",
+                                        album = %album,
+                                        page,
+                                        error = %err,
+                                        "media page failed"
+                                    );
+                                }
                                 let msg = err.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
                                     s.set_failed_page(&album, sort, page, &msg);
@@ -1413,39 +1560,40 @@ fn spawn_workers(http: HttpConfig, handle: AppHandle<AppState>) -> crossbeam_cha
                         media_hash,
                         spec,
                     } => {
-                        let mut via = "http";
-                        let fetched = if let Some(endpoint) = ipc_endpoint.as_deref() {
-                            let request = wepics_protocol::Request::new(
-                                0,
-                                wepics_protocol::Method::ThumbPath {
-                                    album: sign_album,
-                                    media: media_hash,
-                                    spec,
-                                },
-                            );
-                            let local = wepics_protocol::call(endpoint, &request)
-                                .and_then(|response| {
-                                    response
-                                        .into_result::<wepics_protocol::ThumbPathInfo>()
-                                        .map_err(|err| err.message)
+                        let via = if backend.is_local() { "fs" } else { "http" };
+                        let fetched = match &backend {
+                            Backend::Local { endpoint } => {
+                                ipc_call::<wepics_protocol::ThumbPathInfo>(
+                                    endpoint,
+                                    wepics_protocol::Method::ThumbPath {
+                                        album: sign_album,
+                                        media: media_hash,
+                                        spec,
+                                    },
+                                )
+                                .and_then(|info| {
+                                    std::fs::read(&info.path).map_err(|err| {
+                                        format!("read thumbnail `{}`: {err}", info.path)
+                                    })
                                 })
-                                .ok()
-                                .and_then(|info| std::fs::read(info.path).ok());
-                            if let Some(bytes) = local {
-                                via = "fs";
-                                Ok(bytes)
-                            } else {
-                                fetch_bytes(&agent, &url)
                             }
-                        } else {
-                            fetch_bytes(&agent, &url)
+                            Backend::Remote { .. } => {
+                                fetch_bytes(agent.as_ref().expect("remote HTTP agent"), &url)
+                            }
                         };
                         match fetched {
                             Ok(bytes) => {
                                 let fetch_ms =
                                     sent_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
                                 let bytes_len = bytes.len() as u64;
-                                let via = via;
+                                tracing::debug!(
+                                    target: "thumbnail",
+                                    key = %key,
+                                    via,
+                                    bytes = bytes_len,
+                                    ms = fetch_ms,
+                                    "thumbnail ready"
+                                );
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
                                     if s.album != album {
                                         return;
@@ -1465,12 +1613,18 @@ fn spawn_workers(http: HttpConfig, handle: AppHandle<AppState>) -> crossbeam_cha
                                 });
                             }
                             Err(err) => {
-                                eprintln!("[thumb] failed {key}: {err}");
-                                let msg = err.to_string();
+                                tracing::error!(
+                                    target: "thumbnail",
+                                    key = %key,
+                                    via,
+                                    error = %err,
+                                    "thumbnail failed"
+                                );
+                                let msg = err.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
                                     if s.album == album {
                                         if let Some(stat) = s.thumb_stats.get_mut(&key) {
-                                            stat.error = Some(msg.clone());
+                                            stat.error = Some(msg);
                                             stat.via = Some(via);
                                         }
                                         s.failed_images.insert(key);
@@ -1481,6 +1635,85 @@ fn spawn_workers(http: HttpConfig, handle: AppHandle<AppState>) -> crossbeam_cha
                         }
                     }
                 }
+            }
+        });
+    }
+    tx
+}
+
+fn spawn_video_worker(
+    connection: AppConnection,
+    handle: AppHandle<AppState>,
+) -> crossbeam_channel::Sender<VideoJob> {
+    let (tx, rx) = crossbeam_channel::unbounded::<VideoJob>();
+    let Backend::Local { endpoint } = connection.backend else {
+        return tx;
+    };
+    // The server's TranscodeHub runs at most two FFmpeg jobs at once; two
+    // workers keep both slots busy without piling unbounded requests on it.
+    const VIDEO_WORKERS: usize = 2;
+    for _ in 0..VIDEO_WORKERS {
+        let rx = rx.clone();
+        let endpoint = endpoint.clone();
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let VideoJob {
+                    context_album,
+                    key,
+                    sign_album,
+                    media_hash,
+                    spec,
+                } = job;
+                let result = ipc_call::<wepics_protocol::TranscodePathInfo>(
+                    &endpoint,
+                    wepics_protocol::Method::TranscodePath {
+                        album: sign_album,
+                        media: media_hash,
+                        spec,
+                    },
+                )
+                .and_then(|info| {
+                    let path = PathBuf::from(&info.path);
+                    let meta = std::fs::metadata(&path).map_err(|err| {
+                        format!(
+                            "transcoded preview `{}` is unavailable: {err}",
+                            path.display()
+                        )
+                    })?;
+                    if meta.len() == 0 {
+                        return Err(format!("transcoded preview `{}` is empty", path.display()));
+                    }
+                    Ok(info.path)
+                });
+                match &result {
+                    Ok(path) => {
+                        tracing::info!(target: "transcode", %key, %path, "video transcode ready");
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target: "transcode",
+                            %key,
+                            error = %err,
+                            "video transcode failed"
+                        );
+                    }
+                }
+                handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                    if s.album != context_album {
+                        return;
+                    }
+                    s.video_inflight.remove(&key);
+                    match result {
+                        Ok(path) => {
+                            s.video_ready.insert(key, path);
+                        }
+                        Err(_) => {
+                            s.video_failed.insert(key);
+                        }
+                    }
+                    tx.instant();
+                });
             }
         });
     }
@@ -1520,7 +1753,7 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
                 album: s.album.clone(),
             });
         }
-        tx.set_title(format!("{} • Wepics Local", s.album_display));
+        tx.set_title(format!("{} • {}", s.album_display, s.http.mode_label()));
         s.request_page(1);
         changed = true;
     }
@@ -1612,12 +1845,13 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     if pending > 0 {
         if now - s.last_report > 2.0 {
             s.last_report = now;
-            eprintln!(
-                "[images] total={} ready={} pending={} errors={}",
-                s.images.len(),
+            tracing::debug!(
+                target: "thumbnail",
+                total = s.images.len(),
                 ready,
                 pending,
-                errors
+                errors,
+                "image cache"
             );
         }
         tx.wake_after(Duration::from_millis(50));
@@ -1719,6 +1953,8 @@ fn debug_overlay(
             )
         } else if s.video_failed.contains(video_key) {
             "video failed → poster".to_string()
+        } else if s.video_inflight.contains(video_key) {
+            "video transcoding".to_string()
         } else {
             "video queued".to_string()
         };
@@ -1976,7 +2212,7 @@ fn titlebar(
         .window_drag()
         .child(icon)
         .child(
-            text(format!("{} • Wepics Local", s.album_display))
+            text(format!("{} • {}", s.album_display, s.http.mode_label()))
                 .max_w(240.0)
                 .truncate()
                 .font(TextStyle::new(14.0, 700.0))
@@ -2635,7 +2871,48 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn main() {
     let _ = rune::set_app_icon(include_bytes!("../../site/assets/icon/app256.png").to_vec());
-    let http = HttpConfig::from_env();
+    let cfg = match config::load() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Wepics App configuration error: {err}");
+            std::process::exit(1);
+        }
+    };
+    let _log_guards = match logging::init(&cfg.log) {
+        Ok(guards) => guards,
+        Err(err) => {
+            eprintln!("Wepics App logging error: {err}");
+            std::process::exit(1);
+        }
+    };
+    tracing::info!(
+        target: "core",
+        version = env!("CARGO_PKG_VERSION"),
+        mode = ?cfg.app.mode,
+        album = %cfg.app.album,
+        config = %cfg.path.config.display(),
+        logs = %cfg.path.logs.display(),
+        "app starting"
+    );
+    let connection = AppConnection::from_config(&cfg);
+    match &connection.backend {
+        Backend::Local { endpoint } => {
+            tracing::info!(target: "ipc", endpoint = %endpoint, "local IPC backend");
+        }
+        Backend::Remote {
+            base,
+            video_base,
+            insecure,
+        } => {
+            tracing::info!(
+                target: "http",
+                url = %base,
+                video_url = %video_base,
+                insecure,
+                "remote REST backend"
+            );
+        }
+    }
     let spec = AppSpec {
         min_size: Some((720.0, 480.0)),
         poll: Some(poll),
@@ -2663,6 +2940,6 @@ fn main() {
     let handle = app.handle();
     let state_handle = handle.clone();
     let fps_state = fps.clone();
-    app.init(move || AppState::new(http, state_handle, fps_state.clone()))
+    app.init(move || AppState::new(connection, state_handle, fps_state.clone()))
         .run();
 }
