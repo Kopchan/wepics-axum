@@ -22,14 +22,18 @@ use session::{
 
 use rune::{
     Align, App, AppHandle, AppSpec, Curve, Cx, Easing, El, GrowthSpec, Image, ImageCache, Key,
-    KeyEvent, Player, ScrollSpec, Side, SurfaceFit, TextStyle, Titlebar, Transition, Tx,
+    KeyEvent, Player, ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Titlebar, Transition, Tx,
     VirtualFill, Waker, WindowBackdrop, WindowOptions, WindowSpec, col, el, oklch, oklcha, row,
-    text,
+    text, text_input,
 };
 use serde::Deserialize;
 
 const PAD_X: f32 = 24.0;
 const PAD_Y: f32 = 16.0;
+const CARD_MIN_SIZE: f32 = 120.0;
+const CARD_MAX_SIZE: f32 = 1080.0;
+const CARD_SLIDER_STEP: f32 = 2.0;
+const CARD_BUTTON_STEP: f32 = 10.0;
 const GAP: f32 = 14.0;
 const TITLEBAR_H: f32 = 44.0;
 const DEFAULT_TARGET: f32 = 240.0;
@@ -306,7 +310,7 @@ impl TabState {
             mode,
             orientation,
             fit_mode,
-            target_size: session.target_size.clamp(120.0, 420.0),
+            target_size: session.target_size.clamp(CARD_MIN_SIZE, CARD_MAX_SIZE),
             sort_idx,
             nested: session.nested,
             scroll_x: session.scroll_x.max(0.0),
@@ -1650,6 +1654,7 @@ struct AppState {
     last_sync_poll: f64,
     status: String,
     target_size: f32,
+    card_size_edit: TextEdit,
     layout_target: f32,
     sort_idx: usize,
     nested: bool,
@@ -1728,6 +1733,8 @@ impl AppState {
         let show_debug = shared.show_debug();
         let pending_scroll_restore = (active.scroll_x > 0.5 || active.scroll_y > 0.5)
             .then_some((active.scroll_x, active.scroll_y));
+        let mut card_size_edit = TextEdit::new(format!("{:.0}", active.target_size));
+        card_size_edit.set_caret(card_size_edit.text.len());
         Self {
             shared,
             window_key: window_session.key,
@@ -1772,6 +1779,7 @@ impl AppState {
             last_sync_poll: -100.0,
             status: "Starting…".to_string(),
             target_size: active.target_size,
+            card_size_edit,
             layout_target: 0.0,
             sort_idx: active.sort_idx,
             nested: active.nested,
@@ -2010,6 +2018,68 @@ impl AppState {
         self.reset_media(tx);
         self.save_active_tab();
         self.sync_window_session();
+    }
+
+    fn sync_card_size_edit(&mut self) {
+        let value = format!("{:.0}", self.target_size);
+        if self.card_size_edit.text != value {
+            self.card_size_edit.text = value;
+            self.card_size_edit.set_caret(self.card_size_edit.text.len());
+        }
+    }
+
+    fn parse_card_size_draft(&self) -> Option<f32> {
+        let raw = self.card_size_edit.text.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        raw.parse::<u32>()
+            .ok()
+            .map(|value| (value as f32).clamp(CARD_MIN_SIZE, CARD_MAX_SIZE))
+    }
+
+    fn set_card_size(&mut self, value: f32) {
+        let value = if value.is_finite() {
+            value.clamp(CARD_MIN_SIZE, CARD_MAX_SIZE)
+        } else {
+            self.target_size
+        };
+        if (value - self.target_size).abs() > 0.01 {
+            self.target_size = value;
+            self.session_dirty = true;
+        }
+        self.sync_card_size_edit();
+    }
+
+    fn commit_card_size_input(&mut self, _tx: &mut Tx) {
+        let next = self
+            .parse_card_size_draft()
+            .unwrap_or(self.target_size)
+            .clamp(CARD_MIN_SIZE, CARD_MAX_SIZE);
+        if (next - self.target_size).abs() > 0.01 {
+            self.target_size = next;
+            self.session_dirty = true;
+        }
+        self.sync_card_size_edit();
+    }
+
+    fn step_card_size(&mut self, delta: f32, _tx: &mut Tx) {
+        if self.card_size_edit.focused
+            && let Some(value) = self.parse_card_size_draft()
+        {
+            if (value - self.target_size).abs() > 0.01 {
+                self.target_size = value;
+                self.session_dirty = true;
+            }
+        }
+        let next = (self.target_size + delta).clamp(CARD_MIN_SIZE, CARD_MAX_SIZE);
+        if (next - self.target_size).abs() > 0.01 {
+            self.target_size = next;
+            self.session_dirty = true;
+        }
+        let text = format!("{:.0}", self.target_size);
+        self.card_size_edit.text = text;
+        self.card_size_edit.set_caret(self.card_size_edit.text.len());
     }
 
     fn switch_sort(&mut self, idx: usize, tx: &mut Tx) {
@@ -2259,6 +2329,7 @@ impl AppState {
         self.orientation = tab.orientation;
         self.fit_mode = tab.fit_mode;
         self.target_size = tab.target_size;
+        self.sync_card_size_edit();
         self.sort_idx = tab.sort_idx;
         self.nested = tab.nested;
         self.breadcrumbs = tab.breadcrumbs;
@@ -2557,7 +2628,7 @@ impl AppState {
         self.layout_scale = self.scale.get().max(1.0);
         self.layout_height = self.viewport_h.get();
         let avail_w = (self.layout_width - PAD_X * 2.0).max(120.0);
-        let avail_h = (self.layout_height - PAD_Y * 2.0).max(160.0);
+        let avail_h = (self.layout_height - PAD_X).max(160.0);
         let (rows, total_h, just_w) = compute_justified(
             &self.items,
             avail_w,
@@ -2801,8 +2872,8 @@ impl AppState {
 
     fn content_height(&self) -> f32 {
         match self.mode {
-            LayoutMode::Justified => self.layout.total_h + PAD_Y * 2.0 + TITLEBAR_H,
-            LayoutMode::Masonry => self.layout.masonry_h + PAD_Y * 2.0 + TITLEBAR_H,
+            LayoutMode::Justified => self.layout.total_h + PAD_X + TITLEBAR_H,
+            LayoutMode::Masonry => self.layout.masonry_h + PAD_X + TITLEBAR_H,
         }
     }
 
@@ -3765,6 +3836,14 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         s.sync_window_session();
         s.session_dirty = false;
     }
+    if !s.card_size_edit.focused {
+        let expected = format!("{:.0}", s.target_size);
+        if s.card_size_edit.text != expected {
+            s.card_size_edit.text = expected;
+            s.card_size_edit.set_caret(s.card_size_edit.text.len());
+            changed = true;
+        }
+    }
     s.shared.flush_session(false);
     tx.wake_after(Duration::from_millis(500));
     if changed && !s.items.is_empty() {
@@ -4035,6 +4114,12 @@ fn show_titlebar_breadcrumbs(s: &AppState, width: f32, leading: f32, _trailing: 
     available >= needed + 8.0
 }
 
+fn album_has_subalbums(s: &AppState) -> bool {
+    s.breadcrumbs
+        .last()
+        .is_some_and(|crumb| crumb.has_children || !crumb.children.is_empty())
+}
+
 fn titlebar(
     s: &AppState,
     dark: bool,
@@ -4058,8 +4143,8 @@ fn titlebar(
     let control_border = oklcha(0.5, 0.0, 0.0, 0.16);
     let active_fill = accent;
 
-
-    let nested_switch = nested_switch_el(s, dark, accent, "nested-toggle", "Nested");
+    let nested_switch = album_has_subalbums(s)
+        .then(|| nested_switch_el(s, dark, accent, "nested-toggle", "Nested"));
 
     let sort_label = SORT_OPTIONS[s.sort_idx].0;
     let sort_btn = smooth_interactive(
@@ -4091,7 +4176,10 @@ fn titlebar(
             })
             .border(1.0, control_border)
             .hover_border(control_hover_border(dark))
-            .on_press(|s: &mut AppState, _tx: &mut Tx| {
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                if s.settings_open {
+                    s.commit_card_size_input(tx);
+                }
                 s.sort_open = !s.sort_open;
                 s.settings_open = false;
                 s.breadcrumb_menu = None;
@@ -4135,8 +4223,14 @@ fn titlebar(
             })
             .border(1.0, control_border)
             .hover_border(control_hover_border(dark))
-            .on_press(|s: &mut AppState, _tx: &mut Tx| {
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                if s.settings_open {
+                    s.commit_card_size_input(tx);
+                }
                 s.settings_open = !s.settings_open;
+                if s.settings_open {
+                    s.sync_card_size_edit();
+                }
                 s.sort_open = false;
                 s.breadcrumb_menu = None;
             })
@@ -4427,18 +4521,18 @@ fn titlebar(
                 .child(breadcrumb_bar(s, dark, false)),
         );
     }
-    tb = tb.child(
-        row()
-            .key("titlebar-controls")
-            .pin(None, Some(0.0), Some(trailing + 10.0), None)
-            .h(TITLEBAR_H)
-            .items_center()
-            .gap(8.0)
-            .no_window_drag()
-            .child(nested_switch)
-            .child(sort_btn)
-            .child(view_btn),
-    );
+    let mut controls = row()
+        .key("titlebar-controls")
+        .pin(None, Some(0.0), Some(trailing + 10.0), None)
+        .h(TITLEBAR_H)
+        .items_center()
+        .gap(8.0)
+        .no_window_drag();
+    if let Some(nested_switch) = nested_switch {
+        controls = controls.child(nested_switch);
+    }
+    controls = controls.child(sort_btn).child(view_btn);
+    tb = tb.child(controls);
 
     tb = tb.fill(oklcha(0.0, 0.0, 0.0, 0.0));
     tb.accepts_payload(|_s: &AppState, payload| payload.is::<TabDragPayload>())
@@ -4467,11 +4561,6 @@ fn capsule_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
         oklcha(0.04, 0.0, 0.0, 0.55)
     } else {
         oklcha(0.1, 0.0, 0.0, 0.08)
-    };
-    let muted = if dark {
-        oklch(0.76, 0.008, 265.0)
-    } else {
-        oklch(0.40, 0.008, 265.0)
     };
     let fg = if dark {
         oklch(0.96, 0.003, 265.0)
@@ -4514,12 +4603,8 @@ fn capsule_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .child(
                     text(label)
                         .font(TextStyle::new(12.0, 600.0))
-                        .color(if active {
-                            oklch(0.98, 0.0, 0.0)
-                        } else {
-                            muted
-                        })
-                        .group_color(if active { oklch(0.98, 0.0, 0.0) } else { fg }),
+                        .color(fg)
+                        .group_color(fg),
                 ),
         )
     };
@@ -4539,11 +4624,6 @@ fn orientation_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
         oklcha(0.04, 0.0, 0.0, 0.55)
     } else {
         oklcha(0.1, 0.0, 0.0, 0.08)
-    };
-    let muted = if dark {
-        oklch(0.76, 0.008, 265.0)
-    } else {
-        oklch(0.40, 0.008, 265.0)
     };
     let fg = if dark {
         oklch(0.96, 0.003, 265.0)
@@ -4586,12 +4666,8 @@ fn orientation_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .child(
                     text(label)
                         .font(TextStyle::new(12.0, 600.0))
-                        .color(if active {
-                            oklch(0.98, 0.0, 0.0)
-                        } else {
-                            muted
-                        })
-                        .group_color(if active { oklch(0.98, 0.0, 0.0) } else { fg }),
+                        .color(fg)
+                        .group_color(fg),
                 ),
         )
     };
@@ -4611,11 +4687,6 @@ fn fit_mode_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
         oklcha(0.04, 0.0, 0.0, 0.55)
     } else {
         oklcha(0.1, 0.0, 0.0, 0.08)
-    };
-    let muted = if dark {
-        oklch(0.76, 0.008, 265.0)
-    } else {
-        oklch(0.40, 0.008, 265.0)
     };
     let fg = if dark {
         oklch(0.96, 0.003, 265.0)
@@ -4658,12 +4729,8 @@ fn fit_mode_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .child(
                     text(label)
                         .font(TextStyle::new(12.0, 600.0))
-                        .color(if active {
-                            oklch(0.98, 0.0, 0.0)
-                        } else {
-                            muted
-                        })
-                        .group_color(if active { oklch(0.98, 0.0, 0.0) } else { fg }),
+                        .color(fg)
+                        .group_color(fg),
                 ),
         )
     };
@@ -4683,11 +4750,6 @@ fn backdrop_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
         oklcha(0.04, 0.0, 0.0, 0.55)
     } else {
         oklcha(0.1, 0.0, 0.0, 0.08)
-    };
-    let muted = if dark {
-        oklch(0.76, 0.008, 265.0)
-    } else {
-        oklch(0.40, 0.008, 265.0)
     };
     let fg = if dark {
         oklch(0.96, 0.003, 265.0)
@@ -4744,16 +4806,138 @@ fn backdrop_toggle(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .child(
                     text(label)
                         .font(TextStyle::new(11.5, 600.0))
-                        .color(if active {
-                            oklch(0.98, 0.0, 0.0)
-                        } else {
-                            muted
-                        })
-                        .group_color(if active { oklch(0.98, 0.0, 0.0) } else { fg }),
+                        .color(fg)
+                        .group_color(fg),
                 ),
         ));
     }
     row_el
+}
+
+fn card_size_step_button(
+    dark: bool,
+    key: &str,
+    symbol: &'static str,
+    label: &'static str,
+    delta: f32,
+) -> El {
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    smooth_interactive(
+        row()
+            .key(key.to_string())
+            .no_window_drag()
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .hit()
+            .size(24.0, 24.0)
+            .center()
+            .fill(oklcha(0.5, 0.0, 0.0, 0.0))
+            .hover_fill(subtle_hover_fill(dark))
+            .press_fill(subtle_press_fill(dark))
+            .on_press(move |s: &mut AppState, tx: &mut Tx| s.step_card_size(delta, tx))
+            .child(
+                text(symbol)
+                    .font(TextStyle::new(13.0, 650.0))
+                    .color(fg),
+            ),
+    )
+}
+
+fn card_size_value_control(s: &AppState, dark: bool) -> El {
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let transparent = oklcha(0.5, 0.0, 0.0, 0.0);
+    let focus_fill = if dark {
+        oklcha(0.8, 0.0, 0.0, 0.16)
+    } else {
+        oklcha(0.1, 0.0, 0.0, 0.10)
+    };
+    let input_bg = if s.card_size_edit.focused {
+        focus_fill
+    } else {
+        transparent
+    };
+    let input_hover_bg = if s.card_size_edit.focused {
+        focus_fill
+    } else {
+        subtle_hover_fill(dark)
+    };
+    let input = text_input(&s.card_size_edit, TextStyle::new(11.5, 600.0))
+        .key("card-size-input")
+        .label("Card size value")
+        .single_line()
+        .max_len(4)
+        .w(44.0)
+        .h(24.0)
+        .px(4.0)
+        .align(Align::Center)
+        .align_y(Align::Center)
+        .color(fg)
+        .fill(input_bg)
+        .hover_fill(input_hover_bg)
+        .on_edit(|s: &mut AppState| &mut s.card_size_edit)
+        .on_input_key(|_s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| match &ev.key {
+            Key::Text(text) if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) => {
+                !text.chars().all(|ch| ch.is_ascii_digit())
+            }
+            _ => false,
+        })
+        .on_input_paste(|s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut Tx| {
+            let digits: String = content
+                .text()
+                .chars()
+                .filter(|ch| ch.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                let current = s.card_size_edit.text.clone();
+                let (start, end) = s.card_size_edit.range();
+                let mut next = String::with_capacity(current.len() + digits.len());
+                next.push_str(&current[..start]);
+                next.push_str(&digits);
+                next.push_str(&current[end..]);
+                let next: String = next.chars().take(4).collect();
+                let caret = (start + digits.chars().count()).min(next.len());
+                s.card_size_edit.text = next;
+                s.card_size_edit.set_caret(caret);
+            }
+            true
+        })
+        .on_submit(|s: &mut AppState, tx: &mut Tx| s.commit_card_size_input(tx))
+        .on_focus_change(|s: &mut AppState, focused: bool, tx: &mut Tx| {
+            if !focused {
+                s.commit_card_size_input(tx);
+            }
+        });
+    row()
+        .key("card-size-value")
+        .h(24.0)
+        .items_center()
+        .radius(6.0)
+        .border(1.0, oklcha(0.5, 0.0, 0.0, 0.18))
+        .clip_rounded(6.0)
+        .child(card_size_step_button(
+            dark,
+            "card-size-minus",
+            "-",
+            "Decrease card size",
+            -CARD_BUTTON_STEP,
+        ))
+        .child(input)
+        .child(card_size_step_button(
+            dark,
+            "card-size-plus",
+            "+",
+            "Increase card size",
+            CARD_BUTTON_STEP,
+        ))
 }
 
 fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
@@ -4761,11 +4945,6 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
         oklch(0.96, 0.003, 265.0)
     } else {
         oklch(0.16, 0.005, 265.0)
-    };
-    let muted = if dark {
-        oklch(0.70, 0.008, 265.0)
-    } else {
-        oklch(0.44, 0.008, 265.0)
     };
     let panel_bg = if dark {
         oklcha(0.10, 0.004, 265.0, 0.58)
@@ -4779,15 +4958,27 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
     kit.c.icon_accent = accent;
     kit.c.border_focus = accent;
     let slider = rune_kit::Slider::new("card-size", s.target_size)
-        .range(120.0..=420.0)
-        .step(2.0)
-        .label(format!("Card size · {:.0} px", s.target_size))
-        .width(240.0)
+        .range(CARD_MIN_SIZE..=CARD_MAX_SIZE)
+        .step(CARD_SLIDER_STEP)
+        .label("Card size")
+        .hide_label()
+        .value_text(format!("{:.0} px", s.target_size))
+        .fill()
         .on_change(|s: &mut AppState, value: f32, _done: bool| {
-            s.target_size = value.clamp(120.0, 420.0);
-            s.session_dirty = true;
+            s.set_card_size(value);
         })
-        .build(&kit);
+        .build(&kit)
+        .w_full();
+    let card_size_header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            text("Card size")
+                .font(TextStyle::new(11.5, 550.0))
+                .color(fg),
+        )
+        .child(card_size_value_control(s, dark));
     let debug_switch = smooth_interactive(
         row()
             .key("debug-toggle")
@@ -4835,7 +5026,7 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
         .justify_between()
         .child(
             text("Debug")
-                .font(TextStyle::new(12.0, 500.0))
+                .font(TextStyle::new(11.5, 550.0))
                 .color(fg),
         )
         .child(debug_switch);
@@ -4855,29 +5046,35 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .font(TextStyle::new(13.0, 650.0))
                 .color(fg),
         )
-        .child(slider)
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(card_size_header)
+                .child(slider),
+        )
         .child(
             text("Layout")
                 .font(TextStyle::new(11.5, 550.0))
-                .color(muted),
+                .color(fg),
         )
         .child(capsule_toggle(s, dark, accent))
         .child(
             text("Orientation")
                 .font(TextStyle::new(11.5, 550.0))
-                .color(muted),
+                .color(fg),
         )
         .child(orientation_toggle(s, dark, accent))
         .child(
             text("Size mode")
                 .font(TextStyle::new(11.5, 550.0))
-                .color(muted),
+                .color(fg),
         )
         .child(fit_mode_toggle(s, dark, accent))
         .child(
-            text("Window background (b)")
+            text("Window background")
                 .font(TextStyle::new(11.5, 550.0))
-                .color(muted),
+                .color(fg),
         )
         .child(backdrop_toggle(s, dark, accent))
         .child(debug_row)
@@ -5438,7 +5635,7 @@ fn empty_state(s: &AppState, dark: bool, accent: rune::Color) -> El {
         .last()
         .map(|crumb| crumb.children.as_slice())
         .unwrap_or(&[]);
-    let nested_offers_media = !s.nested && s.album_nested_media > 0;
+    let nested_offers_media = !s.nested && (album_has_subalbums(s) || s.album_nested_media > 0);
     let indexing = s.album_info_loaded && !s.album_indexed;
     let mut content = col()
         .key("empty-content")
@@ -5662,11 +5859,11 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         show_titlebar_breadcrumbs(s, win.0, leading_inset, trailing_inset);
     let in_content_breadcrumbs = has_breadcrumbs && !breadcrumbs_in_titlebar;
     let top_pad = if horizontal {
-        TITLEBAR_H + PAD_Y
+        TITLEBAR_H
     } else if in_content_breadcrumbs {
-        4.0
+        0.0
     } else {
-        TITLEBAR_H + PAD_Y
+        TITLEBAR_H
     };
     let bg = if dark {
         oklch(0.145, 0.005, 265.0)
@@ -5684,7 +5881,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .key("justified-h")
                         .h_full()
                         .pt(top_pad)
-                        .pb(PAD_Y)
+                        .pb(PAD_X)
                         .pl(PAD_X)
                         .pr(PAD_X)
                         .virtual_cols(
@@ -5709,7 +5906,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .w_full()
                         .px(PAD_X)
                         .pt(top_pad)
-                        .pb(PAD_Y)
+                        .pb(PAD_X)
                         .growth(GrowthSpec::default())
                         .virtual_rows_key_with(
                             s.layout.rows.len(),
@@ -5735,7 +5932,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .key("masonry-h")
                         .h_full()
                         .pt(top_pad)
-                        .pb(PAD_Y)
+                        .pb(PAD_X)
                         .pl(PAD_X)
                         .pr(PAD_X)
                         .virtual_cols(
@@ -5757,7 +5954,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .w_full()
                         .px(PAD_X)
                         .pt(top_pad)
-                        .pb(PAD_Y)
+                        .pb(PAD_X)
                         .growth(GrowthSpec::default())
                         .virtual_rows_key_with(
                             s.layout.strips.len(),
@@ -6035,7 +6232,7 @@ fn fresh_tab_session(album: &str) -> TabSession {
         .ok()
         .and_then(|value| value.parse::<f32>().ok())
         .unwrap_or(DEFAULT_TARGET)
-        .clamp(120.0, 420.0);
+        .clamp(CARD_MIN_SIZE, CARD_MAX_SIZE);
     TabSession {
         album: album.to_string(),
         album_display: album.to_string(),
@@ -6107,7 +6304,7 @@ fn normalize_loaded_windows(
             if !tab.target_size.is_finite() || tab.target_size <= 0.0 {
                 tab.target_size = DEFAULT_TARGET;
             } else {
-                tab.target_size = tab.target_size.clamp(120.0, 420.0);
+                tab.target_size = tab.target_size.clamp(CARD_MIN_SIZE, CARD_MAX_SIZE);
             }
             tab.scroll_x = if tab.scroll_x.is_finite() {
                 tab.scroll_x.max(0.0)
@@ -6507,6 +6704,28 @@ mod tests {
         assert!(!fetched.syncing);
         assert_eq!(fetched.direct_media, 0);
         assert_eq!(fetched.nested_media, 12);
+    }
+
+    #[test]
+    fn target_size_clamps_to_slider_limits() {
+        let high = TabState::from_session(
+            TabSession {
+                album: "a".into(),
+                target_size: 5000.0,
+                ..TabSession::default()
+            },
+            1,
+        );
+        assert_eq!(high.target_size, CARD_MAX_SIZE);
+        let low = TabState::from_session(
+            TabSession {
+                album: "a".into(),
+                target_size: 10.0,
+                ..TabSession::default()
+            },
+            2,
+        );
+        assert_eq!(low.target_size, CARD_MIN_SIZE);
     }
 
     #[test]
