@@ -75,6 +75,23 @@ async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
         config::port::bind_available_port(cfg.serve.https_addr()?, cfg.serve.bind_attempts)?;
 
     let tokio_http_listener = tokio::net::TcpListener::from_std(std_http_listener)?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    match wepics_server::ipc::start(
+        state.clone(),
+        http_addr.port(),
+        https_addr.port(),
+        shutdown_rx.clone(),
+    )
+    .await
+    {
+        Ok(endpoint) => {
+            tracing::info!(target: "wepics_server::ipc", endpoint = %endpoint, "local IPC listening");
+        }
+        Err(err) => {
+            tracing::warn!(target: "wepics_server::ipc", error = %err, "local IPC unavailable");
+        }
+    }
 
     config::report::Report {
         config: &cfg,
@@ -87,7 +104,6 @@ async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
     }
     .print();
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_task = tokio::spawn(async move {
         let signal = shutdown_signal().await;
         tracing::info!(

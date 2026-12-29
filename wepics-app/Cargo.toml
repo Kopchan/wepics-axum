@@ -1,0 +1,38 @@
+[package]
+name = "wepics-app"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "wepics"
+path = "src/main.rs"
+
+[build-dependencies]
+winresource = "0.1"
+
+[dependencies]
+wepics-ipc = { path = "../wepics-ipc" }
+wepics-paths = { path = "../wepics-paths" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd", default-features = false, features = [
+  "accessibility",
+  "css-grid",
+  "dx12-backend",
+  "embedded-fonts",
+  "headless",
+  "jpeg",
+  "layer-effects",
+  "media",
+  "png",
+  "text-edit",
+  "tooling",
+  "uber-shaders",
+  "virtual-list",
+  "webp",
+  "windows-media",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd", default-features = false }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crossbeam-channel = "0.5"

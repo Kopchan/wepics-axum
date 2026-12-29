@@ -8,6 +8,7 @@ pub mod error;
 pub mod helpers;
 pub mod hubs;
 pub mod indexer;
+pub mod ipc;
 pub mod layers;
 pub mod library;
 pub mod logging;
