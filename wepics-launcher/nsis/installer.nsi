@@ -116,6 +116,7 @@ Var ActionReinstallRadio
 Var ActionNewRadio
 Var ServerWasRunning
 Var TrayWasRunning
+Var DatabaseBackupError
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -829,6 +830,52 @@ Function ComputeInstallAllUsers
       StrCpy $InstallAllUsers "0"
     ${EndIf}
   !endif
+FunctionEnd
+
+Function BackupDatabase
+  StrCpy $DatabaseBackupError ""
+  ${If} $ExistingFound != "1"
+    Return
+  ${EndIf}
+  InitPluginsDir
+  SetOutPath $PLUGINSDIR
+  File /oname=wepics-db-backup.exe "${MAINBINARYSRCPATH}"
+  SetOutPath $INSTDIR
+
+  ${If} $InstallPortable == "1"
+    StrCpy $R9 "$INSTDIR\data\config\server.toml"
+    StrCpy $R8 "$INSTDIR\data\database\wepics.db"
+  ${ElseIf} $InstallAllUsers == "1"
+    StrCpy $R9 "$PROGRAMDATA\Wepics\Server\Configs\server.toml"
+    StrCpy $R8 "$PROGRAMDATA\Wepics\Server\Database\wepics.db"
+  ${Else}
+    StrCpy $R9 "$APPDATA\Wepics\Server\Configs\server.toml"
+    StrCpy $R8 "$LOCALAPPDATA\Wepics\Server\Database\wepics.db"
+  ${EndIf}
+  ${IfNot} ${FileExists} "$R9"
+    StrCpy $R9 "$APPDATA\Wepics\Server\Configs\config.toml"
+    ${If} $InstallPortable == "1"
+      StrCpy $R9 "$INSTDIR\data\config\config.toml"
+    ${ElseIf} $InstallAllUsers == "1"
+      StrCpy $R9 "$PROGRAMDATA\Wepics\Server\Configs\config.toml"
+    ${EndIf}
+  ${EndIf}
+
+  StrCpy $R7 "$ExistingVersion"
+  ${If} $R7 == ""
+  ${OrIf} $R7 == "unknown"
+    StrCpy $R7 "old"
+  ${EndIf}
+  nsExec::ExecToStack '"$PLUGINSDIR\wepics-db-backup.exe" backup --server-config "$R9" --fallback-database "$R8" --label "$R7"'
+  Pop $0
+  Pop $1
+  Delete "$PLUGINSDIR\wepics-db-backup.exe"
+  ${If} $0 != 0
+    StrCpy $DatabaseBackupError "$1"
+    DetailPrint "Database backup failed: $1"
+  ${Else}
+    DetailPrint "$1"
+  ${EndIf}
 FunctionEnd
 
 Function ComputeInstallLayout
@@ -1578,12 +1625,18 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning
   !insertmacro CheckIfServerIsRunning
+  Call ComputeInstallLayout
+  ${If} $InstallAction != "new"
+    Call BackupDatabase
+    ${If} $DatabaseBackupError != ""
+      Abort "Could not back up the Wepics database before updating:$\r$\n$DatabaseBackupError"
+    ${EndIf}
+  ${EndIf}
   ${If} $InstallAction == "reinstall"
     Call UninstallExistingForReinstall
     CreateDirectory "$INSTDIR"
     SetOutPath "$INSTDIR"
   ${EndIf}
-  Call ComputeInstallLayout
 
   ; Remove previous resource trees. Portable/all-in-one installs keep the
   ; archive's lowercase snake_case names; installed layouts use UpperCamelCase.

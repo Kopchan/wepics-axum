@@ -1,5 +1,6 @@
 //! Shared library for the Wepics launcher and the `wepics-get` installer.
 
+pub mod backup;
 pub mod cert;
 pub mod cli;
 pub mod config;

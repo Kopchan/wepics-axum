@@ -5252,6 +5252,7 @@ name = "wepics-launcher"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "flate2",
  "getrandom 0.4.3",

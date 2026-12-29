@@ -102,6 +102,10 @@ database = "internal"   # <data>/Database/wepics.db (or <data>/database/wepics.d
 
 `wepics storage --media external --media-dir <path> --database <internal|inside|beside>`
 switches the locations non-interactively; `wepics setup` asks interactively.
+Before `wepics-get`, `wepics install` or the Windows installer updates an
+existing installation, they create a consistent SQLite snapshot named
+`wepics-<old-version>-<YYYYMMDD-HHMMSS>.db` in a `Backups` folder beside the
+configured database; `wepics backup` creates one manually.
 The launcher passes `--path-*` defaults only when `server.toml` does not
 explicitly define those keys, so manual edits to `server.toml` take effect on
 the next start. A Docker compose file is regenerated on the next

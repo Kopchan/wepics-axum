@@ -178,7 +178,10 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
             crate::tui::note(&format!("Installed server: {version}"));
         }
         if !ui::confirm(
-            &format!("Install {} over the existing files?", release.tag_name),
+            &format!(
+                "Install {} over the existing files? The database will be backed up first.",
+                release.tag_name
+            ),
             true,
         ) {
             crate::tui::error("Cancelled");
@@ -215,6 +218,18 @@ fn install_native(cfg: &LauncherConfig, layout: &Layout, opts: &InstallOptions) 
 
         let root = find_server_root(&unpack)
             .with_context(|| format!("{} does not contain wepics-server", asset.name))?;
+        let previous_version = server_version(&layout.server_binary);
+        if let Some(backup) = crate::backup::backup_layout_database(
+            layout,
+            previous_version
+                .as_deref()
+                .and_then(|value| value.strip_prefix("wepics-server ")),
+        )? {
+            crate::tui::note(&format!(
+                "Database backup: {}",
+                crate::tui::display_path(&backup)
+            ));
+        }
         copy_archive(&root, layout)?;
         fs::create_dir_all(&layout.media_dir)?;
         fs::create_dir_all(&layout.logs_dir)?;
@@ -266,6 +281,12 @@ fn install_docker(cfg: &LauncherConfig, layout: &Layout, _opts: &InstallOptions)
 
     fs::create_dir_all(&layout.install_dir)?;
     fs::create_dir_all(&layout.media_dir)?;
+    if let Some(backup) = crate::backup::backup_layout_database(layout, None)? {
+        crate::tui::note(&format!(
+            "Database backup: {}",
+            crate::tui::display_path(&backup)
+        ));
+    }
     engine::write_compose(cfg, layout)?;
 
     crate::tui::note("Wepics Server is configured for Docker.");

@@ -201,6 +201,7 @@ wepics                 interactive menu, or the tray when started without a cons
 wepics setup           add to PATH, configure login startup, storage and config files
 wepics library         edit the virtual Library tree (sources, folders, order)
 wepics storage         show or change where media and the database live
+wepics backup          create a consistent SQLite database backup
 wepics install         download and install or update the server
 wepics start --tray    start the server and show the tray icon
 wepics stop|restart
@@ -297,8 +298,14 @@ Legacy mode stays the default when `[media]` and `[[media.sources]]` are not
 configured, so existing `path.media` setups continue to work unchanged.
 
 `wepics install` downloads the portable archive for the current platform from
-GitHub Releases, keeps an existing `data/` directory, and runs
-`wepics-server --version` afterwards. Use `--engine docker` to generate a
+GitHub Releases, keeps an existing `data/` directory, backs up the existing
+SQLite database into a timestamped file under a `Backups` folder beside it
+before replacing files, and runs `wepics-server --version` afterwards.
+`wepics-get` updates and the Windows setup.exe installer take the same database
+backup before updating an existing installation; the Windows installer aborts
+the update if the backup cannot be created. A manual backup is available with
+`wepics backup`, and `wepics backup --output <folder> --label <name>` chooses
+the destination and filename label. Use `--engine docker` to generate a
 compose file and run the published image instead; both engines use the same
 ports and cannot run at the same time. `wepics start` prints the server's
 colored startup report, and `wepics status` shows the actual bound port even

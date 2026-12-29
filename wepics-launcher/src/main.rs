@@ -92,6 +92,44 @@ fn run(has_console: bool) -> Result<()> {
             setup::print_config(&cfg, &layout)
         }
         CliCommand::Library => library::run(&mut cfg),
+        CliCommand::Backup {
+            server_config,
+            database,
+            fallback_database,
+            output,
+            label,
+        } => {
+            let layout = Layout::new(&cfg);
+            let database = if let Some(database) = database {
+                database
+            } else if let Some(server_config) = server_config {
+                wepics_launcher::backup::database_path_from_server_config(&server_config)
+                    .or(fallback_database)
+                    .unwrap_or_else(|| layout.database_path.clone())
+            } else {
+                wepics_launcher::backup::resolve_database_path(&layout)
+            };
+            match wepics_launcher::backup::backup_database_file(
+                &database,
+                output.as_deref(),
+                label.as_deref(),
+            )? {
+                Some(path) => {
+                    println!(
+                        "Database backup: {}",
+                        wepics_launcher::tui::display_path(&path)
+                    );
+                    Ok(())
+                }
+                None => {
+                    println!(
+                        "No database found at {}; nothing to back up.",
+                        wepics_launcher::tui::display_path(&database)
+                    );
+                    Ok(())
+                }
+            }
+        }
         CliCommand::Storage {
             media,
             media_dir,

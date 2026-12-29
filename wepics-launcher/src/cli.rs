@@ -73,6 +73,24 @@ pub enum Command {
     },
     /// Edit the virtual Library tree (sources, folders and enabled state)
     Library,
+    /// Back up the SQLite database before an update
+    Backup {
+        /// Server configuration file to read path.database from
+        #[arg(long)]
+        server_config: Option<PathBuf>,
+        /// Database file (overrides --server-config)
+        #[arg(long)]
+        database: Option<PathBuf>,
+        /// Fallback database file when the config has no path.database
+        #[arg(long)]
+        fallback_database: Option<PathBuf>,
+        /// Output folder (defaults to a Backups folder next to the database)
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Label included in the backup filename (for example the old version)
+        #[arg(long)]
+        label: Option<String>,
+    },
     /// Configure where the media library and the database live
     Storage {
         /// Media storage: internal (inside the install folder) or external

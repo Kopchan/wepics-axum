@@ -83,7 +83,7 @@ fn run_inner(opts: &GetOptions) -> Result<bool> {
         let action = tui::select(
             "What do you want to do?",
             &[
-                "Update and restart (keep data)".to_string(),
+                "Update and restart (keep data, back up database)".to_string(),
                 "Stop and uninstall".to_string(),
                 "Cancel".to_string(),
             ],
