@@ -574,7 +574,7 @@ src/
   resolvers/         album and media lookups used by handlers
   indexer.rs         recursive filesystem scan, hashing, metadata, classification and sync
 
-  hubs/              index progress plus shared thumbnail and transcode jobs
+  hubs/              index progress, priority preview scheduler, shared thumbnail/transcode jobs
   helpers/           thumbnails, video probing, animation detection, hashes, pagination, signed links
   layers/            static compression cache
   logging/           tracing init, sinks, text/json/csv/tabbed formats and the access log
@@ -593,7 +593,9 @@ The request flow is `routes/` → `controllers/` → `resolvers/` / `models/`.
 Original files, thumbnails and transcodes are served only after validating the
 signed link. Background work is coordinated by `hubs/`: only one index sync per
 album, and concurrent requests for the same thumbnail or transcode share one
-job.
+job. CPU-heavy preview work is scheduled in strict priority order: API
+requests first, then still-image thumbnails, video frame extraction, and
+finally video transcodes.
 
 Startup loads and merges the three configuration layers, initializes logging,
 opens SQLite and applies migrations, probes the media tools, binds the HTTP and

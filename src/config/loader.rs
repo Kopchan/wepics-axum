@@ -21,8 +21,8 @@ use super::{
     DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_LOGS_DIR, DEFAULT_PREVIEW_SIZES,
     DEFAULT_RUNTIME_DIR, DEFAULT_SITE_DIR, DEFAULT_SITE_OVERRIDE_DIR, DEFAULT_STATIC_RECHECK_MS,
     DEFAULT_TRANSCODE_SECONDS, IndexerConfig, LEGACY_CONFIG_FILE, LEGACY_SITE_DIR, LibraryMode,
-    MediaConfig, MediaSourceConfig, PathConfig, PreviewConfig, ServeConfig, ToolsConfig,
-    TranscodeConfig,
+    MediaConfig, MediaSourceConfig, PathConfig, PreviewConfig, PreviewSchedulerConfig, ServeConfig,
+    ToolsConfig, TranscodeConfig,
 };
 use wepics_paths::{
     AppPaths, Env, HostOs, Scope, detect_scope, installed_paths, portable_paths, resolve_paths_for,
@@ -136,6 +136,7 @@ struct IndexerOverrides {
 struct PreviewOverrides {
     sizes: Option<Vec<u32>>,
     transcode: TranscodeOverrides,
+    scheduler: SchedulerOverrides,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -144,6 +145,16 @@ struct TranscodeOverrides {
     enabled: Option<bool>,
     encoder: Option<String>,
     time: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct SchedulerOverrides {
+    max_jobs: Option<u32>,
+    image_jobs: Option<u32>,
+    frame_jobs: Option<u32>,
+    transcode_jobs: Option<u32>,
+    ffmpeg_threads: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -420,6 +431,28 @@ impl Overrides {
                         DEFAULT_TRANSCODE_SECONDS,
                     )?,
                 },
+                scheduler: PreviewSchedulerConfig {
+                    max_jobs: positive_optional_u32(
+                        "preview.scheduler.max_jobs",
+                        self.preview.scheduler.max_jobs,
+                    )?,
+                    image_jobs: positive_optional_u32(
+                        "preview.scheduler.image_jobs",
+                        self.preview.scheduler.image_jobs,
+                    )?,
+                    frame_jobs: positive_optional_u32(
+                        "preview.scheduler.frame_jobs",
+                        self.preview.scheduler.frame_jobs,
+                    )?,
+                    transcode_jobs: positive_optional_u32(
+                        "preview.scheduler.transcode_jobs",
+                        self.preview.scheduler.transcode_jobs,
+                    )?,
+                    ffmpeg_threads: positive_optional_u32(
+                        "preview.scheduler.ffmpeg_threads",
+                        self.preview.scheduler.ffmpeg_threads,
+                    )?,
+                },
             },
             tools: ToolsConfig {
                 ffmpeg: match optional_path(self.tools.ffmpeg) {
@@ -575,6 +608,7 @@ impl PreviewOverrides {
     fn overlay(&mut self, higher: Self) {
         overlay(&mut self.sizes, higher.sizes);
         self.transcode.overlay(higher.transcode);
+        self.scheduler.overlay(higher.scheduler);
     }
 }
 
@@ -583,6 +617,16 @@ impl TranscodeOverrides {
         overlay(&mut self.enabled, higher.enabled);
         overlay(&mut self.encoder, higher.encoder);
         overlay(&mut self.time, higher.time);
+    }
+}
+
+impl SchedulerOverrides {
+    fn overlay(&mut self, higher: Self) {
+        overlay(&mut self.max_jobs, higher.max_jobs);
+        overlay(&mut self.image_jobs, higher.image_jobs);
+        overlay(&mut self.frame_jobs, higher.frame_jobs);
+        overlay(&mut self.transcode_jobs, higher.transcode_jobs);
+        overlay(&mut self.ffmpeg_threads, higher.ffmpeg_threads);
     }
 }
 
@@ -832,6 +876,15 @@ enabled = true
 # encoder = "libx264"
 time = {transcode_time}
 
+# [preview.scheduler]
+# Adaptive defaults depend on the number of logical CPUs. Uncomment individual
+# keys to override their limits (values must be greater than 0).
+# max_jobs = 2
+# image_jobs = 2
+# frame_jobs = 1
+# transcode_jobs = 1
+# ffmpeg_threads = 1
+
 [tools]
 # ffmpeg = "tools/ffmpeg/ffmpeg"
 # ffprobe = "tools/ffmpeg/ffprobe"
@@ -980,6 +1033,13 @@ fn env_overrides() -> Result<Overrides, Box<dyn Error>> {
                 enabled: env_bool("PREVIEW_TRANSCODE_ENABLED")?,
                 encoder: env_string("PREVIEW_TRANSCODE_ENCODER"),
                 time: env_number("PREVIEW_TRANSCODE_TIME")?,
+            },
+            scheduler: SchedulerOverrides {
+                max_jobs: env_number("PREVIEW_SCHEDULER_MAX_JOBS")?,
+                image_jobs: env_number("PREVIEW_SCHEDULER_IMAGE_JOBS")?,
+                frame_jobs: env_number("PREVIEW_SCHEDULER_FRAME_JOBS")?,
+                transcode_jobs: env_number("PREVIEW_SCHEDULER_TRANSCODE_JOBS")?,
+                ffmpeg_threads: env_number("PREVIEW_SCHEDULER_FFMPEG_THREADS")?,
             },
         },
         tools: ToolsOverrides {
@@ -1170,6 +1230,26 @@ fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
                 overrides.preview.transcode.time =
                     Some(cli_number(&mut index, &args, flag, inline)?)
             }
+            "--preview-scheduler-max-jobs" => {
+                overrides.preview.scheduler.max_jobs =
+                    Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--preview-scheduler-image-jobs" => {
+                overrides.preview.scheduler.image_jobs =
+                    Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--preview-scheduler-frame-jobs" => {
+                overrides.preview.scheduler.frame_jobs =
+                    Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--preview-scheduler-transcode-jobs" => {
+                overrides.preview.scheduler.transcode_jobs =
+                    Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--preview-scheduler-ffmpeg-threads" => {
+                overrides.preview.scheduler.ffmpeg_threads =
+                    Some(cli_number(&mut index, &args, flag, inline)?)
+            }
             "--tools-ffmpeg" => {
                 overrides.tools.ffmpeg =
                     Some(PathBuf::from(cli_string(&mut index, &args, flag, inline)?))
@@ -1290,6 +1370,11 @@ Options:
   --preview-transcode-enabled <BOOL>  PREVIEW_TRANSCODE_ENABLED
   --preview-transcode-encoder <NAME>  PREVIEW_TRANSCODE_ENCODER
   --preview-transcode-time <SECONDS>  PREVIEW_TRANSCODE_TIME
+  --preview-scheduler-max-jobs <N>    PREVIEW_SCHEDULER_MAX_JOBS
+  --preview-scheduler-image-jobs <N>  PREVIEW_SCHEDULER_IMAGE_JOBS
+  --preview-scheduler-frame-jobs <N>  PREVIEW_SCHEDULER_FRAME_JOBS
+  --preview-scheduler-transcode-jobs <N>  PREVIEW_SCHEDULER_TRANSCODE_JOBS
+  --preview-scheduler-ffmpeg-threads <N>  PREVIEW_SCHEDULER_FFMPEG_THREADS
 
   --tools-ffmpeg <PATH>            FFmpeg binary (TOOLS_FFMPEG)
   --tools-ffprobe <PATH>           FFprobe binary (TOOLS_FFPROBE)
@@ -1497,6 +1582,13 @@ fn positive_u32(key: &str, value: Option<u32>, default: u32) -> Result<u32, Box<
         Some(0) => Err(format!("{key} must be greater than 0").into()),
         Some(value) => Ok(value),
         None => Ok(default),
+    }
+}
+
+fn positive_optional_u32(key: &str, value: Option<u32>) -> Result<Option<u32>, Box<dyn Error>> {
+    match value {
+        Some(0) => Err(format!("{key} must be greater than 0").into()),
+        other => Ok(other),
     }
 }
 
@@ -1902,6 +1994,7 @@ virtual_parent = "Albums"
             "[indexer]",
             "[preview]",
             "[preview.transcode]",
+            "[preview.scheduler]",
             "[tools]",
             "[cache]",
         ] {
@@ -1931,5 +2024,31 @@ virtual_parent = "Albums"
         assert_eq!(tool_list(Some(&raw)), vec!["ffmpeg", "vips", "ffprobe"]);
         assert!(tool_list(None).is_empty());
         assert!(tool_list(Some(&split_list(" , "))).is_empty());
+    }
+
+    #[test]
+    fn scheduler_limits_parse_and_reject_zero() {
+        let raw = r#"
+[preview.scheduler]
+max_jobs = 2
+image_jobs = 1
+frame_jobs = 1
+transcode_jobs = 1
+ffmpeg_threads = 1
+"#;
+        let parsed: Overrides = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.preview.scheduler.max_jobs, Some(2));
+        assert_eq!(parsed.preview.scheduler.transcode_jobs, Some(1));
+        assert_eq!(parsed.preview.scheduler.ffmpeg_threads, Some(1));
+
+        assert!(positive_optional_u32("preview.scheduler.max_jobs", Some(0)).is_err());
+        assert_eq!(
+            positive_optional_u32("preview.scheduler.max_jobs", Some(2)).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            positive_optional_u32("preview.scheduler.max_jobs", None).unwrap(),
+            None
+        );
     }
 }

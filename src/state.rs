@@ -11,7 +11,7 @@ use crate::config::tools::Capabilities;
 use crate::config::{AppConfig, LibraryMode};
 use crate::helpers::secure_link;
 use crate::hubs::sync_tracker::{SyncGuard, SyncTracker};
-use crate::hubs::{IndexHub, ThumbHub, TranscodeHub};
+use crate::hubs::{IndexHub, PreviewScheduler, ThumbHub, TranscodeHub};
 use crate::models::{Album, Media, ROOT_ALBUM_HASH};
 
 /// Shared application state, cloned into every handler by axum.
@@ -30,6 +30,8 @@ pub struct AppState {
     write_gate: Arc<tokio::sync::Mutex<()>>,
     /// Progress broadcast for running index jobs.
     index_hub: IndexHub,
+    /// Shared priority scheduler for every CPU-heavy preview job.
+    preview_scheduler: PreviewScheduler,
     /// Deduplicates concurrent thumbnail generation requests.
     thumb_hub: ThumbHub,
     /// Deduplicates concurrent transcode generation requests.
@@ -88,6 +90,7 @@ impl LoginLimiter {
 
 impl AppState {
     pub fn new(db: SqlitePool, config: Arc<AppConfig>) -> Self {
+        let preview_scheduler = PreviewScheduler::from_config(&config.preview.scheduler);
         Self {
             db,
             config,
@@ -96,8 +99,9 @@ impl AppState {
             write_gate: Arc::new(tokio::sync::Mutex::new(())),
             syncing: SyncTracker::default(),
             index_hub: IndexHub::default(),
-            thumb_hub: ThumbHub::default(),
-            transcode_hub: TranscodeHub::default(),
+            thumb_hub: ThumbHub::new(preview_scheduler.clone()),
+            transcode_hub: TranscodeHub::new(preview_scheduler.clone()),
+            preview_scheduler,
             login_limiter: Arc::new(LoginLimiter::default()),
         }
     }
@@ -294,6 +298,11 @@ impl AppState {
 
     pub(crate) fn index_hub(&self) -> &IndexHub {
         &self.index_hub
+    }
+
+    /// Shared preview priority scheduler.
+    pub fn preview_scheduler(&self) -> &PreviewScheduler {
+        &self.preview_scheduler
     }
 
     /// Shared thumbnail deduplication hub.

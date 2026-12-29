@@ -12,8 +12,11 @@ use tower::ServiceExt;
 use crate::common::{
     app, ffmpeg_available, insert_typed_media, link, root_album_id, send, setup, write_sample_video,
 };
+use wepics_server::config::PreviewSchedulerConfig;
+use wepics_server::hubs::PreviewClass;
 use wepics_server::hubs::transcode::MAX_CONCURRENT_TRANSCODES;
 use wepics_server::models::MediaType;
+use wepics_server::state::AppState;
 
 #[tokio::test]
 async fn transcodes_stream_a_scaled_h264_clip_without_audio() {
@@ -350,6 +353,84 @@ async fn transcodes_require_a_valid_link_and_a_video() {
     let query = link(&state, "root", "aud");
     let (status, _, _) = send(&app, &format!("/transc/v1/root/aud/h144?{query}")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn queued_transcode_is_cancelled_when_viewer_leaves_before_start() {
+    let (dir, base_state) = setup().await;
+
+    if !ffmpeg_available() {
+        return;
+    }
+
+    let root_id = root_album_id(&base_state).await;
+    let source = base_state.config.path.media.join("clip.mp4");
+    if !write_sample_video(&source, 640, 480, 2) {
+        return;
+    }
+    insert_typed_media(
+        &base_state.db,
+        root_id,
+        "clip.mp4",
+        "vid",
+        MediaType::Video,
+        640,
+        480,
+        None,
+        4096,
+    )
+    .await;
+
+    // One transcode slot, occupied by the test so the HTTP request queues.
+    let mut config = (*base_state.config).clone();
+    config.preview.scheduler = PreviewSchedulerConfig {
+        max_jobs: Some(1),
+        transcode_jobs: Some(1),
+        ..PreviewSchedulerConfig::default()
+    };
+    let state = AppState::new(base_state.db.clone(), Arc::new(config));
+    let held = state
+        .preview_scheduler()
+        .acquire(PreviewClass::Transcode)
+        .await;
+
+    let app = app(state.clone());
+    let query = link(&state, "root", "vid");
+    let uri = format!("/transc/v1/root/vid/h144?{query}");
+
+    let request = Request::builder()
+        .uri(uri.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Drop the response stream before the job gets its slot.
+    drop(response.into_body().into_data_stream());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let cached = state
+        .config
+        .transcode_dir()
+        .join("h144")
+        .join("10s")
+        .join("vid.mp4");
+    assert!(
+        !cached.exists(),
+        "a queued transcode without viewers must not start"
+    );
+    assert_eq!(state.preview_scheduler().snapshot().active, [0, 0, 0]);
+    assert_eq!(state.preview_scheduler().snapshot().queued, [0, 0, 0]);
+
+    // A later request starts a fresh job and completes normally.
+    let (status, _, body) = send(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.len() > 1_000);
+    assert!(cached.is_file());
 
     drop(dir);
 }

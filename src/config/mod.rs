@@ -36,6 +36,14 @@
 //! enabled = true
 //! time = 10
 //!
+//! [preview.scheduler]
+//! # Omitted keys use adaptive defaults from the logical CPU count.
+//! # max_jobs = 2
+//! # image_jobs = 2
+//! # frame_jobs = 1
+//! # transcode_jobs = 1
+//! # ffmpeg_threads = 1
+//!
 //! [tools]
 //! # ffmpeg = "tools/ffmpeg/ffmpeg"
 //!
@@ -333,6 +341,33 @@ pub struct PreviewConfig {
     /// steps snaps up to the next one.
     pub sizes: Vec<u32>,
     pub transcode: TranscodeConfig,
+    pub scheduler: PreviewSchedulerConfig,
+}
+
+/// Optional overrides for the adaptive preview priority scheduler.
+///
+/// `None` means "derive from the number of logical CPUs". Scheduler limits are
+/// in concurrently running preview jobs; `ffmpeg_threads` caps FFmpeg's own
+/// decoder/filter/encoder thread count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreviewSchedulerConfig {
+    pub max_jobs: Option<u32>,
+    pub image_jobs: Option<u32>,
+    pub frame_jobs: Option<u32>,
+    pub transcode_jobs: Option<u32>,
+    pub ffmpeg_threads: Option<u32>,
+}
+
+impl PreviewSchedulerConfig {
+    /// FFmpeg thread cap used for frame extraction and video transcodes.
+    pub fn effective_ffmpeg_threads(&self) -> u32 {
+        self.ffmpeg_threads.unwrap_or_else(|| {
+            let cores = std::thread::available_parallelism()
+                .map(|cores| cores.get())
+                .unwrap_or(1);
+            if cores <= 2 { 1 } else { 2 }
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -446,6 +481,7 @@ impl AppConfig {
                     encoder: None,
                     seconds: DEFAULT_TRANSCODE_SECONDS,
                 },
+                scheduler: PreviewSchedulerConfig::default(),
             },
             tools: ToolsConfig {
                 ffmpeg: PathBuf::from("ffmpeg"),

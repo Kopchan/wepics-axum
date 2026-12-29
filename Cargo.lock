@@ -5308,6 +5308,7 @@ dependencies = [
  "ico",
  "image",
  "imagesize",
+ "libc",
  "lofty",
  "matroska",
  "mime_guess",

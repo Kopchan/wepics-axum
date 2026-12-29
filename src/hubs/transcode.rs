@@ -6,9 +6,13 @@
 //! task, so closing a viewer connection neither stops FFmpeg nor throws the
 //! result away: the clip is still written to the cache for later requests.
 //!
-//! At most [`MAX_CONCURRENT_TRANSCODES`] FFmpeg processes run at a time. Jobs
-//! beyond that wait for a permit instead of spawning more encoders, which keeps
-//! high-resolution videos from exhausting CPU and RAM.
+//! Transcodes are the lowest-priority preview class in
+//! [`PreviewScheduler`](super::PreviewScheduler): queued jobs wait for image
+//! renders and frame extractions and start only when a transcode slot is free.
+//! The scheduler's adaptive per-class limit replaces the old fixed semaphore.
+//! Jobs beyond the budget wait without spawning FFmpeg; if all viewers of a
+//! still-queued job disappear, it is cancelled. A transcode that has already
+//! started is never interrupted (variant A) and still fills the cache.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,22 +26,22 @@ use axum::body::Bytes;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, watch};
 use tokio_stream::Stream;
 
-/// How many FFmpeg encoders may run at the same time.
-///
-/// One job already decodes and encodes a high-resolution video with several
-/// threads, so a larger number starves the machine of CPU and RAM.
+use super::scheduler::{PreviewClass, PreviewScheduler};
+
+/// Legacy cap kept for diagnostics/tests. The effective limit comes from
+/// [`PreviewScheduler`] (adaptive, overridable via `[preview.scheduler]`).
 pub const MAX_CONCURRENT_TRANSCODES: usize = 2;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Deduplicates concurrent transcodes and caps how many run in parallel.
+/// Deduplicates concurrent transcodes and schedules them at low priority.
 #[derive(Clone)]
 pub struct TranscodeHub {
     in_flight: Arc<Mutex<HashMap<String, Arc<ActiveTranscode>>>>,
-    semaphore: Arc<Semaphore>,
+    scheduler: PreviewScheduler,
     running: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
 }
@@ -46,6 +50,10 @@ struct ActiveTranscode {
     state: Mutex<TranscodeState>,
     /// Publishes [`TranscodeState::version`] so waiting streams wake up.
     notify: watch::Sender<u64>,
+    /// Number of live [`HubTranscodeStream`] subscribers.
+    subscribers: AtomicUsize,
+    /// Wakes a queued job when its last subscriber disappears.
+    cancel: Notify,
 }
 
 struct TranscodeState {
@@ -54,6 +62,10 @@ struct TranscodeState {
     status: TranscodeStatus,
     /// Incremented under the state lock on every buffer or status change.
     version: u64,
+    /// Once FFmpeg starts, viewer loss no longer cancels the job.
+    started: bool,
+    /// Set while the job is still queued and all viewers went away.
+    cancelled: bool,
 }
 
 #[derive(Clone)]
@@ -70,9 +82,56 @@ impl ActiveTranscode {
                 buffer: Vec::new(),
                 status: TranscodeStatus::Running,
                 version: 0,
+                started: false,
+                cancelled: false,
             }),
             notify: watch::channel(0).0,
+            subscribers: AtomicUsize::new(0),
+            cancel: Notify::new(),
         }
+    }
+
+    fn add_subscriber(&self) {
+        self.subscribers.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn remove_subscriber(&self) {
+        let previous = self.subscribers.fetch_sub(1, Ordering::SeqCst);
+        if previous == 1 {
+            self.cancel_if_queued();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    /// Marks a still-queued job cancelled and wakes its scheduler wait.
+    fn cancel_if_queued(&self) {
+        let version = {
+            let mut state = self.lock();
+            if state.started || state.cancelled || !matches!(state.status, TranscodeStatus::Running)
+            {
+                return;
+            }
+            state.cancelled = true;
+            state.status = TranscodeStatus::Failed("preview request cancelled".into());
+            state.version += 1;
+            state.version
+        };
+        self.publish(version);
+        self.cancel.notify_one();
+    }
+
+    /// Transitions a granted job to "started" unless it was cancelled while
+    /// queued.
+    fn try_start(&self) -> bool {
+        let mut state = self.lock();
+        if state.cancelled {
+            return false;
+        }
+        state.started = true;
+        true
     }
 
     fn lock(&self) -> MutexGuard<'_, TranscodeState> {
@@ -134,6 +193,7 @@ impl ActiveTranscode {
 struct InFlightGuard {
     in_flight: Arc<Mutex<HashMap<String, Arc<ActiveTranscode>>>>,
     key: String,
+    job: Arc<ActiveTranscode>,
 }
 
 impl Drop for InFlightGuard {
@@ -142,7 +202,12 @@ impl Drop for InFlightGuard {
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.remove(&self.key);
+        if map
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.job))
+        {
+            map.remove(&self.key);
+        }
     }
 }
 
@@ -167,16 +232,24 @@ impl Drop for RunningGuard {
 
 impl Default for TranscodeHub {
     fn default() -> Self {
-        Self {
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
-            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSCODES)),
-            running: Arc::new(AtomicUsize::new(0)),
-            peak: Arc::new(AtomicUsize::new(0)),
-        }
+        Self::new(PreviewScheduler::default())
     }
 }
 
 impl TranscodeHub {
+    pub fn new(scheduler: PreviewScheduler) -> Self {
+        Self {
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            scheduler,
+            running: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn scheduler(&self) -> &PreviewScheduler {
+        &self.scheduler
+    }
+
     /// Number of FFmpeg jobs running right now.
     pub fn running(&self) -> usize {
         self.running.load(Ordering::SeqCst)
@@ -203,58 +276,70 @@ impl TranscodeHub {
     where
         F: FnOnce() -> Result<Child, String> + Send + 'static,
     {
+        let mut spawn_job = false;
         let job = {
             let mut map = self
                 .in_flight
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            if let Some(existing) = map.get(&key) {
+            if let Some(existing) = map.get(&key)
+                && !existing.is_cancelled()
+            {
+                existing.add_subscriber();
                 Arc::clone(existing)
             } else {
                 let job = Arc::new(ActiveTranscode::new());
+                job.add_subscriber();
+                // A cancelled job may still be waiting for its slot; replacing
+                // the map entry lets a new request start independently. Its
+                // old InFlightGuard compares pointers before removing.
                 map.insert(key.clone(), Arc::clone(&job));
-
-                let guard = InFlightGuard {
-                    in_flight: Arc::clone(&self.in_flight),
-                    key,
-                };
-                let job_background = Arc::clone(&job);
-                let semaphore = Arc::clone(&self.semaphore);
-                let running = Arc::clone(&self.running);
-                let peak = Arc::clone(&self.peak);
-
-                tokio::spawn(async move {
-                    // The guard lives in the task: a dropped HTTP response only
-                    // drops its stream, never the encoder.
-                    let _guard = guard;
-                    run_transcode_job(
-                        job_background,
-                        semaphore,
-                        running,
-                        peak,
-                        cache_dir,
-                        final_path,
-                        spawn_fn,
-                    )
-                    .await;
-                });
-
+                spawn_job = true;
                 job
             }
         };
+
+        if spawn_job {
+            let guard = InFlightGuard {
+                in_flight: Arc::clone(&self.in_flight),
+                key,
+                job: Arc::clone(&job),
+            };
+            let job_background = Arc::clone(&job);
+            let scheduler = self.scheduler.clone();
+            let running = Arc::clone(&self.running);
+            let peak = Arc::clone(&self.peak);
+
+            tokio::spawn(async move {
+                // The guard lives in the task: a dropped HTTP response only
+                // drops its stream, never an already-running encoder.
+                let _guard = guard;
+                run_transcode_job(
+                    job_background,
+                    scheduler,
+                    running,
+                    peak,
+                    cache_dir,
+                    final_path,
+                    spawn_fn,
+                )
+                .await;
+            });
+        }
 
         HubTranscodeStream {
             job,
             offset: 0,
             wait_fut: None,
+            tracked: true,
         }
     }
 }
 
 async fn run_transcode_job<F>(
     job: Arc<ActiveTranscode>,
-    semaphore: Arc<Semaphore>,
+    scheduler: PreviewScheduler,
     running: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     cache_dir: PathBuf,
@@ -263,10 +348,29 @@ async fn run_transcode_job<F>(
 ) where
     F: FnOnce() -> Result<Child, String>,
 {
-    let _permit = match semaphore.acquire_owned().await {
-        Ok(permit) => permit,
-        Err(_) => return job.fail("transcode queue is closed".into()),
+    if job.is_cancelled() {
+        job.fail("preview request cancelled".into());
+        return;
+    }
+
+    let cancel = job.cancel.notified();
+    tokio::pin!(cancel);
+    let _permit = tokio::select! {
+        permit = scheduler.acquire(PreviewClass::Transcode) => permit,
+        _ = &mut cancel => {
+            job.fail("preview request cancelled".into());
+            return;
+        }
     };
+
+    // A cancellation can race with permit grant; never start FFmpeg in that
+    // case.
+    if !job.try_start() {
+        drop(_permit);
+        job.fail("preview request cancelled".into());
+        return;
+    }
+
     let _running = RunningGuard::enter(running, peak);
 
     // While this job was queued another request may have produced the clip.
@@ -382,6 +486,17 @@ pub struct HubTranscodeStream {
     job: Arc<ActiveTranscode>,
     offset: usize,
     wait_fut: Option<WaitFuture>,
+    /// Production streams own a subscriber count; unit tests constructing the
+    /// struct directly leave this `false`.
+    tracked: bool,
+}
+
+impl Drop for HubTranscodeStream {
+    fn drop(&mut self) {
+        if self.tracked {
+            self.job.remove_subscriber();
+        }
+    }
 }
 
 enum Action {
@@ -464,6 +579,7 @@ mod tests {
             job: Arc::clone(&job),
             offset: 0,
             wait_fut: None,
+            tracked: false,
         };
 
         let chunk = stream.next().await.unwrap().unwrap();
@@ -484,6 +600,7 @@ mod tests {
             job: Arc::clone(&job),
             offset: 0,
             wait_fut: None,
+            tracked: false,
         };
 
         let producer = tokio::spawn({
@@ -509,6 +626,7 @@ mod tests {
             job,
             offset: 0,
             wait_fut: None,
+            tracked: false,
         };
 
         assert!(stream.next().await.is_none());
@@ -522,6 +640,7 @@ mod tests {
             job,
             offset: 0,
             wait_fut: None,
+            tracked: false,
         };
 
         let error = stream.next().await.unwrap().unwrap_err();

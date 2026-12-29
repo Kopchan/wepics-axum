@@ -202,4 +202,11 @@ mod delay_load {
 fn tune() {
     vips::set_max_operations(0);
     vips::set_max_mem_bytes(0);
+    // Keep each libvips operation from consuming every core; the preview
+    // scheduler already runs several image jobs in parallel when CPU headroom
+    // exists. On small machines one internal thread leaves room for API work.
+    let cores = std::thread::available_parallelism()
+        .map(|cores| cores.get())
+        .unwrap_or(1);
+    vips::set_concurrency(if cores <= 4 { 1 } else { 2 });
 }

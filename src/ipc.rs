@@ -23,7 +23,9 @@ use crate::auth::Viewer;
 use crate::config::LibraryMode;
 use crate::controllers::v1::types::{AlbumQuery, MediaListQuery};
 use crate::error::AppError;
+use crate::helpers::process::spawn_preview_thread;
 use crate::helpers::thumb::{NO_COVER, parse_spec, render, render_cover};
+use crate::hubs::PreviewClass;
 use crate::models::{Media, MediaType};
 use crate::resolvers::{resolve_album, resolve_media};
 use crate::state::AppState;
@@ -327,12 +329,12 @@ async fn thumb_path(
         let media_type = media.r#type;
         state
             .thumb_hub()
-            .get_or_generate(key, move || async move {
+            .get_or_generate_class(PreviewClass::Image, key, move || async move {
                 if is_file(&target).await {
                     return Ok(Vec::new());
                 }
                 let source = render_source;
-                let bytes = tokio::task::spawn_blocking(move || match media_type {
+                let bytes = spawn_preview_thread("thumb", move || match media_type {
                     MediaType::Audio => render_cover(&source, direction, size),
                     _ => render(&source, direction, size, width, height),
                 })
@@ -415,6 +417,7 @@ async fn transcode_path(
         let target = cached_path.clone();
         let source_width = media.width;
         let source_height = media.height;
+        let threads = state.config.preview.scheduler.effective_ffmpeg_threads();
         let mut stream = state.transcode_hub().subscribe(
             cache_key,
             variant_dir,
@@ -430,6 +433,7 @@ async fn transcode_path(
                         source_height,
                         seconds,
                         encoder,
+                        threads,
                     },
                 )
             },
@@ -466,14 +470,15 @@ async fn ensure_frame(state: &AppState, source: PathBuf, media: &Media) -> Resul
     let target = frame.clone();
     let ffmpeg = state.config.tools.ffmpeg.clone();
     let duration = media.duration_sec;
+    let threads = state.config.preview.scheduler.effective_ffmpeg_threads();
     state
         .thumb_hub()
-        .get_or_generate(key, move || async move {
+        .get_or_generate_class(PreviewClass::VideoFrame, key, move || async move {
             if is_file(&target).await {
                 return Ok(Vec::new());
             }
-            let bytes = tokio::task::spawn_blocking(move || {
-                crate::helpers::video::extract_frame(&ffmpeg, &source, duration)
+            let bytes = spawn_preview_thread("frame", move || {
+                crate::helpers::video::extract_frame(&ffmpeg, &source, duration, threads)
             })
             .await
             .map_err(|err| format!("frame worker failed: {err}"))??;

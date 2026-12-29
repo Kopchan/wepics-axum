@@ -20,7 +20,9 @@ use axum::response::Response;
 use crate::access::can_view_album;
 use crate::auth::Viewer;
 use crate::error::AppError;
+use crate::helpers::process::spawn_preview_thread;
 use crate::helpers::thumb::{NO_COVER, parse_spec, render, render_cover};
+use crate::hubs::PreviewClass;
 use crate::models::{Media, MediaType};
 use crate::resolvers::{resolve_album, resolve_media};
 use crate::state::AppState;
@@ -136,13 +138,13 @@ pub async fn get_thumb(
 
     let shared_bytes = state
         .thumb_hub()
-        .get_or_generate(key, move || async move {
-            // Повторная проверка на случай, если файл появился за микросекунду до входа в хаб
+        .get_or_generate_class(PreviewClass::Image, key, move || async move {
+            // Another request may have finished while this job was queued.
             if let Ok(existing) = tokio::fs::read(&cache_path_clone).await {
                 return Ok(existing);
             }
 
-            let bytes = tokio::task::spawn_blocking(move || match media_type {
+            let bytes = spawn_preview_thread("thumb", move || match media_type {
                 MediaType::Audio => render_cover(&render_source, direction, size),
                 _ => render(&render_source, direction, size, width, height),
             })
@@ -194,17 +196,18 @@ async fn ensure_frame(state: &AppState, source: PathBuf, media: &Media) -> Resul
     let target = frame.clone();
     let ffmpeg = state.config.tools.ffmpeg.clone();
     let duration = media.duration_sec;
+    let threads = state.config.preview.scheduler.effective_ffmpeg_threads();
 
     state
         .thumb_hub()
-        .get_or_generate(key, move || async move {
+        .get_or_generate_class(PreviewClass::VideoFrame, key, move || async move {
             // Another request may have finished while this one waited for the hub.
             if is_file(&target).await {
                 return Ok(Vec::new());
             }
 
-            let bytes = tokio::task::spawn_blocking(move || {
-                crate::helpers::video::extract_frame(&ffmpeg, &source, duration)
+            let bytes = spawn_preview_thread("frame", move || {
+                crate::helpers::video::extract_frame(&ffmpeg, &source, duration, threads)
             })
             .await
             .map_err(|err| format!("frame worker failed: {err}"))??;

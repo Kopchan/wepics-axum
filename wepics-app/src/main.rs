@@ -1120,6 +1120,31 @@ impl AppState {
         let bottom = scroll_y + vh * 1.5 + PAD_Y;
         let left = (scroll_x - vw * 0.5 - PAD_X).max(0.0);
         let right = scroll_x + vw * 1.5 + PAD_X;
+        self.indices_in_rect(top, bottom, left, right)
+    }
+
+    /// Indices intersecting the actual viewport (no prefetch margin).
+    ///
+    /// Video transcodes are expensive, so only cards the user can currently
+    /// see may start one; thumbnails keep their small prefetch margin.
+    fn video_indices(&self) -> Vec<(usize, f32, f32)> {
+        if self.items.is_empty() || self.layout.width_bucket == 0 {
+            return Vec::new();
+        }
+        let scroll_y = self.scroll_y.get().max(0.0);
+        let scroll_x = self.scroll_x.get().max(0.0);
+        let vh = self.viewport_h.get().max(100.0);
+        let vw = self.viewport_w.get().max(100.0);
+        self.indices_in_rect(scroll_y, scroll_y + vh, scroll_x, scroll_x + vw)
+    }
+
+    fn indices_in_rect(
+        &self,
+        top: f32,
+        bottom: f32,
+        left: f32,
+        right: f32,
+    ) -> Vec<(usize, f32, f32)> {
         let mut wanted = Vec::new();
         match (self.mode, self.orientation) {
             (LayoutMode::Justified, Orientation::Vertical) => {
@@ -1308,7 +1333,7 @@ impl AppState {
 
     fn manage_videos(&mut self) -> bool {
         let mut changed = false;
-        let visible = self.visible_indices();
+        let visible = self.video_indices();
         let mut active = HashSet::new();
         for (idx, _, _) in visible {
             let Some(item) = self.items.get(idx).cloned() else {
@@ -1373,8 +1398,9 @@ impl AppState {
                 player.pause();
                 changed = true;
             }
-            self.video_ready.remove(&key);
         }
+        // Drop completed file paths for cards that scrolled out of view.
+        self.video_ready.retain(|key, _| active.contains(key));
         let failed: Vec<String> = self
             .videos
             .iter()

@@ -15,7 +15,10 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::helpers::process::{hide_console, hide_tokio_console};
+use crate::helpers::process::{
+    ProcessPriority, hide_console, hide_tokio_console, lower_command_priority,
+    lower_tokio_command_priority,
+};
 
 use matroska::Settings as MatroskaSettings;
 use mp4parse::{CodecType, SampleEntry};
@@ -747,26 +750,28 @@ pub fn extract_frame(
     ffmpeg: &Path,
     source: &Path,
     duration_sec: Option<f64>,
+    threads: u32,
 ) -> Result<Vec<u8>, String> {
     let seek = frame_timestamp(duration_sec);
+    let threads = threads.max(1);
     let mut errors = Vec::new();
 
     // Significant frame: let FFmpeg score a short run of frames and keep the
     // one that best represents the scene.
-    match run_png(ffmpeg, source, seek, Some("thumbnail=100")) {
+    match run_png(ffmpeg, source, seek, Some("thumbnail=100"), threads) {
         Ok(bytes) => return Ok(bytes),
         Err(err) => errors.push(err),
     }
 
     // Plain frame at the fallback timestamp.
-    match run_png(ffmpeg, source, seek, None) {
+    match run_png(ffmpeg, source, seek, None, threads) {
         Ok(bytes) => return Ok(bytes),
         Err(err) => errors.push(err),
     }
 
     // Some very short or badly seekable files have no frame at the timestamp.
     if seek > 0.0 {
-        match run_png(ffmpeg, source, 0.0, None) {
+        match run_png(ffmpeg, source, 0.0, None, threads) {
             Ok(bytes) => return Ok(bytes),
             Err(err) => errors.push(err),
         }
@@ -796,15 +801,21 @@ fn run_png(
     source: &Path,
     seek: f64,
     filter: Option<&str>,
+    threads: u32,
 ) -> Result<Vec<u8>, String> {
     let mut command = Command::new(ffmpeg);
     hide_console(&mut command);
+    lower_command_priority(&mut command, ProcessPriority::BelowNormal);
+    let threads = threads.max(1).to_string();
     command
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .args(["-filter_threads", &threads])
+        .args(["-threads", &threads])
         .arg("-ss")
         .arg(format!("{seek:.3}"))
         .arg("-i")
         .arg(source)
+        .args(["-threads", &threads])
         .args(["-map", "0:V:0"]);
 
     if let Some(filter) = filter {
@@ -854,6 +865,8 @@ pub struct TranscodeRequest<'a> {
     /// Clip length in seconds (`preview.transcode.time`).
     pub seconds: u32,
     pub encoder: VideoEncoder,
+    /// FFmpeg decode/filter/encode thread cap (`preview.scheduler.ffmpeg_threads`).
+    pub threads: u32,
 }
 
 /// Output size after capping one axis and keeping both axes even.
@@ -923,10 +936,15 @@ pub fn spawn_transcode(
 
     let mut command = tokio::process::Command::new(ffmpeg);
     hide_tokio_console(&mut command);
+    lower_tokio_command_priority(&mut command, ProcessPriority::Idle);
+    let threads = request.threads.max(1).to_string();
     command
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .args(["-filter_threads", &threads])
+        .args(["-threads", &threads])
         .arg("-i")
         .arg(request.source)
+        .args(["-threads", &threads])
         .args([
             "-map",
             "0:V:0",

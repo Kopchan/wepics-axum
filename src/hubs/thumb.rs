@@ -1,21 +1,36 @@
+//! Deduplicated thumbnail/frame generation scheduled by priority class.
+//!
+//! Identical keys share one background task. The shared
+//! [`PreviewScheduler`](super::PreviewScheduler) bounds concurrency and runs
+//! image renders above video-frame extraction. If every caller waiting for a
+//! queued task disappears, the task is discarded before it starts.
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
+use super::scheduler::{PreviewClass, PreviewScheduler};
+
 type ThumbPayload = Result<Arc<Vec<u8>>, String>;
 
-/// Deduplicates concurrent thumbnail generation requests for the same key.
-#[derive(Clone, Default)]
+/// Deduplicates concurrent thumbnail/frame generation requests for the same key.
+#[derive(Clone)]
 pub struct ThumbHub {
-    in_flight: Arc<Mutex<HashMap<String, watch::Receiver<Option<ThumbPayload>>>>>,
+    in_flight: Arc<Mutex<HashMap<String, Arc<ActiveThumb>>>>,
+    scheduler: PreviewScheduler,
 }
 
-/// RAII-охранник: гарантированно удаляет ключ из мапы при выходе из области видимости
-/// (включая штатное завершение, ошибку или панику внутри задачи).
+struct ActiveThumb {
+    tx: watch::Sender<Option<ThumbPayload>>,
+}
+
+/// Removes the map entry when the generation task ends, unless a newer job
+/// replaced it first.
 struct InFlightGuard {
-    in_flight: Arc<Mutex<HashMap<String, watch::Receiver<Option<ThumbPayload>>>>>,
+    in_flight: Arc<Mutex<HashMap<String, Arc<ActiveThumb>>>>,
     key: String,
+    job: Arc<ActiveThumb>,
 }
 
 impl Drop for InFlightGuard {
@@ -24,14 +39,51 @@ impl Drop for InFlightGuard {
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.remove(&self.key);
+        if map
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.job))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+impl Default for ThumbHub {
+    fn default() -> Self {
+        Self::new(PreviewScheduler::default())
     }
 }
 
 impl ThumbHub {
-    /// Возвращает готовые байты из активной задачи или запускает новую в фоне.
+    pub fn new(scheduler: PreviewScheduler) -> Self {
+        Self {
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            scheduler,
+        }
+    }
+
+    pub fn scheduler(&self) -> &PreviewScheduler {
+        &self.scheduler
+    }
+
+    /// Backwards-compatible entry point used by tests and still-image callers.
     pub async fn get_or_generate<F, Fut>(
         &self,
+        key: String,
+        generator: F,
+    ) -> Result<Arc<Vec<u8>>, String>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+    {
+        self.get_or_generate_class(PreviewClass::Image, key, generator)
+            .await
+    }
+
+    /// Gets or generates `key` in the given priority class.
+    pub async fn get_or_generate_class<F, Fut>(
+        &self,
+        class: PreviewClass,
         key: String,
         generator: F,
     ) -> Result<Arc<Vec<u8>>, String>
@@ -45,34 +97,43 @@ impl ThumbHub {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            if let Some(existing_rx) = map.get(&key) {
-                // Задача уже идет — просто берем копию приемника
-                existing_rx.clone()
+            if let Some(existing) = map.get(&key) {
+                existing.tx.subscribe()
             } else {
-                // Мы первые: создаем канал и регистрируем задачу
                 let (tx, rx) = watch::channel(None);
-                map.insert(key.clone(), rx.clone());
+                let job = Arc::new(ActiveThumb { tx });
+                map.insert(key.clone(), Arc::clone(&job));
 
                 let guard = InFlightGuard {
                     in_flight: Arc::clone(&self.in_flight),
                     key,
+                    job: Arc::clone(&job),
                 };
+                let scheduler = self.scheduler.clone();
 
-                // Запускаем в отдельном task, чтобы обрыв соединения первым клиентом не отменил работу
                 tokio::spawn(async move {
-                    // Перемещаем guard внутрь задачи: он сработает ровно в момент её завершения
                     let _guard = guard;
 
+                    // Wait for a scheduler slot. If every waiting caller has
+                    // dropped, discard the queued job instead of spending CPU.
+                    let permit = tokio::select! {
+                        permit = scheduler.acquire(class) => permit,
+                        _ = job.tx.closed() => return,
+                    };
+                    if job.tx.receiver_count() == 0 {
+                        drop(permit);
+                        return;
+                    }
+
                     let outcome = generator().await.map(Arc::new);
-                    // Отправляем результат всем подписчикам (игнорируем ошибку, если все клиенты ушли)
-                    let _ = tx.send(Some(outcome));
+                    let _ = job.tx.send(Some(outcome));
+                    drop(permit);
                 });
 
                 rx
             }
         };
 
-        // Все клиенты (и первый, и последующие) одинаково ждут результат из канала
         loop {
             if let Some(result) = rx.borrow().clone() {
                 return result;

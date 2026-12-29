@@ -303,6 +303,28 @@ candidates with a one-frame encode; hardware encoders are preferred when
 available. The bundled LGPL FFmpeg has no `libx264`, but it includes OpenH264.
 See [MEDIA_TOOLS.md](MEDIA_TOOLS.md) for encoder order and licensing.
 
+### `[preview.scheduler]`
+
+Preview work has strict priority: API handlers are never queued; static image
+previews run above video frame extraction, which runs above video transcodes.
+Cache hits bypass the scheduler. The adaptive defaults depend on the number of
+logical CPUs (one core uses one job per class with single-threaded FFmpeg).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_jobs` | auto | Preview budget for same-or-higher-priority jobs. Omitted/auto leaves CPU headroom for API work; on one core it is still 1. |
+| `image_jobs` | auto | Maximum concurrent libvips image previews. |
+| `frame_jobs` | auto | Maximum concurrent FFmpeg video-frame extractions. |
+| `transcode_jobs` | auto | Maximum concurrent FFmpeg video transcodes. |
+| `ffmpeg_threads` | auto | FFmpeg decoder/filter/encoder thread cap. Auto uses 1 on 1–2 cores, otherwise 2. |
+
+An explicit value must be greater than zero; omit the key for auto. A
+higher-priority job may start while a lower-priority job is already running
+(the running transcode is not killed or paused), while lower-priority jobs
+never start ahead of queued higher-priority work. FFmpeg children run with a
+lower OS priority than API threads, and queued jobs whose viewers have all
+disconnected are cancelled before starting.
+
 ## `[tools]`
 
 | Key | Default | Meaning |
@@ -665,6 +687,9 @@ Examples:
 | `path.data` | `PATH_DATA` | `--path-data` |
 | `indexer.video_codecs` | `INDEXER_VIDEO_CODECS` | `--indexer-video-codecs` |
 | `preview.transcode.time` | `PREVIEW_TRANSCODE_TIME` | `--preview-transcode-time` |
+| `preview.scheduler.max_jobs` | `PREVIEW_SCHEDULER_MAX_JOBS` | `--preview-scheduler-max-jobs` |
+| `preview.scheduler.frame_jobs` | `PREVIEW_SCHEDULER_FRAME_JOBS` | `--preview-scheduler-frame-jobs` |
+| `preview.scheduler.transcode_jobs` | `PREVIEW_SCHEDULER_TRANSCODE_JOBS` | `--preview-scheduler-transcode-jobs` |
 | `tools.ffmpeg` | `TOOLS_FFMPEG` | `--tools-ffmpeg` |
 | `cache.static_recheck_ms` | `CACHE_STATIC_RECHECK_MS` | `--cache-static-recheck-ms` |
 
@@ -757,6 +782,8 @@ Common validation rules:
   and `preview.transcode.time` must be greater than zero.
 - `preview.sizes` must be non-empty and positive; entries are sorted and
   deduplicated.
+- Explicit `preview.scheduler.*` values must be greater than zero; omitted
+  keys use the adaptive CPU-based defaults.
 - `log.default` and `log.modules.<name>.sinks` must be non-empty and reference
   existing sinks.
 - Log names must be lowercase `[a-z][a-z0-9_]*` without `__`.

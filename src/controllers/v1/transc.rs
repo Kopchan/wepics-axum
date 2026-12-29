@@ -132,6 +132,7 @@ pub async fn get_transcode(
     let ffmpeg_bin = state.config.tools.ffmpeg.clone();
     let source_width = media.width;
     let source_height = media.height;
+    let threads = state.config.preview.scheduler.effective_ffmpeg_threads();
     let stream = state
         .transcode_hub()
         .subscribe(cache_key, variant_dir, cached_path, move || {
@@ -145,6 +146,7 @@ pub async fn get_transcode(
                     source_height,
                     seconds,
                     encoder,
+                    threads,
                 },
             )
         });
