@@ -740,12 +740,13 @@ pub fn parse_probe(json: &[u8]) -> Option<VideoMeta> {
     })
 }
 
-/// Extracts one representative frame and returns it as lossless PNG.
+/// Extracts one frame and returns it as lossless PNG.
 ///
-/// The `thumbnail` filter picks the most representative frame of a short
-/// window; when that is unavailable the frame at the fallback timestamp (the
-/// second second by default) is used. An attached container picture is the
-/// last resort. Runs on a blocking thread: it starts an external process.
+/// We deliberately decode only the single frame at the seek timestamp instead
+/// of running FFmpeg's `thumbnail=100` scanner: that scanner decodes up to a
+/// hundred frames through the source, which is far too much I/O when the
+/// original lives on a slow NAS. One frame at the target timestamp is fast and
+/// predictable; only if that fails do we retry at the start of the clip.
 pub fn extract_frame(
     ffmpeg: &Path,
     source: &Path,
@@ -756,22 +757,14 @@ pub fn extract_frame(
     let threads = threads.max(1);
     let mut errors = Vec::new();
 
-    // Significant frame: let FFmpeg score a short run of frames and keep the
-    // one that best represents the scene.
-    match run_png(ffmpeg, source, seek, Some("thumbnail=100"), threads) {
-        Ok(bytes) => return Ok(bytes),
-        Err(err) => errors.push(err),
-    }
-
-    // Plain frame at the fallback timestamp.
-    match run_png(ffmpeg, source, seek, None, threads) {
+    match run_png(ffmpeg, source, seek, threads) {
         Ok(bytes) => return Ok(bytes),
         Err(err) => errors.push(err),
     }
 
     // Some very short or badly seekable files have no frame at the timestamp.
     if seek > 0.0 {
-        match run_png(ffmpeg, source, 0.0, None, threads) {
+        match run_png(ffmpeg, source, 0.0, threads) {
             Ok(bytes) => return Ok(bytes),
             Err(err) => errors.push(err),
         }
@@ -796,13 +789,7 @@ pub fn frame_timestamp(duration_sec: Option<f64>) -> f64 {
     }
 }
 
-fn run_png(
-    ffmpeg: &Path,
-    source: &Path,
-    seek: f64,
-    filter: Option<&str>,
-    threads: u32,
-) -> Result<Vec<u8>, String> {
+fn run_png(ffmpeg: &Path, source: &Path, seek: f64, threads: u32) -> Result<Vec<u8>, String> {
     let mut command = Command::new(ffmpeg);
     hide_console(&mut command);
     lower_command_priority(&mut command, ProcessPriority::BelowNormal);
@@ -816,24 +803,20 @@ fn run_png(
         .arg("-i")
         .arg(source)
         .args(["-threads", &threads])
-        .args(["-map", "0:V:0"]);
-
-    if let Some(filter) = filter {
-        command.args(["-vf", filter]);
-    }
-
-    command.args([
-        "-frames:v",
-        "1",
-        "-an",
-        "-sn",
-        "-dn",
-        "-f",
-        "image2pipe",
-        "-c:v",
-        "png",
-        "pipe:1",
-    ]);
+        .args([
+            "-map",
+            "0:V:0",
+            "-frames:v",
+            "1",
+            "-an",
+            "-sn",
+            "-dn",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "png",
+            "pipe:1",
+        ]);
 
     let output = command
         .stdin(Stdio::null())

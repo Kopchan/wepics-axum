@@ -399,6 +399,26 @@ struct ThumbStat {
     via: Option<&'static str>,
 }
 
+struct VideoMonitor {
+    state: String,
+    buffering_since: Option<Instant>,
+    last_time: f64,
+    last_progress: Instant,
+    stalled_logged: bool,
+}
+
+impl VideoMonitor {
+    fn new(state: String, time: f64, now: Instant) -> Self {
+        Self {
+            state,
+            buffering_since: None,
+            last_time: time,
+            last_progress: now,
+            stalled_logged: false,
+        }
+    }
+}
+
 struct FpsMeter {
     started: Instant,
     last_frame: Option<Instant>,
@@ -1002,10 +1022,12 @@ struct AppState {
     failed_images: HashSet<String>,
     videos: HashMap<String, Player>,
     video_failed: HashSet<String>,
+    video_monitor: HashMap<String, VideoMonitor>,
     thumb_stats: HashMap<String, ThumbStat>,
     ready_count: usize,
     last_report: f64,
     last_video_tick: f64,
+    last_video_health_report: f64,
     last_fps_tick: f64,
     fps: Arc<Mutex<FpsMeter>>,
 }
@@ -1077,10 +1099,12 @@ impl AppState {
             failed_images: HashSet::new(),
             videos: HashMap::new(),
             video_failed: HashSet::new(),
+            video_monitor: HashMap::new(),
             thumb_stats: HashMap::new(),
             ready_count: 0,
             last_report: -100.0,
             last_video_tick: -100.0,
+            last_video_health_report: -100.0,
             last_fps_tick: -100.0,
             fps,
         }
@@ -1142,6 +1166,7 @@ impl AppState {
         self.failed_images.clear();
         self.videos.clear();
         self.video_failed.clear();
+        self.video_monitor.clear();
         self.video_queue.clear();
         self.video_ready.clear();
         self.thumb_stats.clear();
@@ -1477,7 +1502,21 @@ impl AppState {
 
     fn request_visible_thumbs(&mut self) {
         let wanted = self.visible_indices();
+        // Image thumbnails keep the small prefetch margin; video thumbnails
+        // need an FFmpeg frame from the original (often on a slow NAS), so
+        // only cards actually in the viewport may request them.
+        let visible_now: HashSet<usize> = self
+            .video_indices()
+            .into_iter()
+            .map(|(idx, _, _)| idx)
+            .collect();
         for (idx, w, h) in wanted {
+            if let Some(item) = self.items.get(idx)
+                && item.media_type == "video"
+                && !visible_now.contains(&idx)
+            {
+                continue;
+            }
             let spec = self.thumb_spec_for(w, h);
             self.request_thumb(idx, &spec);
         }
@@ -1596,13 +1635,107 @@ impl AppState {
             .collect();
         for key in failed {
             if let Some(player) = self.videos.remove(&key) {
-                tracing::error!(target: "transcode", %key, state = ?player.state(), "video playback failed");
+                let state = player.state();
+                let time = player.time();
+                let duration = player.duration();
+                let buffering = player.is_buffering();
+                tracing::error!(
+                    target: "transcode",
+                    %key,
+                    ?state,
+                    time,
+                    ?duration,
+                    buffering,
+                    "video playback failed"
+                );
                 player.pause();
+                self.video_monitor.remove(&key);
                 changed = true;
             }
             self.video_failed.insert(key);
         }
         changed
+    }
+
+    fn monitor_video_playback(&mut self) {
+        let now = Instant::now();
+        let active: HashSet<String> = self.videos.keys().cloned().collect();
+        self.video_monitor.retain(|key, _| active.contains(key));
+
+        for key in active {
+            let Some(player) = self.videos.get(&key) else {
+                continue;
+            };
+            let state = format!("{:?}", player.state());
+            let playing = matches!(player.state(), rune::PlayerState::Playing);
+            let buffering = player.is_buffering();
+            let time = player.time();
+            let duration = player.duration();
+            let Some(monitor) = self.video_monitor.get_mut(&key) else {
+                self.video_monitor
+                    .insert(key.clone(), VideoMonitor::new(state, time, now));
+                continue;
+            };
+
+            if monitor.state != state {
+                tracing::info!(
+                    target: "transcode",
+                    key = %key,
+                    state = %state,
+                    time,
+                    ?duration,
+                    buffering,
+                    "video state changed"
+                );
+                monitor.state = state;
+            }
+
+            if buffering {
+                if monitor.buffering_since.is_none() {
+                    monitor.buffering_since = Some(now);
+                    tracing::warn!(
+                        target: "transcode",
+                        key = %key,
+                        time,
+                        ?duration,
+                        state = %monitor.state,
+                        "video buffering started"
+                    );
+                }
+            } else if let Some(since) = monitor.buffering_since.take() {
+                tracing::info!(
+                    target: "transcode",
+                    key = %key,
+                    ms = since.elapsed().as_millis() as u64,
+                    "video buffering ended"
+                );
+            }
+
+            let advanced =
+                (time - monitor.last_time).abs() > 0.05 || time + 0.5 < monitor.last_time;
+            if advanced {
+                monitor.last_time = time;
+                monitor.last_progress = now;
+                monitor.stalled_logged = false;
+            }
+            if !playing || buffering {
+                monitor.last_progress = now;
+                monitor.stalled_logged = false;
+                monitor.last_time = time;
+            } else if now.duration_since(monitor.last_progress) >= Duration::from_secs(2)
+                && !monitor.stalled_logged
+            {
+                monitor.stalled_logged = true;
+                tracing::warn!(
+                    target: "transcode",
+                    key = %key,
+                    state = %monitor.state,
+                    time,
+                    ?duration,
+                    "video playback stalled (no time progress)"
+                );
+            }
+        }
     }
 }
 
@@ -2023,6 +2156,27 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     s.evict_offscreen_images();
     if s.manage_videos() {
         changed = true;
+    }
+    s.monitor_video_playback();
+    if !s.videos.is_empty() && now - s.last_video_health_report > 2.0 {
+        s.last_video_health_report = now;
+        let fps = s.fps.lock().ok().and_then(|meter| meter.active_fps());
+        tracing::debug!(
+            target: "transcode",
+            videos = s.videos.len(),
+            ?fps,
+            "video playback health"
+        );
+        if let Some(fps) = fps
+            && fps < 24.0
+        {
+            tracing::warn!(
+                target: "transcode",
+                fps,
+                videos = s.videos.len(),
+                "low render frame rate with active videos"
+            );
+        }
     }
     let resolved: Vec<(String, Option<u64>, Option<String>)> = s
         .thumb_stats
