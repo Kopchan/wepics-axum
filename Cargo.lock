@@ -5227,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "wepics-app"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -5248,7 +5248,7 @@ dependencies = [
 
 [[package]]
 name = "wepics-launcher"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5275,14 +5275,14 @@ dependencies = [
 
 [[package]]
 name = "wepics-paths"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "wepics-protocol"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5291,7 +5291,7 @@ dependencies = [
 
 [[package]]
 name = "wepics-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "axum",

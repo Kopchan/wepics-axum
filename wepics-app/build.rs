@@ -7,8 +7,8 @@ fn main() {
         res.set("FileDescription", "Wepics \u{2014} Media Gallery");
         res.set("OriginalFilename", "wepics.exe");
         res.set("InternalName", "wepics");
-        res.set("FileVersion", "0.3.0.0");
-        res.set("ProductVersion", "0.3.0.0");
+        res.set("FileVersion", concat!(env!("CARGO_PKG_VERSION"), ".0"));
+        res.set("ProductVersion", concat!(env!("CARGO_PKG_VERSION"), ".0"));
         res.compile().expect("compile Windows resources");
     }
 }
