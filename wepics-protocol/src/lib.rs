@@ -7,6 +7,8 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -243,8 +245,145 @@ impl Response {
     }
 }
 
+/// Cancellation handle for a blocking [`call_cancellable`] request.
+///
+/// Create it on the thread that will run the call, then call [`cancel`] from
+/// any thread to close/cancel the in-flight connection. A cancelled request
+/// causes the server to drop its pending handler (and therefore queued preview
+/// jobs without subscribers).
+///
+/// [`cancel`]: CancelHandle::cancel
+#[derive(Clone)]
+pub struct CancelHandle {
+    inner: Arc<CancelInner>,
+}
+
+struct CancelInner {
+    cancelled: AtomicBool,
+    #[cfg(windows)]
+    thread: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    stream: std::sync::Mutex<Option<std::os::unix::net::UnixStream>>,
+}
+
+// The raw thread handle / socket clone are only used for cancellation and are
+// protected by the cancellation protocol.
+unsafe impl Send for CancelInner {}
+unsafe impl Sync for CancelInner {}
+
+impl Default for CancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        let thread = {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThreadId, OpenThread, THREAD_TERMINATE,
+            };
+            unsafe { OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId()) }
+        };
+        Self {
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                #[cfg(windows)]
+                thread,
+                #[cfg(unix)]
+                stream: std::sync::Mutex::new(None),
+            }),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Requests cancellation of the blocking call.
+    pub fn cancel(&self) {
+        if self.inner.cancelled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if !self.inner.thread.is_null() {
+                use windows_sys::Win32::System::IO::CancelSynchronousIo;
+                unsafe {
+                    CancelSynchronousIo(self.inner.thread);
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let stream = self
+                .inner
+                .stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(stream) = stream.as_ref() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn attach_stream(&self, stream: &std::os::unix::net::UnixStream) {
+        let clone = stream.try_clone().ok();
+        let mut slot = self
+            .inner
+            .stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(clone) = clone {
+            if self.is_cancelled() {
+                let _ = clone.shutdown(std::net::Shutdown::Both);
+            }
+            *slot = Some(clone);
+        }
+    }
+}
+
+impl Drop for CancelInner {
+    #[cfg(windows)]
+    fn drop(&mut self) {
+        if !self.thread.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.thread);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn drop(&mut self) {}
+}
+
+const CANCELLED: &str = "IPC request cancelled";
+
 /// Blocking client call used by the desktop app's worker threads.
 pub fn call(endpoint: &str, request: &Request) -> Result<Response, String> {
+    call_inner(endpoint, request, None)
+}
+
+/// Blocking client call that can be aborted with [`CancelHandle::cancel`].
+pub fn call_cancellable(
+    endpoint: &str,
+    request: &Request,
+    cancel: &CancelHandle,
+) -> Result<Response, String> {
+    call_inner(endpoint, request, Some(cancel))
+}
+
+fn call_inner(
+    endpoint: &str,
+    request: &Request,
+    cancel: Option<&CancelHandle>,
+) -> Result<Response, String> {
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Err(CANCELLED.into());
+    }
+
     #[cfg(windows)]
     {
         use std::fs::OpenOptions;
@@ -253,27 +392,42 @@ pub fn call(endpoint: &str, request: &Request) -> Result<Response, String> {
             .write(true)
             .open(endpoint)
             .map_err(|err| format!("open IPC endpoint `{endpoint}`: {err}"))?;
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err(CANCELLED.into());
+        }
         let mut line = serde_json::to_string(request).map_err(|err| err.to_string())?;
         line.push('\n');
         file.write_all(line.as_bytes())
             .map_err(|err| format!("write IPC request: {err}"))?;
         file.flush()
             .map_err(|err| format!("flush IPC request: {err}"))?;
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err(CANCELLED.into());
+        }
         let mut reader = BufReader::new(file);
         let mut response = String::new();
-        reader
-            .read_line(&mut response)
-            .map_err(|err| format!("read IPC response: {err}"))?;
+        let read = reader.read_line(&mut response);
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err(CANCELLED.into());
+        }
+        read.map_err(|err| format!("read IPC response: {err}"))?;
         if response.trim().is_empty() {
             return Err("IPC connection closed without a response".into());
         }
         serde_json::from_str(&response).map_err(|err| format!("decode IPC response: {err}"))
     }
+
     #[cfg(not(windows))]
     {
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(endpoint)
             .map_err(|err| format!("connect IPC socket `{endpoint}`: {err}"))?;
+        if let Some(cancel) = cancel {
+            cancel.attach_stream(&stream);
+            if cancel.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
+        }
         let mut line = serde_json::to_string(request).map_err(|err| err.to_string())?;
         line.push('\n');
         stream
@@ -282,11 +436,16 @@ pub fn call(endpoint: &str, request: &Request) -> Result<Response, String> {
         stream
             .flush()
             .map_err(|err| format!("flush IPC request: {err}"))?;
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err(CANCELLED.into());
+        }
         let mut reader = BufReader::new(stream);
         let mut response = String::new();
-        reader
-            .read_line(&mut response)
-            .map_err(|err| format!("read IPC response: {err}"))?;
+        let read = reader.read_line(&mut response);
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err(CANCELLED.into());
+        }
+        read.map_err(|err| format!("read IPC response: {err}"))?;
         if response.trim().is_empty() {
             return Err("IPC connection closed without a response".into());
         }
@@ -317,6 +476,15 @@ mod tests {
         assert!(line.contains("\"method\":\"album_media\""));
         let decoded: Request = serde_json::from_str(&line).unwrap();
         assert!(matches!(decoded.request, Method::AlbumMedia { .. }));
+    }
+
+    #[test]
+    fn cancelled_call_does_not_reach_the_endpoint() {
+        let cancel = CancelHandle::new();
+        cancel.cancel();
+        let request = Request::one_shot(Method::Ping);
+        let error = call_cancellable("missing-endpoint", &request, &cancel).unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
     }
 
     #[test]

@@ -8,9 +8,9 @@ mod config;
 mod logging;
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rune::{
@@ -154,6 +154,21 @@ where
         .map_err(|err| format!("{} ({}): {}", err.code, err.status, err.message))
 }
 
+fn ipc_call_cancellable<T>(
+    endpoint: &str,
+    method: wepics_protocol::Method,
+    cancel: &wepics_protocol::CancelHandle,
+) -> Result<T, String>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let request = wepics_protocol::Request::new(0, method);
+    let response = wepics_protocol::call_cancellable(endpoint, &request, cancel)?;
+    response
+        .into_result::<T>()
+        .map_err(|err| format!("{} ({}): {}", err.code, err.status, err.message))
+}
+
 const SORT_OPTIONS: &[(&str, &str)] = &[
     ("Newest", "-date"),
     ("Oldest", "date"),
@@ -192,13 +207,186 @@ enum Job {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct VideoJob {
     context_album: String,
     key: String,
     sign_album: String,
     media_hash: String,
     spec: String,
+}
+
+/// Shared, cancelable queue for Local-mode video transcodes.
+///
+/// Only currently visible cards stay in `desired_keys`; scrolling removes
+/// queued jobs immediately and cancels in-flight IPC requests so the server
+/// can drop queued transcodes that have no viewer left.
+#[derive(Clone)]
+struct VideoQueue {
+    inner: Arc<VideoQueueInner>,
+}
+
+struct VideoQueueInner {
+    state: Mutex<VideoQueueState>,
+    cv: Condvar,
+}
+
+struct VideoQueueState {
+    desired_album: String,
+    desired_keys: HashSet<String>,
+    queued: VecDeque<VideoJob>,
+    inflight: HashMap<String, InflightVideo>,
+}
+
+struct InflightVideo {
+    context_album: String,
+    cancel: Option<wepics_protocol::CancelHandle>,
+}
+
+impl VideoQueue {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(VideoQueueInner {
+                state: Mutex::new(VideoQueueState {
+                    desired_album: String::new(),
+                    desired_keys: HashSet::new(),
+                    queued: VecDeque::new(),
+                    inflight: HashMap::new(),
+                }),
+                cv: Condvar::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VideoQueueState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Updates the set of cards that currently need video previews. Queued
+    /// jobs for cards outside the viewport are dropped and in-flight calls are
+    /// cancelled.
+    fn sync_visible(&self, album: &str, desired: HashSet<String>) {
+        let mut cancels = Vec::new();
+        {
+            let mut state = self.lock();
+            if state.desired_album != album {
+                state.queued.clear();
+                for entry in state.inflight.values_mut() {
+                    if let Some(cancel) = entry.cancel.take() {
+                        cancels.push(cancel);
+                    }
+                }
+                state.desired_album = album.to_string();
+            }
+            state.desired_keys = desired;
+            let album = state.desired_album.clone();
+            let desired = state.desired_keys.clone();
+            state
+                .queued
+                .retain(|job| job.context_album == album && desired.contains(&job.key));
+            for (key, entry) in state.inflight.iter_mut() {
+                if entry.context_album != album || !desired.contains(key) {
+                    if let Some(cancel) = entry.cancel.take() {
+                        cancels.push(cancel);
+                    }
+                }
+            }
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        self.inner.cv.notify_all();
+    }
+
+    fn clear(&self) {
+        let mut cancels = Vec::new();
+        {
+            let mut state = self.lock();
+            state.desired_keys.clear();
+            state.queued.clear();
+            for entry in state.inflight.values_mut() {
+                if let Some(cancel) = entry.cancel.take() {
+                    cancels.push(cancel);
+                }
+            }
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        self.inner.cv.notify_all();
+    }
+
+    fn enqueue(&self, job: VideoJob) {
+        let mut state = self.lock();
+        if state.desired_album != job.context_album
+            || !state.desired_keys.contains(&job.key)
+            || state.inflight.contains_key(&job.key)
+            || state.queued.iter().any(|queued| queued.key == job.key)
+        {
+            return;
+        }
+        state.queued.push_back(job);
+        drop(state);
+        self.inner.cv.notify_one();
+    }
+
+    fn is_pending(&self, key: &str) -> bool {
+        let state = self.lock();
+        state.inflight.contains_key(key) || state.queued.iter().any(|job| job.key == key)
+    }
+
+    fn is_desired(&self, album: &str, key: &str) -> bool {
+        let state = self.lock();
+        state.desired_album == album && state.desired_keys.contains(key)
+    }
+
+    fn next_job(&self) -> VideoJob {
+        let mut state = self.lock();
+        loop {
+            while let Some(job) = state.queued.pop_front() {
+                if job.context_album != state.desired_album
+                    || !state.desired_keys.contains(&job.key)
+                {
+                    continue;
+                }
+                state.inflight.insert(
+                    job.key.clone(),
+                    InflightVideo {
+                        context_album: job.context_album.clone(),
+                        cancel: None,
+                    },
+                );
+                return job;
+            }
+            state = self
+                .inner
+                .cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Registers the active IPC cancellation handle. Returns false when the
+    /// card scrolled away before the request was sent.
+    fn register_cancel(&self, job: &VideoJob, cancel: wepics_protocol::CancelHandle) -> bool {
+        let mut state = self.lock();
+        if state.desired_album != job.context_album || !state.desired_keys.contains(&job.key) {
+            return false;
+        }
+        let Some(entry) = state.inflight.get_mut(&job.key) else {
+            return false;
+        };
+        entry.cancel = Some(cancel);
+        true
+    }
+
+    fn finish_job(&self, key: &str) {
+        let mut state = self.lock();
+        state.inflight.remove(key);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -770,8 +958,7 @@ fn initial_backdrop() -> WindowBackdrop {
 struct AppState {
     http: AppConnection,
     job_tx: Option<crossbeam_channel::Sender<Job>>,
-    video_tx: Option<crossbeam_channel::Sender<VideoJob>>,
-    video_inflight: HashSet<String>,
+    video_queue: VideoQueue,
     video_ready: HashMap<String, String>,
     mode: LayoutMode,
     orientation: Orientation,
@@ -826,7 +1013,8 @@ struct AppState {
 impl AppState {
     fn new(http: AppConnection, handle: AppHandle<AppState>, fps: Arc<Mutex<FpsMeter>>) -> Self {
         let tx = spawn_workers(http.clone(), handle.clone());
-        let video_tx = spawn_video_worker(http.clone(), handle);
+        let video_queue = VideoQueue::new();
+        spawn_video_worker(http.clone(), handle, video_queue.clone());
         let mode = match std::env::var("WEPICS_MODE").as_deref() {
             Ok("masonry") => LayoutMode::Masonry,
             _ => LayoutMode::Justified,
@@ -843,8 +1031,7 @@ impl AppState {
         Self {
             http,
             job_tx: Some(tx),
-            video_tx: Some(video_tx),
-            video_inflight: HashSet::new(),
+            video_queue,
             video_ready: HashMap::new(),
             mode,
             orientation,
@@ -955,7 +1142,7 @@ impl AppState {
         self.failed_images.clear();
         self.videos.clear();
         self.video_failed.clear();
-        self.video_inflight.clear();
+        self.video_queue.clear();
         self.video_ready.clear();
         self.thumb_stats.clear();
         self.ready_count = 0;
@@ -1333,17 +1520,20 @@ impl AppState {
 
     fn manage_videos(&mut self) -> bool {
         let mut changed = false;
-        let visible = self.video_indices();
-        let mut active = HashSet::new();
-        for (idx, _, _) in visible {
-            let Some(item) = self.items.get(idx).cloned() else {
-                continue;
-            };
-            if item.media_type != "video" {
-                continue;
-            }
-            let key = item.key(&self.album);
-            active.insert(key.clone());
+        let visible_items: Vec<(String, MediaItem)> = self
+            .video_indices()
+            .into_iter()
+            .filter_map(|(idx, _, _)| {
+                let item = self.items.get(idx)?.clone();
+                (item.media_type == "video").then(|| (item.key(&self.album), item))
+            })
+            .collect();
+        let active: HashSet<String> = visible_items.iter().map(|(key, _)| key.clone()).collect();
+        if self.http.backend.is_local() {
+            self.video_queue.sync_visible(&self.album, active.clone());
+        }
+
+        for (key, item) in visible_items {
             if self.videos.contains_key(&key) || self.video_failed.contains(&key) {
                 continue;
             }
@@ -1355,8 +1545,7 @@ impl AppState {
                     player.play();
                     self.videos.insert(key, player);
                     changed = true;
-                } else if !self.video_inflight.contains(&key) {
-                    self.video_inflight.insert(key.clone());
+                } else if !self.video_queue.is_pending(&key) {
                     let sign_album = self.sign_album(&item);
                     tracing::info!(
                         target: "transcode",
@@ -1365,15 +1554,13 @@ impl AppState {
                         media = %item.hash,
                         "video transcode requested"
                     );
-                    if let Some(tx) = &self.video_tx {
-                        let _ = tx.send(VideoJob {
-                            context_album: self.album.clone(),
-                            key: key.clone(),
-                            sign_album,
-                            media_hash: item.hash.clone(),
-                            spec: "w480".to_string(),
-                        });
-                    }
+                    self.video_queue.enqueue(VideoJob {
+                        context_album: self.album.clone(),
+                        key,
+                        sign_album,
+                        media_hash: item.hash.clone(),
+                        spec: "w480".to_string(),
+                    });
                     changed = true;
                 }
             } else {
@@ -1667,37 +1854,34 @@ fn spawn_workers(
     tx
 }
 
-fn spawn_video_worker(
-    connection: AppConnection,
-    handle: AppHandle<AppState>,
-) -> crossbeam_channel::Sender<VideoJob> {
-    let (tx, rx) = crossbeam_channel::unbounded::<VideoJob>();
+fn spawn_video_worker(connection: AppConnection, handle: AppHandle<AppState>, queue: VideoQueue) {
     let Backend::Local { endpoint } = connection.backend else {
-        return tx;
+        return;
     };
     // The server's TranscodeHub runs at most two FFmpeg jobs at once; two
     // workers keep both slots busy without piling unbounded requests on it.
     const VIDEO_WORKERS: usize = 2;
     for _ in 0..VIDEO_WORKERS {
-        let rx = rx.clone();
         let endpoint = endpoint.clone();
         let handle = handle.clone();
+        let queue = queue.clone();
         std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
-                let VideoJob {
-                    context_album,
-                    key,
-                    sign_album,
-                    media_hash,
-                    spec,
-                } = job;
-                let result = ipc_call::<wepics_protocol::TranscodePathInfo>(
+            loop {
+                let job = queue.next_job();
+                let cancel = wepics_protocol::CancelHandle::new();
+                if !queue.register_cancel(&job, cancel.clone()) {
+                    queue.finish_job(&job.key);
+                    continue;
+                }
+
+                let result = ipc_call_cancellable::<wepics_protocol::TranscodePathInfo>(
                     &endpoint,
                     wepics_protocol::Method::TranscodePath {
-                        album: sign_album,
-                        media: media_hash,
-                        spec,
+                        album: job.sign_album.clone(),
+                        media: job.media_hash.clone(),
+                        spec: job.spec.clone(),
                     },
+                    &cancel,
                 )
                 .and_then(|info| {
                     let path = PathBuf::from(&info.path);
@@ -1712,38 +1896,58 @@ fn spawn_video_worker(
                     }
                     Ok(info.path)
                 });
+                queue.finish_job(&job.key);
+
+                let cancelled = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|err| err.contains("cancelled"));
                 match &result {
                     Ok(path) => {
-                        tracing::info!(target: "transcode", %key, %path, "video transcode ready");
+                        tracing::info!(
+                            target: "transcode",
+                            key = %job.key,
+                            %path,
+                            "video transcode ready"
+                        );
+                    }
+                    Err(err) if cancelled => {
+                        tracing::debug!(
+                            target: "transcode",
+                            key = %job.key,
+                            "video transcode cancelled"
+                        );
                     }
                     Err(err) => {
                         tracing::error!(
                             target: "transcode",
-                            %key,
+                            key = %job.key,
                             error = %err,
                             "video transcode failed"
                         );
                     }
                 }
+
+                let key = job.key.clone();
+                let context_album = job.context_album.clone();
                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                    if s.album != context_album {
+                    if s.album != context_album || !s.video_queue.is_desired(&context_album, &key) {
                         return;
                     }
-                    s.video_inflight.remove(&key);
                     match result {
                         Ok(path) => {
                             s.video_ready.insert(key, path);
                         }
-                        Err(_) => {
+                        Err(err) if !err.contains("cancelled") => {
                             s.video_failed.insert(key);
                         }
+                        Err(_) => return,
                     }
                     tx.instant();
                 });
             }
         });
     }
-    tx
 }
 
 fn fetch_album_meta(agent: &ureq::Agent, url: &str) -> Result<AlbumMeta, String> {
@@ -1979,7 +2183,7 @@ fn debug_overlay(
             )
         } else if s.video_failed.contains(video_key) {
             "video failed → poster".to_string()
-        } else if s.video_inflight.contains(video_key) {
+        } else if s.video_queue.is_pending(video_key) {
             "video transcoding".to_string()
         } else {
             "video queued".to_string()
@@ -2968,4 +3172,63 @@ fn main() {
     let fps_state = fps.clone();
     app.init(move || AppState::new(connection, state_handle, fps_state.clone()))
         .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(album: &str, key: &str) -> VideoJob {
+        VideoJob {
+            context_album: album.to_string(),
+            key: key.to_string(),
+            sign_album: album.to_string(),
+            media_hash: key.to_string(),
+            spec: "w480".to_string(),
+        }
+    }
+
+    #[test]
+    fn video_queue_drops_scrolled_jobs_and_cancels_inflight() {
+        let queue = VideoQueue::new();
+        queue.sync_visible("a", HashSet::from(["k1".to_string(), "k2".to_string()]));
+        queue.enqueue(job("a", "k1"));
+        queue.enqueue(job("a", "k2"));
+
+        let first = queue.next_job();
+        assert_eq!(first.key, "k1");
+        let cancel = wepics_protocol::CancelHandle::new();
+        assert!(queue.register_cancel(&first, cancel.clone()));
+
+        // k1 scrolled out: its in-flight call is cancelled; k2 stays queued.
+        queue.sync_visible("a", HashSet::from(["k2".to_string()]));
+        assert!(cancel.is_cancelled());
+        assert!(queue.is_pending("k2"));
+
+        let second = queue.next_job();
+        assert_eq!(second.key, "k2");
+        let cancel2 = wepics_protocol::CancelHandle::new();
+        // By the time the worker registers the handle, k2 scrolled out too.
+        queue.sync_visible("a", HashSet::new());
+        assert!(!queue.register_cancel(&second, cancel2.clone()));
+
+        queue.finish_job(&first.key);
+        queue.finish_job(&second.key);
+        assert!(!queue.is_pending("k1"));
+        assert!(!queue.is_pending("k2"));
+    }
+
+    #[test]
+    fn video_queue_never_enqueues_stale_or_duplicate_jobs() {
+        let queue = VideoQueue::new();
+        queue.sync_visible("a", HashSet::from(["k1".to_string()]));
+        queue.enqueue(job("a", "k1"));
+        queue.enqueue(job("a", "k1"));
+        queue.enqueue(job("a", "other"));
+        assert_eq!(queue.lock().queued.len(), 1);
+        let picked = queue.next_job();
+        assert_eq!(picked.key, "k1");
+        queue.sync_visible("a", HashSet::from(["k1".to_string()]));
+        assert_eq!(queue.lock().queued.len(), 0);
+    }
 }

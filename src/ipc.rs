@@ -9,6 +9,7 @@
 //! act with local owner privileges. The HTTP API and its auth/ACL rules are
 //! unchanged.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -518,19 +519,69 @@ where
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut read_closed = false;
+
+    loop {
+        let line = if let Some(line) = pending.pop_front() {
+            line
+        } else if read_closed {
+            break;
+        } else {
+            match lines.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(_) => break,
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
+
         let response = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => handle_request(&state, &info, request).await,
             Err(err) => Response::err(
                 None,
                 "invalid_request",
                 400,
                 format!("invalid IPC request: {err}"),
             ),
+            Ok(request) => {
+                let request_future = handle_request(&state, &info, request);
+                tokio::pin!(request_future);
+                let mut completed = None;
+                let mut disconnected = false;
+
+                // Keep watching the connection while the handler runs. A
+                // client that closes its end must drop the handler future so
+                // queued preview jobs lose their last subscriber and are
+                // cancelled before consuming CPU/FFmpeg.
+                while completed.is_none() {
+                    tokio::select! {
+                        response = &mut request_future => completed = Some(response),
+                        next = lines.next_line(), if !read_closed => {
+                            match next {
+                                Ok(Some(extra)) => pending.push_back(extra),
+                                Ok(None) | Err(_) => {
+                                    read_closed = true;
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if disconnected {
+                    tracing::debug!(
+                        target: "wepics_server::ipc",
+                        "IPC client disconnected; request cancelled"
+                    );
+                    break;
+                }
+
+                completed.expect("request completed or the connection was closed")
+            }
         };
+
         let Ok(mut encoded) = serde_json::to_string(&response) else {
             break;
         };

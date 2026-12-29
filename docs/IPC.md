@@ -96,3 +96,10 @@ equivalent config keys are `app.mode`, `server.endpoint` and
 `server.http_port`. The card debug overlay shows `fs` as the preview source in
 Local mode. Set `app.mode = "remote"` (`APP_MODE=remote`, or the legacy
 `WEPICS_LOCAL=0`) to use the REST/HTTPS backend.
+
+The app keeps only currently visible cards in its Local video queue: scrolling
+removes queued jobs immediately and cancels in-flight `transcode_path` calls.
+On the server, each IPC connection watches for peer closure while a request is
+running; closing the connection drops the handler future, so queued
+transcode/frame/thumbnail jobs lose their last subscriber and are cancelled
+before starting. Already running transcodes still finish and fill the cache.
