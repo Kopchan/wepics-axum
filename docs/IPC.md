@@ -1,84 +1,77 @@
-# Local IPC
+# Local IPC protocol
 
-The server exposes a local-only IPC endpoint for the desktop app. It is
-independent from the HTTP API (`/api/v1`), which remains the public/network
-interface.
+The server exposes a local-only transport for the desktop app. It is
+independent from the HTTP API (`/api/v1`), which keeps its contracts, auth,
+roles and ACL rules.
 
-## Endpoint
+## Server transport modes
 
-- **Windows:** named pipe `\\.\pipe\wepics-server-<http_port>`
-  (default HTTP port: `33680`).
-- **Unix:** socket file `<runtime>/wepics-server-<http_port>.sock` in the
-  server `PATH_RUNTIME` directory. The file is created with mode `0600` and
-  removed on clean shutdown.
-
-`WEPICS_IPC` overrides the endpoint name/path on both sides. The server
-starts IPC after the HTTP/HTTPS ports are bound; an IPC failure is logged as a
-warning and does not prevent the HTTP server from starting.
-
-## Framing
-
-One JSON object per line in each direction. Multiple requests may be sent on
-one persistent connection; the server answers in order.
-
-Request (`wepics-ipc::Request`, tagged by `method`):
-
-```json
-{"method":"ping"}
-{"method":"thumb_path","album":"good","media":"abc","spec":"w360","sign":"...","exp":1798534800}
+```toml
+[serve]
+modes = ["rest", "ipc"]   # rest | ipc | both
 ```
 
-Response (`wepics-ipc::Response`):
+Environment/CLI: `SERVE_MODES=both`, `--serve-modes rest,ipc`.
+
+- `both` (default): HTTP/HTTPS and IPC; an IPC bind failure is logged but does
+  not stop the REST server.
+- `rest`: HTTP/HTTPS only.
+- `ipc`: local pipe/socket only, no HTTP/HTTPS listener.
+
+## Endpoint and trust model
+
+- **Windows:** named pipe `\\.\pipe\wepics-server-<http_port>` (default port
+  `33680`), rejecting remote pipe clients.
+- **Unix:** `<runtime>/wepics-server-<http_port>.sock`, mode `0600`, same-UID
+  `SO_PEERCRED` check, stale socket cleanup, removed on clean shutdown.
+
+Connections come from the same local OS user and act with **local owner**
+privileges (full local access, no REST login and no signed thumbnail links).
+REST auth/ACL is unchanged.
+
+`WEPICS_IPC` overrides the endpoint path/name on both server and app.
+
+## Framing (protocol v1)
+
+One JSON envelope per line in each direction; multiple requests may be sent
+over one persistent connection and are answered in order.
+
+Request:
 
 ```json
-{"ok":true,"result":{...}}
-{"ok":false,"error":"invalid or expired media link"}
+{"v":1,"id":7,"method":"thumb_path","params":{"album":"good","media":"abc","spec":"w360"}}
 ```
+
+Success:
+
+```json
+{"v":1,"id":7,"ok":true,"result":{...}}
+```
+
+Error:
+
+```json
+{"v":1,"id":7,"ok":false,"error":{"code":"not_found","status":404,"message":"not found"}}
+```
+
+An unsupported `v` returns `unsupported_version` (400).
 
 ## Methods
 
-### `ping`
+- `ping` — version, pid, ports, media/cache/runtime paths, library mode,
+  enabled modes.
+- `thumb_path {album, media, spec}` — resolves the cached WebP preview; on a
+  miss renders it through the thumbnail pipeline and returns the absolute path.
+- `file_path {album, media}` — returns the absolute path of the original file.
+- `transcode_path {album, media, spec}` — returns the cached video preview path
+  when it already exists (generation on miss is the next step).
 
-Returns server metadata:
-
-```json
-{
-  "version": "0.3.0",
-  "pid": 1234,
-  "http_port": 33680,
-  "https_port": 33643,
-  "media": "C:\\Users\\...\\Pictures\\Wepics",
-  "cache": "C:\\Users\\...\\Cache",
-  "runtime": "C:\\Users\\...\\Run",
-  "library_mode": "library"
-}
-```
-
-### `thumb_path`
-
-Resolves the cached WebP thumbnail for `album`/`media`/`spec` when it already
-exists on disk. The request carries the same short-lived signed media
-capability as `/thumb/v1` (`sign`/`exp`); the server verifies the signature,
-resolves the album/media rows, snaps `spec` using `preview.sizes`, and returns:
-
-```json
-{
-  "cached": true,
-  "path": "C:\\Users\\...\\Cache\\Thumbs\\v1\\w480\\abc.webp",
-  "direction": "w",
-  "size": 480
-}
-```
-
-`cached: false` means the preview has not been generated yet; the desktop app
-falls back to `/thumb/v1/...` over HTTP, after which the server has written the
-file and later requests can read it directly from disk.
+The protocol types and blocking client live in `wepics-protocol`.
 
 ## Desktop app Local mode
 
 Set `WEPICS_LOCAL=1` (or `WEPICS_IPC=<endpoint>`) in the app environment. In
-Local mode thumbnail workers first call `thumb_path` over IPC and read the
-returned file directly with the filesystem. On a miss or IPC error they fall
-back to HTTP. `WEPICS_HTTP_PORT` selects the default named-pipe/socket port
-(default `33680`). The debug overlay on each card shows `fs` or `http` as the
-thumbnail source.
+Local mode thumbnail workers call `thumb_path` over IPC and read the returned
+file directly from disk; on an IPC error they fall back to HTTP
+`/thumb/v1/...`. `WEPICS_HTTP_PORT` selects the pipe/socket port (default
+`33680`). The card debug overlay shows `fs` or `http` as the source.

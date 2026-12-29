@@ -133,6 +133,75 @@ pub const DEFAULT_STATIC_RECHECK_MS: u64 = 5000;
 /// Sizes exposed by the client unless `preview.sizes` overrides them.
 pub const DEFAULT_PREVIEW_SIZES: &[u32] = &[144, 240, 360, 480, 720, 1080];
 
+/// Enabled network transports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServeModes {
+    /// HTTP/HTTPS, REST API and web UI.
+    pub rest: bool,
+    /// Local named pipe (Windows) or Unix domain socket.
+    pub ipc: bool,
+}
+
+impl Default for ServeModes {
+    fn default() -> Self {
+        Self {
+            rest: true,
+            ipc: true,
+        }
+    }
+}
+
+impl ServeModes {
+    pub const REST_ONLY: Self = Self {
+        rest: true,
+        ipc: false,
+    };
+    pub const IPC_ONLY: Self = Self {
+        rest: false,
+        ipc: true,
+    };
+
+    /// Parses `rest`, `ipc`, `both` or a comma/space separated list.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut modes = Self {
+            rest: false,
+            ipc: false,
+        };
+        let mut any = false;
+        for part in raw
+            .split([',', ' ', ';'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            any = true;
+            match part.to_ascii_lowercase().as_str() {
+                "rest" | "http" | "https" => modes.rest = true,
+                "ipc" | "pipe" | "socket" => modes.ipc = true,
+                "both" | "all" => {
+                    modes.rest = true;
+                    modes.ipc = true;
+                }
+                other => return Err(format!("unknown serve mode `{other}`")),
+            }
+        }
+        if !any || (!modes.rest && !modes.ipc) {
+            return Err("serve.modes must include rest and/or ipc".into());
+        }
+        Ok(modes)
+    }
+
+    pub fn names(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.rest {
+            out.push("rest");
+        }
+        if self.ipc {
+            out.push("ipc");
+        }
+        out
+    }
+}
+
 /// HTTP/HTTPS listeners and public URL settings.
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
@@ -140,6 +209,8 @@ pub struct ServeConfig {
     pub host: String,
     pub http_port: u16,
     pub https_port: u16,
+    /// Enabled transports; default is both REST and local IPC.
+    pub modes: ServeModes,
     /// How many ports to probe when the configured one is busy.
     pub bind_attempts: u16,
     /// Public origin for canonical/OG URLs. When unset, the request host wins.
@@ -344,6 +415,7 @@ impl AppConfig {
                 host: "0.0.0.0".to_string(),
                 http_port: DEFAULT_HTTP_PORT,
                 https_port: DEFAULT_HTTPS_PORT,
+                modes: ServeModes::default(),
                 bind_attempts: DEFAULT_BIND_ATTEMPTS,
                 public_url: None,
                 tls_cert: None,
@@ -571,5 +643,25 @@ mod tests {
             config.serve.https_addr().unwrap(),
             SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 8443))
         );
+    }
+
+    #[test]
+    fn serve_modes_default_to_both_and_parse_aliases() {
+        assert_eq!(
+            ServeModes::default(),
+            ServeModes {
+                rest: true,
+                ipc: true
+            }
+        );
+        assert_eq!(ServeModes::parse("rest").unwrap(), ServeModes::REST_ONLY);
+        assert_eq!(ServeModes::parse("ipc").unwrap(), ServeModes::IPC_ONLY);
+        assert_eq!(ServeModes::parse("both").unwrap(), ServeModes::default());
+        assert_eq!(
+            ServeModes::parse("rest, ipc").unwrap(),
+            ServeModes::default()
+        );
+        assert!(ServeModes::parse("").is_err());
+        assert!(ServeModes::parse("ipc,bogus").is_err());
     }
 }

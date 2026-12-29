@@ -58,40 +58,94 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
+    let modes = cfg.serve.modes;
+    if !modes.rest && !modes.ipc {
+        return Err("serve.modes must include rest and/or ipc".into());
+    }
     let state = AppState::connect(cfg.clone()).await?;
     let tool_support = config::probe::ToolSupport::detect(&cfg, state.capabilities);
 
-    // Готовим сжатые копии фронтенда до открытия портов: первый посетитель
-    // должен получить `.br`/`.gz` уже с диска.
-    let written = layers::static_cache::precompress_site(cfg.clone()).await?;
-
     let app = routes::app(state.clone());
-    let (tls_config, tls_info) = config::tls::load(&cfg).await?;
+    let written = if modes.rest {
+        // Готовим сжатые копии фронтенда до открытия портов: первый посетитель
+        // должен получить `.br`/`.gz` уже с диска.
+        layers::static_cache::precompress_site(cfg.clone()).await?
+    } else {
+        0
+    };
+    let tls = if modes.rest {
+        Some(config::tls::load(&cfg).await?)
+    } else {
+        None
+    };
 
-    // Ищем свободные порты (шаг +1, до `serve.bind_attempts` попыток)
-    let (std_http_listener, http_addr) =
-        config::port::bind_available_port(cfg.serve.http_addr()?, cfg.serve.bind_attempts)?;
-    let (std_https_listener, https_addr) =
-        config::port::bind_available_port(cfg.serve.https_addr()?, cfg.serve.bind_attempts)?;
+    let rest = if modes.rest {
+        let (std_http_listener, http_addr) =
+            config::port::bind_available_port(cfg.serve.http_addr()?, cfg.serve.bind_attempts)?;
+        let (std_https_listener, https_addr) =
+            config::port::bind_available_port(cfg.serve.https_addr()?, cfg.serve.bind_attempts)?;
+        let tokio_http_listener = tokio::net::TcpListener::from_std(std_http_listener)?;
+        Some((
+            tokio_http_listener,
+            http_addr,
+            std_https_listener,
+            https_addr,
+        ))
+    } else {
+        None
+    };
 
-    let tokio_http_listener = tokio::net::TcpListener::from_std(std_http_listener)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let ipc_http_port = rest
+        .as_ref()
+        .map(|(_, http_addr, _, _)| http_addr.port())
+        .unwrap_or(cfg.serve.http_port);
+    let ipc_https_port = rest
+        .as_ref()
+        .map(|(_, _, _, https_addr)| https_addr.port())
+        .unwrap_or(cfg.serve.https_port);
 
-    match wepics_server::ipc::start(
-        state.clone(),
-        http_addr.port(),
-        https_addr.port(),
-        shutdown_rx.clone(),
-    )
-    .await
-    {
-        Ok(endpoint) => {
-            tracing::info!(target: "wepics_server::ipc", endpoint = %endpoint, "local IPC listening");
-        }
-        Err(err) => {
-            tracing::warn!(target: "wepics_server::ipc", error = %err, "local IPC unavailable");
+    if modes.ipc {
+        match wepics_server::ipc::start(
+            state.clone(),
+            ipc_http_port,
+            ipc_https_port,
+            shutdown_rx.clone(),
+        )
+        .await
+        {
+            Ok(endpoint) => {
+                tracing::info!(target: "wepics_server::ipc", endpoint = %endpoint, "local IPC listening");
+            }
+            Err(err) if !modes.rest => {
+                return Err(format!("local IPC unavailable: {err}").into());
+            }
+            Err(err) => {
+                tracing::warn!(target: "wepics_server::ipc", error = %err, "local IPC unavailable");
+            }
         }
     }
+
+    let signal_task = tokio::spawn({
+        let shutdown_tx = shutdown_tx.clone();
+        async move {
+            let signal = shutdown_signal().await;
+            tracing::info!(
+                target: "wepics_server::server",
+                signal,
+                "shutdown requested"
+            );
+            let _ = shutdown_tx.send(true);
+        }
+    });
+
+    let Some((tokio_http_listener, http_addr, std_https_listener, https_addr)) = rest else {
+        wait_for_shutdown(shutdown_rx).await;
+        signal_task.abort();
+        tracing::info!(target: "wepics_server::server", "server stopped successfully");
+        return Ok(());
+    };
+    let (tls_config, tls_info) = tls.expect("TLS is loaded when REST is enabled");
 
     config::report::Report {
         config: &cfg,
@@ -103,16 +157,6 @@ async fn run(cfg: Arc<AppConfig>) -> Result<(), Box<dyn std::error::Error>> {
         https_addr,
     }
     .print();
-
-    let signal_task = tokio::spawn(async move {
-        let signal = shutdown_signal().await;
-        tracing::info!(
-            target: "wepics_server::server",
-            signal,
-            "shutdown requested"
-        );
-        let _ = shutdown_tx.send(true);
-    });
 
     let http_shutdown = shutdown_rx.clone();
     let http_app = app.clone();

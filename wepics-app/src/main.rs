@@ -101,7 +101,7 @@ impl HttpConfig {
             std::env::var("WEPICS_LOCAL").as_deref(),
             Ok("1") | Ok("true") | Ok("yes") | Ok("on")
         );
-        let ipc_endpoint = std::env::var(wepics_ipc::ENDPOINT_ENV)
+        let ipc_endpoint = std::env::var(wepics_protocol::ENDPOINT_ENV)
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -112,11 +112,11 @@ impl HttpConfig {
                 let port = std::env::var("WEPICS_HTTP_PORT")
                     .ok()
                     .and_then(|value| value.parse::<u16>().ok())
-                    .unwrap_or(wepics_ipc::DEFAULT_HTTP_PORT);
+                    .unwrap_or(wepics_protocol::DEFAULT_HTTP_PORT);
                 let runtime = std::env::current_exe().ok().map(|exe| {
                     wepics_paths::resolve_paths(&exe, &wepics_paths::Env::current()).runtime_dir
                 });
-                Some(wepics_ipc::endpoint_for_port(port, runtime.as_deref()))
+                Some(wepics_protocol::endpoint_for_port(port, runtime.as_deref()))
             });
         Self {
             base,
@@ -169,8 +169,6 @@ enum Job {
         sign_album: String,
         media_hash: String,
         spec: String,
-        sign: String,
-        exp: i64,
     },
 }
 
@@ -1200,8 +1198,6 @@ impl AppState {
                 sign_album: self.sign_album(&item),
                 media_hash: item.hash.clone(),
                 spec: spec.to_string(),
-                sign: item.sign.clone(),
-                exp: item.exp,
             });
         }
     }
@@ -1367,30 +1363,25 @@ fn spawn_workers(http: HttpConfig, handle: AppHandle<AppState>) -> crossbeam_cha
                         sign_album,
                         media_hash,
                         spec,
-                        sign,
-                        exp,
                     } => {
                         let mut via = "http";
                         let fetched = if let Some(endpoint) = ipc_endpoint.as_deref() {
-                            let request = wepics_ipc::Request::ThumbPath {
-                                album: sign_album,
-                                media: media_hash,
-                                spec,
-                                sign,
-                                exp,
-                            };
-                            let local = wepics_ipc::call(endpoint, &request)
+                            let request = wepics_protocol::Request::new(
+                                0,
+                                wepics_protocol::Method::ThumbPath {
+                                    album: sign_album,
+                                    media: media_hash,
+                                    spec,
+                                },
+                            );
+                            let local = wepics_protocol::call(endpoint, &request)
                                 .and_then(|response| {
-                                    response.into_result::<wepics_ipc::ThumbPathInfo>()
+                                    response
+                                        .into_result::<wepics_protocol::ThumbPathInfo>()
+                                        .map_err(|err| err.message)
                                 })
                                 .ok()
-                                .and_then(|info| {
-                                    if info.cached {
-                                        info.path.and_then(|path| std::fs::read(path).ok())
-                                    } else {
-                                        None
-                                    }
-                                });
+                                .and_then(|info| std::fs::read(info.path).ok());
                             if let Some(bytes) = local {
                                 via = "fs";
                                 Ok(bytes)

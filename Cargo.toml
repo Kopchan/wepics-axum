@@ -1,5 +1,5 @@
 [workspace]
-members = ["wepics-paths", "wepics-launcher", "wepics-ipc", "wepics-app"]
+members = ["wepics-paths", "wepics-launcher", "wepics-protocol", "wepics-app"]
 default-members = ["."]
 resolver = "3"
 
@@ -11,7 +11,7 @@ edition = "2024"
 
 [dependencies]
 wepics-paths = { path = "wepics-paths" }
-wepics-ipc = { path = "wepics-ipc" }
+wepics-protocol = { path = "wepics-protocol" }
 # --- Web Server & Async Runtime ---
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls"] }

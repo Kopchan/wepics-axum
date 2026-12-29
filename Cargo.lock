@@ -5236,17 +5236,9 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
- "wepics-ipc",
  "wepics-paths",
+ "wepics-protocol",
  "winresource",
-]
-
-[[package]]
-name = "wepics-ipc"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -5281,6 +5273,14 @@ name = "wepics-paths"
 version = "0.3.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "wepics-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5325,8 +5325,8 @@ dependencies = [
  "utoipa",
  "utoipa-swagger-ui",
  "vips",
- "wepics-ipc",
  "wepics-paths",
+ "wepics-protocol",
  "winresource",
  "xxhash-rust",
 ]

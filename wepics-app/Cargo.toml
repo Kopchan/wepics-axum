@@ -11,7 +11,7 @@ path = "src/main.rs"
 winresource = "0.1"
 
 [dependencies]
-wepics-ipc = { path = "../wepics-ipc" }
+wepics-protocol = { path = "../wepics-protocol" }
 wepics-paths = { path = "../wepics-paths" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd", default-features = false, features = [
   "accessibility",

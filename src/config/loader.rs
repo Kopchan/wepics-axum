@@ -43,12 +43,29 @@ struct Overrides {
     log: LogOverrides,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ModesInput {
+    List(Vec<String>),
+    One(String),
+}
+
+impl ModesInput {
+    fn as_text(&self) -> String {
+        match self {
+            Self::List(items) => items.join(","),
+            Self::One(text) => text.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct ServeOverrides {
     host: Option<String>,
     http_port: Option<u32>,
     https_port: Option<u32>,
+    modes: Option<ModesInput>,
     bind_attempts: Option<u16>,
     public_url: Option<String>,
     tls_cert: Option<PathBuf>,
@@ -349,6 +366,11 @@ impl Overrides {
                     self.serve.https_port,
                     DEFAULT_HTTPS_PORT,
                 )?,
+                modes: match self.serve.modes {
+                    Some(input) => crate::config::ServeModes::parse(&input.as_text())
+                        .map_err(|err| format!("serve.modes: {err}"))?,
+                    None => crate::config::ServeModes::default(),
+                },
                 bind_attempts: positive_u16(
                     "serve.bind_attempts",
                     self.serve.bind_attempts,
@@ -509,6 +531,7 @@ impl ServeOverrides {
         overlay(&mut self.host, higher.host);
         overlay(&mut self.http_port, higher.http_port);
         overlay(&mut self.https_port, higher.https_port);
+        overlay(&mut self.modes, higher.modes);
         overlay(&mut self.bind_attempts, higher.bind_attempts);
         overlay(&mut self.public_url, higher.public_url);
         overlay(&mut self.tls_cert, higher.tls_cert);
@@ -756,6 +779,7 @@ fn default_config(path: &Path) -> String {
 host = "0.0.0.0"
 http_port = {http_port}
 https_port = {https_port}
+modes = ["rest", "ipc"]
 bind_attempts = {bind_attempts}
 # public_url = "https://gallery.example.com"
 # tls_cert = "data/certificate/cert.pem"
@@ -915,6 +939,7 @@ fn env_overrides() -> Result<Overrides, Box<dyn Error>> {
             host: env_string("SERVE_HOST"),
             http_port: env_number("SERVE_HTTP_PORT")?,
             https_port: env_number("SERVE_HTTPS_PORT")?,
+            modes: env_string("SERVE_MODES").map(ModesInput::One),
             bind_attempts: env_number("SERVE_BIND_ATTEMPTS")?,
             public_url: env_string("SERVE_PUBLIC_URL"),
             tls_cert: env_path("SERVE_TLS_CERT"),
@@ -1026,6 +1051,11 @@ fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
             }
             "--serve-https-port" => {
                 overrides.serve.https_port = Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--serve-modes" => {
+                overrides.serve.modes = Some(ModesInput::One(cli_string(
+                    &mut index, &args, flag, inline,
+                )?))
             }
             "--serve-bind-attempts" => {
                 overrides.serve.bind_attempts = Some(cli_number(&mut index, &args, flag, inline)?)
@@ -1223,6 +1253,7 @@ Options:
   --serve-host <IP>                Bind IP address (SERVE_HOST), default 0.0.0.0
   --serve-http-port <PORT>         HTTP port (SERVE_HTTP_PORT), default 33680
   --serve-https-port <PORT>        HTTPS port (SERVE_HTTPS_PORT), default 33643
+  --serve-modes <LIST>             Transports: rest, ipc or both (SERVE_MODES), default both
   --serve-bind-attempts <N>        Port probes when busy (SERVE_BIND_ATTEMPTS)
   --serve-public-url <URL>         Canonical origin for OG tags (SERVE_PUBLIC_URL)
   --serve-tls-cert <PATH>          Certificate (SERVE_TLS_CERT)
