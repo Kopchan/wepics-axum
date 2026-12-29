@@ -28,6 +28,8 @@ pub struct AppState {
     syncing: SyncTracker,
     /// Serializes indexing transactions: SQLite has one writer at a time.
     write_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Caps concurrent REST requests so local IPC always keeps headroom.
+    rest_gate: Arc<tokio::sync::Semaphore>,
     /// Progress broadcast for running index jobs.
     index_hub: IndexHub,
     /// Shared priority scheduler for every CPU-heavy preview job.
@@ -91,12 +93,14 @@ impl LoginLimiter {
 impl AppState {
     pub fn new(db: SqlitePool, config: Arc<AppConfig>) -> Self {
         let preview_scheduler = PreviewScheduler::from_config(&config.preview.scheduler);
+        let rest_concurrency = config.serve.rest_concurrency.max(1) as usize;
         Self {
             db,
             config,
             capabilities: Capabilities::assume_available(),
             secret: Arc::new(random_secret()),
             write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            rest_gate: Arc::new(tokio::sync::Semaphore::new(rest_concurrency)),
             syncing: SyncTracker::default(),
             index_hub: IndexHub::default(),
             thumb_hub: ThumbHub::new(preview_scheduler.clone()),
@@ -134,7 +138,7 @@ impl AppState {
         }
 
         let db = SqlitePoolOptions::new()
-            .max_connections(5)
+            .max_connections(config.serve.db_max_connections().max(1))
             .connect_with(options)
             .await?;
 
@@ -294,6 +298,11 @@ impl AppState {
     /// Serializes database-writing sync transactions across albums.
     pub(crate) async fn lock_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.write_gate.lock().await
+    }
+
+    /// Semaphore capping concurrent REST requests; local IPC bypasses it.
+    pub(crate) fn rest_gate(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.rest_gate)
     }
 
     pub(crate) fn index_hub(&self) -> &IndexHub {

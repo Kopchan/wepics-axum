@@ -5,6 +5,8 @@ pub mod thumb;
 pub mod transcode;
 
 pub use indexer::IndexHub;
-pub use scheduler::{PreviewClass, PreviewPermit, PreviewScheduler, SchedulerLimits};
+pub use scheduler::{
+    PreviewClass, PreviewOrigin, PreviewPermit, PreviewPriority, PreviewScheduler, SchedulerLimits,
+};
 pub use thumb::ThumbHub;
 pub use transcode::TranscodeHub;

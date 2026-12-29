@@ -112,6 +112,23 @@ async fn serve_site_override(
     response
 }
 
+/// Caps concurrent REST API/preview/file handlers.
+///
+/// Local IPC handlers never pass through this middleware, so even when many
+/// REST clients queue up, the desktop app keeps reserved runtime/DB capacity
+/// and higher-priority preview slots.
+async fn limit_rest(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let permit = state.rest_gate().acquire_owned().await;
+    match permit {
+        Ok(_permit) => next.run(req).await,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 /// Full application: static frontend, SPA/SSR pages, API, files and CORS.
 pub fn app(state: AppState) -> Router {
     let site_dir = state.config.path.site.clone();
@@ -132,10 +149,22 @@ pub fn app(state: AppState) -> Router {
         // Assets are referenced from the root (`/app.js`), but `/public/...`
         // is also served so the frontend can be addressed explicitly.
         .nest_service("/public", root_service)
-        .nest("/api/v1", v1::api::router())
-        .nest("/file/v1", v1::files::router())
-        .nest("/thumb/v1", v1::thumb::router())
-        .nest("/transc/v1", v1::transc::router())
+        .nest(
+            "/api/v1",
+            v1::api::router().layer(middleware::from_fn_with_state(state.clone(), limit_rest)),
+        )
+        .nest(
+            "/file/v1",
+            v1::files::router().layer(middleware::from_fn_with_state(state.clone(), limit_rest)),
+        )
+        .nest(
+            "/thumb/v1",
+            v1::thumb::router().layer(middleware::from_fn_with_state(state.clone(), limit_rest)),
+        )
+        .nest(
+            "/transc/v1",
+            v1::transc::router().layer(middleware::from_fn_with_state(state.clone(), limit_rest)),
+        )
         // OpenAPI JSON and the interactive Swagger UI.
         .merge(crate::openapi::swagger_ui())
         .fallback_service(static_files)

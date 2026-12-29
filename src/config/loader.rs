@@ -22,7 +22,7 @@ use super::{
     DEFAULT_RUNTIME_DIR, DEFAULT_SITE_DIR, DEFAULT_SITE_OVERRIDE_DIR, DEFAULT_STATIC_RECHECK_MS,
     DEFAULT_TRANSCODE_SECONDS, IndexerConfig, LEGACY_CONFIG_FILE, LEGACY_SITE_DIR, LibraryMode,
     MediaConfig, MediaSourceConfig, PathConfig, PreviewConfig, PreviewSchedulerConfig, ServeConfig,
-    ToolsConfig, TranscodeConfig,
+    ToolsConfig, TranscodeConfig, default_rest_concurrency,
 };
 use wepics_paths::{
     AppPaths, Env, HostOs, Scope, detect_scope, installed_paths, portable_paths, resolve_paths_for,
@@ -67,6 +67,7 @@ struct ServeOverrides {
     https_port: Option<u32>,
     modes: Option<ModesInput>,
     bind_attempts: Option<u16>,
+    rest_concurrency: Option<u32>,
     public_url: Option<String>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
@@ -387,6 +388,11 @@ impl Overrides {
                     self.serve.bind_attempts,
                     DEFAULT_BIND_ATTEMPTS,
                 )?,
+                rest_concurrency: positive_optional_u32(
+                    "serve.rest_concurrency",
+                    self.serve.rest_concurrency,
+                )?
+                .unwrap_or_else(default_rest_concurrency),
                 public_url: self
                     .serve
                     .public_url
@@ -566,6 +572,7 @@ impl ServeOverrides {
         overlay(&mut self.https_port, higher.https_port);
         overlay(&mut self.modes, higher.modes);
         overlay(&mut self.bind_attempts, higher.bind_attempts);
+        overlay(&mut self.rest_concurrency, higher.rest_concurrency);
         overlay(&mut self.public_url, higher.public_url);
         overlay(&mut self.tls_cert, higher.tls_cert);
         overlay(&mut self.tls_key, higher.tls_key);
@@ -825,6 +832,8 @@ http_port = {http_port}
 https_port = {https_port}
 modes = ["rest", "ipc"]
 bind_attempts = {bind_attempts}
+# Max concurrent REST API/preview requests; local IPC bypasses this limit.
+# rest_concurrency = 4
 # public_url = "https://gallery.example.com"
 # tls_cert = "data/certificate/cert.pem"
 # tls_key = "data/certificate/key.pem"
@@ -994,6 +1003,7 @@ fn env_overrides() -> Result<Overrides, Box<dyn Error>> {
             https_port: env_number("SERVE_HTTPS_PORT")?,
             modes: env_string("SERVE_MODES").map(ModesInput::One),
             bind_attempts: env_number("SERVE_BIND_ATTEMPTS")?,
+            rest_concurrency: env_number("SERVE_REST_CONCURRENCY")?,
             public_url: env_string("SERVE_PUBLIC_URL"),
             tls_cert: env_path("SERVE_TLS_CERT"),
             tls_key: env_path("SERVE_TLS_KEY"),
@@ -1119,6 +1129,10 @@ fn parse_cli() -> Result<Overrides, Box<dyn Error>> {
             }
             "--serve-bind-attempts" => {
                 overrides.serve.bind_attempts = Some(cli_number(&mut index, &args, flag, inline)?)
+            }
+            "--serve-rest-concurrency" => {
+                overrides.serve.rest_concurrency =
+                    Some(cli_number(&mut index, &args, flag, inline)?)
             }
             "--serve-public-url" => {
                 overrides.serve.public_url = Some(cli_string(&mut index, &args, flag, inline)?)
@@ -1335,6 +1349,7 @@ Options:
   --serve-https-port <PORT>        HTTPS port (SERVE_HTTPS_PORT), default 33643
   --serve-modes <LIST>             Transports: rest, ipc or both (SERVE_MODES), default both
   --serve-bind-attempts <N>        Port probes when busy (SERVE_BIND_ATTEMPTS)
+  --serve-rest-concurrency <N>     Max concurrent REST requests (SERVE_REST_CONCURRENCY)
   --serve-public-url <URL>         Canonical origin for OG tags (SERVE_PUBLIC_URL)
   --serve-tls-cert <PATH>          Certificate (SERVE_TLS_CERT)
   --serve-tls-key <PATH>           Private key (SERVE_TLS_KEY)

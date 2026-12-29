@@ -29,7 +29,7 @@ use tokio::process::Child;
 use tokio::sync::{Notify, watch};
 use tokio_stream::Stream;
 
-use super::scheduler::{PreviewClass, PreviewScheduler};
+use super::scheduler::{PreviewClass, PreviewOrigin, PreviewScheduler};
 
 /// Legacy cap kept for diagnostics/tests. The effective limit comes from
 /// [`PreviewScheduler`] (adaptive, overridable via `[preview.scheduler]`).
@@ -276,6 +276,20 @@ impl TranscodeHub {
     where
         F: FnOnce() -> Result<Child, String> + Send + 'static,
     {
+        self.subscribe_with_origin(key, cache_dir, final_path, PreviewOrigin::Rest, spawn_fn)
+    }
+
+    pub fn subscribe_with_origin<F>(
+        &self,
+        key: String,
+        cache_dir: PathBuf,
+        final_path: PathBuf,
+        origin: PreviewOrigin,
+        spawn_fn: F,
+    ) -> HubTranscodeStream
+    where
+        F: FnOnce() -> Result<Child, String> + Send + 'static,
+    {
         let mut spawn_job = false;
         let job = {
             let mut map = self
@@ -318,6 +332,7 @@ impl TranscodeHub {
                 run_transcode_job(
                     job_background,
                     scheduler,
+                    origin,
                     running,
                     peak,
                     cache_dir,
@@ -340,6 +355,7 @@ impl TranscodeHub {
 async fn run_transcode_job<F>(
     job: Arc<ActiveTranscode>,
     scheduler: PreviewScheduler,
+    origin: PreviewOrigin,
     running: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     cache_dir: PathBuf,
@@ -356,7 +372,7 @@ async fn run_transcode_job<F>(
     let cancel = job.cancel.notified();
     tokio::pin!(cancel);
     let _permit = tokio::select! {
-        permit = scheduler.acquire(PreviewClass::Transcode) => permit,
+        permit = scheduler.acquire_with_origin(PreviewClass::Transcode, origin) => permit,
         _ = &mut cancel => {
             job.fail("preview request cancelled".into());
             return;

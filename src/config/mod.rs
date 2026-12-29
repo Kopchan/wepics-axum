@@ -135,11 +135,26 @@ pub const DEFAULT_LIBRARY_EXPORTS_DIR: &str = "libraries";
 pub const DEFAULT_HTTP_PORT: u16 = 33680;
 pub const DEFAULT_HTTPS_PORT: u16 = 33643;
 pub const DEFAULT_BIND_ATTEMPTS: u16 = 1;
+/// Extra SQLite connections kept outside the REST concurrency limit so local
+/// IPC metadata requests never wait for a REST reader.
+pub const LOCAL_DB_CONNECTIONS: u32 = 4;
 pub const DEFAULT_TRANSCODE_SECONDS: u32 = 10;
 pub const DEFAULT_STATIC_RECHECK_MS: u64 = 5000;
 
 /// Sizes exposed by the client unless `preview.sizes` overrides them.
 pub const DEFAULT_PREVIEW_SIZES: &[u32] = &[144, 240, 360, 480, 720, 1080];
+
+/// Adaptive REST concurrency cap that leaves local IPC headroom.
+pub fn default_rest_concurrency() -> u32 {
+    let cores = std::thread::available_parallelism()
+        .map(|cores| cores.get())
+        .unwrap_or(1);
+    if cores <= 2 {
+        1
+    } else {
+        ((cores / 2) as u32).clamp(2, 8)
+    }
+}
 
 /// Enabled network transports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +236,9 @@ pub struct ServeConfig {
     pub modes: ServeModes,
     /// How many ports to probe when the configured one is busy.
     pub bind_attempts: u16,
+    /// Maximum concurrent REST API/preview handlers. Local IPC bypasses this
+    /// gate and always has reserved capacity.
+    pub rest_concurrency: u32,
     /// Public origin for canonical/OG URLs. When unset, the request host wins.
     pub public_url: Option<String>,
     /// Certificate paths. They are only used when both files exist; otherwise
@@ -230,6 +248,11 @@ pub struct ServeConfig {
 }
 
 impl ServeConfig {
+    /// SQLite pool size: REST capacity plus connections reserved for local IPC.
+    pub fn db_max_connections(&self) -> u32 {
+        self.rest_concurrency.saturating_add(LOCAL_DB_CONNECTIONS)
+    }
+
     pub fn http_addr(&self) -> Result<SocketAddr, String> {
         socket_addr(&self.host, self.http_port)
     }
@@ -452,6 +475,7 @@ impl AppConfig {
                 https_port: DEFAULT_HTTPS_PORT,
                 modes: ServeModes::default(),
                 bind_attempts: DEFAULT_BIND_ATTEMPTS,
+                rest_concurrency: default_rest_concurrency(),
                 public_url: None,
                 tls_cert: None,
                 tls_key: None,

@@ -26,7 +26,7 @@ use crate::controllers::v1::types::{AlbumQuery, MediaListQuery};
 use crate::error::AppError;
 use crate::helpers::process::spawn_preview_thread;
 use crate::helpers::thumb::{NO_COVER, parse_spec, render, render_cover};
-use crate::hubs::PreviewClass;
+use crate::hubs::{PreviewClass, PreviewOrigin};
 use crate::models::{Media, MediaType};
 use crate::resolvers::{resolve_album, resolve_media};
 use crate::state::AppState;
@@ -330,20 +330,25 @@ async fn thumb_path(
         let media_type = media.r#type;
         state
             .thumb_hub()
-            .get_or_generate_class(PreviewClass::Image, key, move || async move {
-                if is_file(&target).await {
-                    return Ok(Vec::new());
-                }
-                let source = render_source;
-                let bytes = spawn_preview_thread("thumb", move || match media_type {
-                    MediaType::Audio => render_cover(&source, direction, size),
-                    _ => render(&source, direction, size, width, height),
-                })
-                .await
-                .map_err(|err| format!("thumbnail worker failed: {err}"))??;
-                write_atomic(&target, &bytes).await?;
-                Ok(bytes)
-            })
+            .get_or_generate_priority(
+                PreviewClass::Image,
+                PreviewOrigin::Local,
+                key,
+                move || async move {
+                    if is_file(&target).await {
+                        return Ok(Vec::new());
+                    }
+                    let source = render_source;
+                    let bytes = spawn_preview_thread("thumb", move || match media_type {
+                        MediaType::Audio => render_cover(&source, direction, size),
+                        _ => render(&source, direction, size, width, height),
+                    })
+                    .await
+                    .map_err(|err| format!("thumbnail worker failed: {err}"))??;
+                    write_atomic(&target, &bytes).await?;
+                    Ok(bytes)
+                },
+            )
             .await
             .map_err(|err| {
                 if err == NO_COVER {
@@ -419,10 +424,11 @@ async fn transcode_path(
         let source_width = media.width;
         let source_height = media.height;
         let threads = state.config.preview.scheduler.effective_ffmpeg_threads();
-        let mut stream = state.transcode_hub().subscribe(
+        let mut stream = state.transcode_hub().subscribe_with_origin(
             cache_key,
             variant_dir,
             cached_path.clone(),
+            PreviewOrigin::Local,
             move || {
                 crate::helpers::video::spawn_transcode(
                     &ffmpeg_bin,
@@ -474,18 +480,23 @@ async fn ensure_frame(state: &AppState, source: PathBuf, media: &Media) -> Resul
     let threads = state.config.preview.scheduler.effective_ffmpeg_threads();
     state
         .thumb_hub()
-        .get_or_generate_class(PreviewClass::VideoFrame, key, move || async move {
-            if is_file(&target).await {
-                return Ok(Vec::new());
-            }
-            let bytes = spawn_preview_thread("frame", move || {
-                crate::helpers::video::extract_frame(&ffmpeg, &source, duration, threads)
-            })
-            .await
-            .map_err(|err| format!("frame worker failed: {err}"))??;
-            write_atomic(&target, &bytes).await?;
-            Ok(bytes)
-        })
+        .get_or_generate_priority(
+            PreviewClass::VideoFrame,
+            PreviewOrigin::Local,
+            key,
+            move || async move {
+                if is_file(&target).await {
+                    return Ok(Vec::new());
+                }
+                let bytes = spawn_preview_thread("frame", move || {
+                    crate::helpers::video::extract_frame(&ffmpeg, &source, duration, threads)
+                })
+                .await
+                .map_err(|err| format!("frame worker failed: {err}"))??;
+                write_atomic(&target, &bytes).await?;
+                Ok(bytes)
+            },
+        )
         .await
         .map_err(|err| format!("cannot cache a frame: {err}"))?;
     Ok(frame)

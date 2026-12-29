@@ -77,6 +77,16 @@ An unsupported `v` returns `unsupported_version` (400).
 All methods run with local owner privileges (documents/ACL/roles of REST are
 unchanged for REST clients).
 
+Local IPC has priority over REST under load:
+
+- REST `/api/v1`, `/file/v1`, `/thumb/v1` and `/transc/v1` handlers are capped
+  by `serve.rest_concurrency` (`SERVE_REST_CONCURRENCY`); IPC handlers bypass
+  that gate. The SQLite pool keeps extra connections outside the REST cap so
+  local metadata calls do not wait for a REST reader.
+- Preview jobs from IPC run in the local priority tier above every REST preview
+  tier (local transcode still yields to local image/frame jobs, but outranks a
+  REST image thumbnail).
+
 The protocol types and blocking client live in `wepics-protocol`.
 
 ## Desktop app Local mode

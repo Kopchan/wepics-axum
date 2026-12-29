@@ -50,6 +50,52 @@ impl PreviewClass {
     }
 }
 
+/// Transport priority tier for preview work.
+///
+/// Local IPC requests (the desktop app running on this machine) always outrank
+/// REST requests in the scheduler, including a local transcode over a remote
+/// image thumbnail. Within each tier the [`PreviewClass`] order still applies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(usize)]
+pub enum PreviewOrigin {
+    Local = 0,
+    Rest = 1,
+}
+
+impl PreviewOrigin {
+    pub const fn offset(self) -> usize {
+        match self {
+            Self::Local => 0,
+            Self::Rest => 3,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Rest => "rest",
+        }
+    }
+}
+
+/// Combined class + transport priority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct PreviewPriority {
+    pub class: PreviewClass,
+    pub origin: PreviewOrigin,
+}
+
+impl PreviewPriority {
+    pub const fn new(class: PreviewClass, origin: PreviewOrigin) -> Self {
+        Self { class, origin }
+    }
+
+    /// 0..2 are local classes, 3..5 are REST classes.
+    pub const fn lane(self) -> usize {
+        self.origin.offset() + self.class.index()
+    }
+}
+
 /// Effective concurrency limits in logical cores/tasks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerLimits {
@@ -144,9 +190,11 @@ struct Inner {
     limits: SchedulerLimits,
 }
 
+const LANES: usize = 6;
+
 struct State {
-    active: [usize; 3],
-    queues: [VecDeque<oneshot::Sender<()>>; 3],
+    active: [usize; LANES],
+    queues: [VecDeque<oneshot::Sender<()>>; LANES],
     started: u64,
     cancelled: u64,
 }
@@ -170,8 +218,8 @@ impl PreviewScheduler {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
-                    active: [0; 3],
-                    queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+                    active: [0; LANES],
+                    queues: std::array::from_fn(|_| VecDeque::new()),
                     started: 0,
                     cancelled: 0,
                 }),
@@ -190,36 +238,52 @@ impl PreviewScheduler {
 
     pub fn snapshot(&self) -> SchedulerSnapshot {
         let state = self.inner.lock();
+        let mut active = [0; 3];
+        let mut queued = [0; 3];
+        for lane in 0..LANES {
+            let class = lane % 3;
+            active[class] += state.active[lane];
+            queued[class] += state.queues[lane].len();
+        }
         SchedulerSnapshot {
-            active: state.active,
-            queued: [
-                state.queues[0].len(),
-                state.queues[1].len(),
-                state.queues[2].len(),
-            ],
+            active,
+            queued,
             started: state.started,
             cancelled: state.cancelled,
         }
     }
 
-    /// Acquires a slot for `class`, waiting in strict priority order.
+    /// Acquires a slot for `class` at REST priority.
     ///
     /// Dropping the returned future before it is granted removes nothing from
     /// the queue immediately; the stale waiter is discarded by the next
     /// dispatch pass without taking a slot. Dropping a granted permit releases
     /// its slot.
     pub async fn acquire(&self, class: PreviewClass) -> PreviewPermit {
+        self.acquire_with_origin(class, PreviewOrigin::Rest).await
+    }
+
+    /// Acquires a slot for `class` at the given transport priority tier.
+    pub async fn acquire_with_origin(
+        &self,
+        class: PreviewClass,
+        origin: PreviewOrigin,
+    ) -> PreviewPermit {
+        let priority = PreviewPriority::new(class, origin);
+        let lane = priority.lane();
         loop {
             let (tx, rx) = oneshot::channel();
             {
                 let mut state = self.inner.lock();
-                state.queues[class.index()].push_back(tx);
+                state.queues[lane].push_back(tx);
             }
             self.inner.dispatch();
             if rx.await.is_ok() {
                 return PreviewPermit {
                     scheduler: self.clone(),
                     class,
+                    origin,
+                    lane,
                 };
             }
             // The scheduler's state cannot normally disappear while `self`
@@ -227,10 +291,10 @@ impl PreviewScheduler {
         }
     }
 
-    fn release(&self, class: PreviewClass) {
+    fn release(&self, lane: usize) {
         {
             let mut state = self.inner.lock();
-            let active = &mut state.active[class.index()];
+            let active = &mut state.active[lane];
             *active = active.saturating_sub(1);
         }
         self.inner.dispatch();
@@ -250,37 +314,47 @@ impl Inner {
         loop {
             let mut progressed = false;
 
-            for index in 0..3 {
-                if state.queues[index].is_empty() {
+            for lane in 0..LANES {
+                if state.queues[lane].is_empty() {
                     continue;
                 }
 
-                // Only the highest non-empty class may start. If it is at a
-                // limit, lower classes must keep waiting (strict priority).
-                let same_or_higher_active: usize = state.active[..=index].iter().sum();
-                let can_start = state.active[index] < self.limits.caps[index]
+                let class = lane % 3;
+                let other_origin_lane = if lane < 3 { lane + 3 } else { lane - 3 };
+                let class_active = state.active[lane] + state.active[other_origin_lane];
+
+                // Only the highest non-empty lane may start. If it is at a
+                // class/budget limit, all lower-priority lanes must wait.
+                let same_or_higher_active: usize = state.active[..=lane].iter().sum();
+                let can_start = class_active < self.limits.caps[class]
                     && same_or_higher_active < self.limits.budget;
 
                 if !can_start {
                     break;
                 }
 
-                let Some(waiter) = state.queues[index].pop_front() else {
+                let Some(waiter) = state.queues[lane].pop_front() else {
                     break;
                 };
 
                 if waiter.send(()).is_ok() {
-                    state.active[index] += 1;
+                    state.active[lane] += 1;
                     state.started += 1;
+                    let origin = if lane < 3 {
+                        PreviewOrigin::Local
+                    } else {
+                        PreviewOrigin::Rest
+                    };
                     tracing::debug!(
                         target: "wepics_server::hubs::scheduler",
-                        class = PreviewClass::ALL[index].name(),
-                        active = state.active[index],
+                        class = PreviewClass::ALL[class].name(),
+                        origin = origin.name(),
+                        active = state.active[lane],
                         budget = self.limits.budget,
                         "preview task started"
                     );
                     progressed = true;
-                    // Restart from the highest class so newly queued
+                    // Restart from the highest lane so newly queued
                     // higher-priority work always wins the next slot.
                     break;
                 }
@@ -303,17 +377,23 @@ impl Inner {
 pub struct PreviewPermit {
     scheduler: PreviewScheduler,
     class: PreviewClass,
+    origin: PreviewOrigin,
+    lane: usize,
 }
 
 impl PreviewPermit {
     pub fn class(&self) -> PreviewClass {
         self.class
     }
+
+    pub fn origin(&self) -> PreviewOrigin {
+        self.origin
+    }
 }
 
 impl Drop for PreviewPermit {
     fn drop(&mut self) {
-        self.scheduler.release(self.class);
+        self.scheduler.release(self.lane);
     }
 }
 
@@ -413,6 +493,65 @@ mod tests {
         assert_eq!(snapshot.queued, [0, 0, 0]);
         assert_eq!(snapshot.active, [0, 0, 0]);
         assert_eq!(snapshot.cancelled, 1);
+    }
+
+    #[tokio::test]
+    async fn local_ipc_previews_always_outrank_rest_previews() {
+        let scheduler = one_slot();
+        let held = scheduler
+            .acquire_with_origin(PreviewClass::Image, PreviewOrigin::Local)
+            .await;
+        let (order_tx, mut order_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+
+        // A REST image is queued first, then a local transcode. Even the
+        // lowest local class must start before the highest REST class.
+        let rest_image = tokio::spawn({
+            let scheduler = scheduler.clone();
+            let tx = order_tx.clone();
+            async move {
+                let permit = scheduler
+                    .acquire_with_origin(PreviewClass::Image, PreviewOrigin::Rest)
+                    .await;
+                let _ = tx.send("rest_image");
+                drop(permit);
+            }
+        });
+        tokio::task::yield_now().await;
+        let local_transcode = tokio::spawn({
+            let scheduler = scheduler.clone();
+            let tx = order_tx.clone();
+            async move {
+                let permit = scheduler
+                    .acquire_with_origin(PreviewClass::Transcode, PreviewOrigin::Local)
+                    .await;
+                let _ = tx.send("local_transcode");
+                drop(permit);
+            }
+        });
+        tokio::task::yield_now().await;
+
+        drop(held);
+        assert_eq!(order_rx.recv().await.as_deref(), Some("local_transcode"));
+        assert_eq!(order_rx.recv().await.as_deref(), Some("rest_image"));
+        local_transcode.await.unwrap();
+        rest_image.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_transcode_starts_over_active_rest_image() {
+        let scheduler = one_slot();
+        let rest_image = scheduler
+            .acquire_with_origin(PreviewClass::Image, PreviewOrigin::Rest)
+            .await;
+        let local = tokio::time::timeout(
+            Duration::from_millis(200),
+            scheduler.acquire_with_origin(PreviewClass::Transcode, PreviewOrigin::Local),
+        )
+        .await
+        .expect("local transcode does not wait for REST image");
+        assert_eq!(scheduler.snapshot().active, [1, 0, 1]);
+        drop(local);
+        drop(rest_image);
     }
 
     #[tokio::test]

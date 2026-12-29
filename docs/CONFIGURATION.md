@@ -217,6 +217,7 @@ folder is not indexed and they cannot be used as album names.
 | `http_port` | `33680` | HTTP port, 1–65535. |
 | `https_port` | `33643` | HTTPS port, 1–65535. |
 | `bind_attempts` | `1` | How many ports to probe when the configured port is busy; the default is fixed ports, set higher to allow trying port + 1, + 2, ... |
+| `rest_concurrency` | auto | Maximum concurrent REST API/preview/file handlers. Adaptive default: 1 on 1–2 cores, otherwise `cores / 2` clamped to 2–8. Local IPC is not subject to this limit and has reserved SQLite connections. |
 | `public_url` | unset | Canonical origin used for Open Graph/canonical URLs. A trailing slash is removed. When unset, the request host is used. |
 | `tls_cert` | unset | Certificate path. |
 | `tls_key` | unset | Private key path. |
@@ -305,10 +306,12 @@ See [MEDIA_TOOLS.md](MEDIA_TOOLS.md) for encoder order and licensing.
 
 ### `[preview.scheduler]`
 
-Preview work has strict priority: API handlers are never queued; static image
+Preview work has strict priority: API handlers are never queued; local IPC
+previews always outrank REST previews, and within each transport static image
 previews run above video frame extraction, which runs above video transcodes.
 Cache hits bypass the scheduler. The adaptive defaults depend on the number of
 logical CPUs (one core uses one job per class with single-threaded FFmpeg).
+Per-class limits are shared by local and REST previews.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -684,6 +687,7 @@ Examples:
 | TOML | Environment | CLI |
 | --- | --- | --- |
 | `serve.http_port` | `SERVE_HTTP_PORT` | `--serve-http-port` |
+| `serve.rest_concurrency` | `SERVE_REST_CONCURRENCY` | `--serve-rest-concurrency` |
 | `path.data` | `PATH_DATA` | `--path-data` |
 | `indexer.video_codecs` | `INDEXER_VIDEO_CODECS` | `--indexer-video-codecs` |
 | `preview.transcode.time` | `PREVIEW_TRANSCODE_TIME` | `--preview-transcode-time` |
@@ -782,8 +786,8 @@ Common validation rules:
   and `preview.transcode.time` must be greater than zero.
 - `preview.sizes` must be non-empty and positive; entries are sorted and
   deduplicated.
-- Explicit `preview.scheduler.*` values must be greater than zero; omitted
-  keys use the adaptive CPU-based defaults.
+- Explicit `preview.scheduler.*` or `serve.rest_concurrency` values must be
+  greater than zero; omitted keys use the adaptive CPU-based defaults.
 - `log.default` and `log.modules.<name>.sinks` must be non-empty and reference
   existing sinks.
 - Log names must be lowercase `[a-z][a-z0-9_]*` without `__`.

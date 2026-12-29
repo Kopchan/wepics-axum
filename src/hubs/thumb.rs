@@ -10,7 +10,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-use super::scheduler::{PreviewClass, PreviewScheduler};
+use super::scheduler::{PreviewClass, PreviewOrigin, PreviewScheduler};
 
 type ThumbPayload = Result<Arc<Vec<u8>>, String>;
 
@@ -80,10 +80,26 @@ impl ThumbHub {
             .await
     }
 
-    /// Gets or generates `key` in the given priority class.
+    /// Gets or generates `key` in the given priority class at REST priority.
     pub async fn get_or_generate_class<F, Fut>(
         &self,
         class: PreviewClass,
+        key: String,
+        generator: F,
+    ) -> Result<Arc<Vec<u8>>, String>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+    {
+        self.get_or_generate_priority(class, PreviewOrigin::Rest, key, generator)
+            .await
+    }
+
+    /// Gets or generates `key` with an explicit transport priority tier.
+    pub async fn get_or_generate_priority<F, Fut>(
+        &self,
+        class: PreviewClass,
+        origin: PreviewOrigin,
         key: String,
         generator: F,
     ) -> Result<Arc<Vec<u8>>, String>
@@ -117,7 +133,7 @@ impl ThumbHub {
                     // Wait for a scheduler slot. If every waiting caller has
                     // dropped, discard the queued job instead of spending CPU.
                     let permit = tokio::select! {
-                        permit = scheduler.acquire(class) => permit,
+                        permit = scheduler.acquire_with_origin(class, origin) => permit,
                         _ = job.tx.closed() => return,
                     };
                     if job.tx.receiver_count() == 0 {
