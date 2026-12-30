@@ -20,6 +20,10 @@ pub fn router() -> Router<AppState> {
             get(controllers::v1::get_media).patch(controllers::v1::update_media),
         )
         .route(
+            "/album/{hash}/media/{media}/transcode",
+            get(controllers::v1::get_transcode_info),
+        )
+        .route(
             "/album/{hash}/index",
             get(controllers::v1::start_index).post(controllers::v1::start_index),
         )

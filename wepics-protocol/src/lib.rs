@@ -142,6 +142,12 @@ pub enum Method {
         media: String,
         spec: String,
     },
+    /// Target output dimensions and bitrate for a video preview spec.
+    TranscodeInfo {
+        album: String,
+        media: String,
+        spec: String,
+    },
     /// Running and recently finished index jobs with progress counters.
     IndexStatus,
     /// Start a background index job for an album.
@@ -244,6 +250,16 @@ pub struct TranscodePathInfo {
     pub path: String,
     pub direction: String,
     pub size: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscodeEstimateInfo {
+    pub direction: String,
+    pub size: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

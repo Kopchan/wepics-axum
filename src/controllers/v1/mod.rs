@@ -46,7 +46,10 @@ pub use tags::{
     request_tag_approval, update_tag,
 };
 pub use thumb::{__path_get_thumb, get_thumb};
-pub use transc::{__path_get_transcode, get_transcode};
+pub use transc::{
+    __path_get_transcode, __path_get_transcode_info, TranscodeInfoResponse, get_transcode,
+    get_transcode_info,
+};
 pub use users::{
     __path_list_audit, __path_list_users, __path_update_me, __path_update_user, SelfPatch,
     UserPatch, list_audit, list_users, update_me, update_user,

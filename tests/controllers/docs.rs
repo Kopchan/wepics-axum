@@ -31,6 +31,7 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
         "/api/v1/album/{hash}/childs",
         "/api/v1/album/{hash}/media",
         "/api/v1/album/{hash}/media/{media}",
+        "/api/v1/album/{hash}/media/{media}/transcode",
         "/api/v1/album/{hash}/index",
         "/api/v1/album/{hash}/index/events",
         "/api/v1/index/events",
@@ -125,6 +126,10 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
     assert!(
         spec["paths"]["/api/v1/album/{hash}/media/{media}"]["patch"].is_object(),
         "media PATCH must be documented"
+    );
+    assert!(
+        spec["paths"]["/api/v1/album/{hash}/media/{media}/transcode"]["get"].is_object(),
+        "transcode estimate GET must be documented"
     );
     assert!(media_item["hidden"].is_object());
     assert!(spec["components"]["schemas"]["MediaPatch"].is_object());

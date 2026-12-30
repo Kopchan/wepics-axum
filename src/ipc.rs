@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::watch;
 use wepics_protocol::{
     AlbumParams, FilePathInfo, MediaMenuInfo, MediaParams, Method, PingInfo, RatingInfo, Request,
-    Response, TagInfo, ThumbPathInfo, TranscodePathInfo,
+    Response, TagInfo, ThumbPathInfo, TranscodeEstimateInfo, TranscodePathInfo,
 };
 
 use crate::auth::Viewer;
@@ -318,6 +318,9 @@ async fn dispatch(
         }
         Method::TranscodePath { album, media, spec } => {
             serde_json::to_value(transcode_path(state, &album, &media, &spec).await?)
+        }
+        Method::TranscodeInfo { album, media, spec } => {
+            serde_json::to_value(transcode_info(state, &album, &media, &spec).await?)
         }
         Method::IndexStatus => serde_json::to_value(state.index_hub().status()),
         Method::IndexStart {
@@ -652,6 +655,55 @@ async fn transcode_path(
         path: cached_path.to_string_lossy().into_owned(),
         direction: direction.to_string(),
         size,
+    })
+}
+
+async fn transcode_info(
+    state: &AppState,
+    album_hash: &str,
+    media_hash: &str,
+    spec: &str,
+) -> Result<TranscodeEstimateInfo, AppError> {
+    if !state.config.preview.transcode.enabled {
+        return Err(AppError::NotImplemented(
+            "video transcoding is disabled by preview.transcode.enabled".into(),
+        ));
+    }
+    let (direction, size) = parse_spec(spec, &state.config.preview.sizes)?;
+    if !matches!(direction, 'w' | 'h') {
+        return Err(AppError::BadRequest(
+            "transcode direction must be w or h".into(),
+        ));
+    }
+    let (_album, media, _source) = resolve_local_media(state, album_hash, media_hash).await?;
+    if !matches!(media.r#type, MediaType::Video | MediaType::Animated) {
+        return Err(AppError::BadRequest(
+            "transcodes are only available for videos and animations".into(),
+        ));
+    }
+    let Some(encoder) = state.capabilities.encoder else {
+        return Err(AppError::NotImplemented(
+            "no H.264 encoder is available for video previews".into(),
+        ));
+    };
+    if !state.capabilities.ffmpeg {
+        return Err(AppError::NotImplemented(
+            "ffmpeg is unavailable for video previews".into(),
+        ));
+    }
+    let (width, height, bitrate_kbps) = crate::helpers::video::transcode_estimate(
+        encoder,
+        direction,
+        size,
+        media.width,
+        media.height,
+    );
+    Ok(TranscodeEstimateInfo {
+        direction: direction.to_string(),
+        size,
+        width,
+        height,
+        bitrate_kbps,
     })
 }
 

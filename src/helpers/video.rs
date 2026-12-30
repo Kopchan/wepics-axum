@@ -889,6 +889,19 @@ fn even(value: u32) -> u32 {
     (value.max(2) / 2) * 2
 }
 
+/// Output size and target bitrate for one streaming preview request.
+pub fn transcode_estimate(
+    encoder: VideoEncoder,
+    direction: char,
+    size: u32,
+    source_width: i64,
+    source_height: i64,
+) -> (u32, u32, u32) {
+    let (width, height) = scaled_dimensions(direction, size, source_width, source_height);
+    let bitrate = encoder.target_bitrate_kbps(width, height);
+    (width, height, bitrate)
+}
+
 /// Starts an FFmpeg process that writes a fragmented MP4 of the first
 /// `request.seconds` seconds to stdout.
 ///
@@ -909,13 +922,13 @@ pub fn spawn_transcode(
         _ => return Err("transcode direction must be w or h".to_string()),
     };
 
-    let (out_width, out_height) = scaled_dimensions(
+    let (_, _, bitrate) = transcode_estimate(
+        request.encoder,
         request.direction,
         request.size,
         request.source_width,
         request.source_height,
     );
-    let bitrate = request.encoder.target_bitrate_kbps(out_width, out_height);
 
     let mut command = tokio::process::Command::new(ffmpeg);
     hide_tokio_console(&mut command);
@@ -1138,6 +1151,26 @@ mod tests {
 
         assert_eq!(hardware, software * 2);
         assert!(hardware > software);
+    }
+
+    #[test]
+    fn transcode_estimate_matches_scaled_dimensions_and_encoder() {
+        let (width, height) = scaled_dimensions('h', 240, 1000, 360);
+        let (out_width, out_height, bitrate) =
+            transcode_estimate(VideoEncoder::Nvenc, 'h', 240, 1000, 360);
+        assert_eq!((out_width, out_height), (width, height));
+        assert_eq!(
+            bitrate,
+            VideoEncoder::Nvenc.target_bitrate_kbps(width, height)
+        );
+
+        let (width, height, bitrate) =
+            transcode_estimate(VideoEncoder::Software, 'h', 240, 1000, 358);
+        assert_eq!((width, height), scaled_dimensions('h', 240, 1000, 358));
+        assert_eq!(
+            bitrate,
+            VideoEncoder::Software.target_bitrate_kbps(width, height)
+        );
     }
 
     #[test]

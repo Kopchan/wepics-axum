@@ -94,6 +94,12 @@ An unsupported `v` returns `unsupported_version` (400).
 - `file_path {album, media}` — returns the absolute path of the original file.
 - `transcode_path {album, media, spec}` — returns the cached video preview path;
   on a miss generates the preview through `TranscodeHub` and returns the path.
+- `transcode_info {album, media, spec}` — returns the target preview dimensions
+  and bitrate (`direction`, `size`, `width`, `height`, `bitrateKbps`) for the
+  server's currently selected encoder; used by the app to decide whether direct
+  original playback is cheaper than transcoding. `GET
+  /api/v1/album/{hash}/media/{media}/transcode?spec=...` exposes the same data
+  over REST.
 
 All methods run with local owner privileges (documents/ACL/roles of REST are
 unchanged for REST clients).

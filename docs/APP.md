@@ -161,6 +161,25 @@ file (written atomically and flushed on close/quit):
   (including administrators) until an administrator enables this switch; the
   server enforces the rule and accepts `show_hidden=1` only from administrators.
 
+## Video cards
+
+- Every visible video card requests previews at the same per-card `thumb_spec_for(w, h)` size as images
+  (`w`/`h` plus `SERVER_SIZES = 144, 240, 360, 480, 720, 1080`) instead of a fixed `w480`.
+- The app plays the original file directly only when all conditions hold:
+  - container/codec pair is in the direct-play allowlist: `mp4`/`m4v`/`mov` with `h264`, `h265`, `av1`
+    or `vp9`; `webm` with `vp8`, `vp9` or `av1`; `mkv` with `h264`, `h265`, `vp8`, `vp9` or `av1`;
+  - the original dimension on the requested axis is strictly below the next size tier
+    (`h240`: `358 < 360` uses the original, `360` uses preview; for `1080` the virtual next tier is
+    `1620`);
+  - `original_bitrate <= 1.5 * server-estimated preview bitrate`, where the estimate comes from
+    `transcode_info` / `GET /api/v1/album/{hash}/media/{media}/transcode?spec=...` for the server's
+    actual selected encoder.
+- Missing metadata, an unavailable estimate, an incompatible format, or a larger bitrate falls back to
+  the video preview. If original playback still fails at runtime, the app remembers the failure for
+  that card/spec and switches to preview once. Preview failures keep the existing poster failure state.
+- Both original and preview playback use `Player::video_only(...)` (no audio track opened or routed);
+  server transcodes also stay `-an`.
+
 ## Indexing progress and new media
 
 - A floating refresh button sits at the bottom-right, below the scroll-to-start

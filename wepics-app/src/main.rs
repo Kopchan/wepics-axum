@@ -27,6 +27,7 @@ use rune::{
     WindowOptions, WindowSpec, col, el, oklch, oklcha, row, text, text_input,
 };
 use serde::Deserialize;
+use wepics_protocol::TranscodeEstimateInfo;
 
 const PAD_X: f32 = 24.0;
 const PAD_Y: f32 = 16.0;
@@ -922,6 +923,24 @@ enum Job {
         media_hash: String,
         spec: String,
     },
+    VideoEstimate {
+        tab_id: u64,
+        epoch: u64,
+        album: String,
+        play_key: String,
+        sign_album: String,
+        media_hash: String,
+        spec: String,
+    },
+    VideoOriginalPath {
+        tab_id: u64,
+        epoch: u64,
+        album: String,
+        play_key: String,
+        sign_album: String,
+        media_hash: String,
+        path_hint: Option<PathBuf>,
+    },
     OpenMedia {
         sign_album: String,
         media_hash: String,
@@ -1002,9 +1021,163 @@ struct VideoJob {
     tab_id: u64,
     context_album: String,
     key: String,
+    item_key: String,
     sign_album: String,
     media_hash: String,
     spec: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoSourceKind {
+    Original,
+    Preview,
+}
+
+#[derive(Clone, Debug)]
+struct VideoPlayback {
+    spec: String,
+    source: VideoSourceKind,
+}
+
+#[derive(Clone, Debug)]
+enum VideoEstimateState {
+    Pending,
+    Ready(TranscodeEstimateInfo),
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+enum VideoOriginalState {
+    Pending,
+    Ready(PathBuf),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoPreviewReason {
+    Format,
+    Size,
+    EstimateFailed,
+    Bitrate,
+    OriginalFailed,
+}
+
+impl VideoPreviewReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Format => "incompatible format",
+            Self::Size => "size threshold",
+            Self::EstimateFailed => "server estimate unavailable",
+            Self::Bitrate => "bitrate threshold",
+            Self::OriginalFailed => "original playback failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoSourceDecision {
+    Original,
+    Preview(VideoPreviewReason),
+    NeedsEstimate,
+}
+
+fn video_original_format_compatible(item: &MediaItem) -> bool {
+    let ext = item.ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let codec = item
+        .codec
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" => matches!(codec.as_str(), "h264" | "h265" | "av1" | "vp9"),
+        "webm" => matches!(codec.as_str(), "vp8" | "vp9" | "av1"),
+        "mkv" => matches!(codec.as_str(), "h264" | "h265" | "vp8" | "vp9" | "av1"),
+        _ => false,
+    }
+}
+
+fn parse_video_preview_spec(spec: &str) -> Option<(char, u32)> {
+    let spec = spec.trim();
+    let mut chars = spec.chars();
+    let direction = chars.next()?;
+    if !matches!(direction, 'w' | 'h') {
+        return None;
+    }
+    let size = chars.as_str().parse::<u32>().ok()?;
+    (size > 0).then_some((direction, size))
+}
+
+fn video_next_size_tier(size: u32) -> u32 {
+    SERVER_SIZES
+        .iter()
+        .copied()
+        .find(|tier| *tier > size)
+        .unwrap_or_else(|| size.saturating_mul(3) / 2)
+}
+
+fn video_original_size_eligible(item: &MediaItem, direction: char, size: u32) -> bool {
+    let axis = match direction {
+        'w' => item.width,
+        'h' => item.height,
+        _ => return false,
+    };
+    if axis <= 0 {
+        return false;
+    }
+    let next = video_next_size_tier(size);
+    next > 0 && axis < i64::from(next)
+}
+
+fn video_original_bitrate(item: &MediaItem) -> Option<f64> {
+    item.bitrate
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .or_else(|| {
+            item.duration
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .and_then(|duration| (item.size > 0).then(|| item.size as f64 * 8.0 / duration))
+        })
+}
+
+fn video_original_bitrate_eligible(item: &MediaItem, estimate: &TranscodeEstimateInfo) -> bool {
+    let Some(original) = video_original_bitrate(item) else {
+        return false;
+    };
+    let preview = f64::from(estimate.bitrate_kbps) * 1000.0;
+    preview > 0.0 && original <= preview * 1.5
+}
+
+fn choose_video_source(
+    item: &MediaItem,
+    spec: &str,
+    estimate: Option<&VideoEstimateState>,
+    original_failed: bool,
+) -> VideoSourceDecision {
+    if original_failed {
+        return VideoSourceDecision::Preview(VideoPreviewReason::OriginalFailed);
+    }
+    if !video_original_format_compatible(item) {
+        return VideoSourceDecision::Preview(VideoPreviewReason::Format);
+    }
+    let Some((direction, size)) = parse_video_preview_spec(spec) else {
+        return VideoSourceDecision::Preview(VideoPreviewReason::Format);
+    };
+    if !video_original_size_eligible(item, direction, size) {
+        return VideoSourceDecision::Preview(VideoPreviewReason::Size);
+    }
+    match estimate {
+        None | Some(VideoEstimateState::Pending) => VideoSourceDecision::NeedsEstimate,
+        Some(VideoEstimateState::Failed) => {
+            VideoSourceDecision::Preview(VideoPreviewReason::EstimateFailed)
+        }
+        Some(VideoEstimateState::Ready(info)) => {
+            if video_original_bitrate_eligible(item, info) {
+                VideoSourceDecision::Original
+            } else {
+                VideoSourceDecision::Preview(VideoPreviewReason::Bitrate)
+            }
+        }
+    }
 }
 
 fn open_media_with_system(path: &std::path::Path) -> Result<(), String> {
@@ -1922,6 +2095,37 @@ fn band_size_span(horizontal: bool, total_w: f32, total_h: f32) -> f32 {
     if horizontal { total_w } else { total_h }
 }
 
+fn choose_media_spec(need_w: f32, need_h: f32) -> String {
+    let need_w = if need_w.is_finite() && need_w > 0.0 {
+        need_w
+    } else {
+        1.0
+    };
+    let need_h = if need_h.is_finite() && need_h > 0.0 {
+        need_h
+    } else {
+        1.0
+    };
+    let mut best_cover: Option<(f32, String)> = None;
+    let mut best_any: Option<(f32, String)> = None;
+    for &size in SERVER_SIZES {
+        let size_f = size as f32;
+        for (direction, need) in [('w', need_w), ('h', need_h)] {
+            let ratio = size_f / need;
+            if best_any.as_ref().is_none_or(|(best, _)| ratio > *best) {
+                best_any = Some((ratio, format!("{direction}{size}")));
+            }
+            if ratio >= 1.0 && best_cover.as_ref().is_none_or(|(best, _)| ratio < *best) {
+                best_cover = Some((ratio, format!("{direction}{size}")));
+            }
+        }
+    }
+    best_cover
+        .or(best_any)
+        .map(|(_, spec)| spec)
+        .unwrap_or_else(|| "w240".to_string())
+}
+
 fn parse_backdrop(value: &str) -> WindowBackdrop {
     match value.to_ascii_lowercase().as_str() {
         "none" => WindowBackdrop::None,
@@ -1956,6 +2160,10 @@ struct AppState {
     job_tx: Option<crossbeam_channel::Sender<Job>>,
     video_queue: VideoQueue,
     video_ready: HashMap<String, String>,
+    video_playback: HashMap<String, VideoPlayback>,
+    video_estimates: HashMap<String, VideoEstimateState>,
+    video_original_paths: HashMap<String, VideoOriginalState>,
+    video_original_failed: HashSet<String>,
     tabs: Vec<TabState>,
     active_tab: usize,
     active_tab_id: u64,
@@ -2110,6 +2318,10 @@ impl AppState {
             job_tx: Some(tx),
             video_queue,
             video_ready: HashMap::new(),
+            video_playback: HashMap::new(),
+            video_estimates: HashMap::new(),
+            video_original_paths: HashMap::new(),
+            video_original_failed: HashSet::new(),
             tabs,
             active_tab,
             active_tab_id: active.id,
@@ -2668,6 +2880,10 @@ impl AppState {
         self.video_monitor.clear();
         self.video_queue.clear();
         self.video_ready.clear();
+        self.video_playback.clear();
+        self.video_estimates.clear();
+        self.video_original_paths.clear();
+        self.video_original_failed.clear();
         self.thumb_stats.clear();
         self.thumb_tone.clear();
         self.ready_count = 0;
@@ -3094,6 +3310,10 @@ impl AppState {
         self.video_monitor.clear();
         self.video_queue.clear();
         self.video_ready.clear();
+        self.video_playback.clear();
+        self.video_estimates.clear();
+        self.video_original_paths.clear();
+        self.video_original_failed.clear();
         self.thumb_stats.clear();
         self.thumb_tone.clear();
         self.ready_count = 0;
@@ -4093,34 +4313,7 @@ impl AppState {
 
     fn thumb_spec_for(&self, w: f32, h: f32) -> String {
         let scale = self.scale.get().max(1.0);
-        let need_w = w * scale;
-        let need_h = h * scale;
-        let upper = |need: f32| -> u32 {
-            SERVER_SIZES
-                .iter()
-                .copied()
-                .find(|size| *size as f32 >= need)
-                .unwrap_or(*SERVER_SIZES.last().unwrap_or(&1080))
-        };
-        match (self.mode, self.orientation) {
-            (LayoutMode::Masonry, Orientation::Vertical) => {
-                format!("w{}", upper(need_w))
-            }
-            (LayoutMode::Masonry, Orientation::Horizontal) => {
-                format!("h{}", upper(need_h))
-            }
-            (LayoutMode::Justified, _) => {
-                let wb = upper(need_w);
-                let hb = upper(need_h);
-                let w_diff = wb as f32 - need_w;
-                let h_diff = hb as f32 - need_h;
-                if w_diff <= h_diff {
-                    format!("w{wb}")
-                } else {
-                    format!("h{hb}")
-                }
-            }
-        }
+        choose_media_spec(w * scale, h * scale)
     }
 
     fn visible_indices(&self) -> Vec<(usize, f32, f32)> {
@@ -4246,13 +4439,26 @@ impl AppState {
         }
     }
 
-    fn video_url(&self, item: &MediaItem) -> String {
+    fn video_url(&self, item: &MediaItem, spec: &str) -> String {
         match &self.http.backend {
             Backend::Remote { video_base, .. } => {
                 let album = self.sign_album(item);
                 format!(
-                    "{}/transc/v1/{}/{}/w480?sign={}&exp={}",
-                    video_base, album, item.hash, item.sign, item.exp
+                    "{}/transc/v1/{}/{}/{}?sign={}&exp={}",
+                    video_base, album, item.hash, spec, item.sign, item.exp
+                )
+            }
+            Backend::Local { .. } => String::new(),
+        }
+    }
+
+    fn file_url(&self, item: &MediaItem) -> String {
+        match &self.http.backend {
+            Backend::Remote { base, .. } => {
+                let album = self.sign_album(item);
+                format!(
+                    "{}/file/v1/{}/{}?sign={}&exp={}",
+                    base, album, item.hash, item.sign, item.exp
                 )
             }
             Backend::Local { .. } => String::new(),
@@ -4362,66 +4568,234 @@ impl AppState {
         self.ready_count = ready;
     }
 
+    fn insert_video_player(
+        &mut self,
+        item_key: String,
+        spec: &str,
+        source: VideoSourceKind,
+        player: Player,
+    ) {
+        player.set_looping(true);
+        player.play();
+        self.video_monitor.remove(&item_key);
+        self.videos.insert(item_key.clone(), player);
+        self.video_playback.insert(
+            item_key,
+            VideoPlayback {
+                spec: spec.to_string(),
+                source,
+            },
+        );
+    }
+
     fn manage_videos(&mut self) -> bool {
         let mut changed = false;
-        let visible_items: Vec<(String, MediaItem)> = self
+        let visible_items: Vec<(String, String, MediaItem)> = self
             .video_indices()
             .into_iter()
-            .filter_map(|(idx, _, _)| {
+            .filter_map(|(idx, w, h)| {
                 let item = self.items.get(idx)?.clone();
-                (item.media_type == "video").then(|| (item.key(&self.album), item))
+                if item.media_type != "video" {
+                    return None;
+                }
+                let spec = self.thumb_spec_for(w, h);
+                Some((item.key(&self.album), spec, item))
             })
             .collect();
-        let active: HashSet<String> = visible_items.iter().map(|(key, _)| key.clone()).collect();
+        let active_item_keys: HashSet<String> = visible_items
+            .iter()
+            .map(|(key, _, _)| key.clone())
+            .collect();
+        let active_play_keys: HashSet<String> = visible_items
+            .iter()
+            .map(|(key, spec, _)| format!("{key}@{spec}"))
+            .collect();
         if self.http.backend.is_local() {
-            self.video_queue.sync_visible(&self.album, active.clone());
+            self.video_queue
+                .sync_visible(&self.album, active_play_keys.clone());
         }
 
-        for (key, item) in visible_items {
-            if self.videos.contains_key(&key) || self.video_failed.contains(&key) {
+        for (item_key, spec, _) in &visible_items {
+            let spec_changed = self
+                .video_playback
+                .get(item_key)
+                .is_some_and(|playback| playback.spec != *spec);
+            if spec_changed {
+                if let Some(player) = self.videos.remove(item_key) {
+                    player.pause();
+                }
+                self.video_monitor.remove(item_key);
+                self.video_playback.remove(item_key);
+                changed = true;
+            }
+        }
+
+        for (item_key, spec, item) in visible_items {
+            if self.video_failed.contains(&item_key) || self.videos.contains_key(&item_key) {
                 continue;
             }
-            if self.http.backend.is_local() {
-                if let Some(path) = self.video_ready.remove(&key) {
-                    tracing::info!(target: "transcode", %key, %path, "video start (file)");
-                    let player = Player::video_only(rune::MediaSource::File(PathBuf::from(&path)));
-                    player.set_looping(true);
-                    player.play();
-                    self.videos.insert(key, player);
+            let play_key = format!("{item_key}@{spec}");
+            let mut decision = choose_video_source(
+                &item,
+                &spec,
+                self.video_estimates.get(&play_key),
+                self.video_original_failed.contains(&play_key),
+            );
+            if matches!(decision, VideoSourceDecision::NeedsEstimate) {
+                if self.video_estimates.contains_key(&play_key) {
+                    continue;
+                }
+                self.video_estimates
+                    .insert(play_key.clone(), VideoEstimateState::Pending);
+                let sign_album = self.sign_album(&item);
+                tracing::info!(
+                    target: "transcode",
+                    key = %play_key,
+                    album = %sign_album,
+                    media = %item.hash,
+                    spec = %spec,
+                    "video preview estimate requested"
+                );
+                if let Some(tx_jobs) = &self.job_tx {
+                    let _ = tx_jobs.send(Job::VideoEstimate {
+                        tab_id: self.active_tab_id,
+                        epoch: self.media_epoch,
+                        album: self.album.clone(),
+                        play_key,
+                        sign_album,
+                        media_hash: item.hash.clone(),
+                        spec,
+                    });
+                }
+                changed = true;
+                continue;
+            }
+
+            if matches!(decision, VideoSourceDecision::Original) {
+                if self.http.backend.is_local() {
+                    match self.video_original_paths.get(&play_key) {
+                        Some(VideoOriginalState::Ready(path)) => {
+                            let path = path.clone();
+                            tracing::info!(
+                                target: "transcode",
+                                key = %play_key,
+                                path = %path.display(),
+                                spec = %spec,
+                                source = "original",
+                                "video source selected"
+                            );
+                            let player = Player::video_only(rune::MediaSource::File(path));
+                            self.insert_video_player(
+                                item_key,
+                                &spec,
+                                VideoSourceKind::Original,
+                                player,
+                            );
+                            changed = true;
+                            continue;
+                        }
+                        Some(VideoOriginalState::Failed(err)) => {
+                            tracing::warn!(
+                                target: "transcode",
+                                key = %play_key,
+                                spec = %spec,
+                                error = %err,
+                                "original video unavailable; falling back to preview"
+                            );
+                            self.video_original_failed.insert(play_key.clone());
+                            decision =
+                                VideoSourceDecision::Preview(VideoPreviewReason::OriginalFailed);
+                        }
+                        Some(VideoOriginalState::Pending) => continue,
+                        None => {
+                            self.video_original_paths
+                                .insert(play_key.clone(), VideoOriginalState::Pending);
+                            let sign_album = self.sign_album(&item);
+                            let path_hint = self.media_local_path_hint(&item);
+                            if let Some(tx_jobs) = &self.job_tx {
+                                let _ = tx_jobs.send(Job::VideoOriginalPath {
+                                    tab_id: self.active_tab_id,
+                                    epoch: self.media_epoch,
+                                    album: self.album.clone(),
+                                    play_key,
+                                    sign_album,
+                                    media_hash: item.hash.clone(),
+                                    path_hint,
+                                });
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                } else {
+                    let url = self.file_url(&item);
+                    tracing::info!(
+                        target: "transcode",
+                        key = %play_key,
+                        %url,
+                        spec = %spec,
+                        source = "original",
+                        "video source selected"
+                    );
+                    let player = Player::request(url).video_only();
+                    self.insert_video_player(item_key, &spec, VideoSourceKind::Original, player);
                     changed = true;
-                } else if !self.video_queue.is_pending(&key) {
+                    continue;
+                }
+            }
+
+            let reason = match decision {
+                VideoSourceDecision::Preview(reason) => reason,
+                _ => VideoPreviewReason::EstimateFailed,
+            };
+            tracing::info!(
+                target: "transcode",
+                key = %play_key,
+                spec = %spec,
+                source = "preview",
+                reason = reason.label(),
+                "video source selected"
+            );
+            if self.http.backend.is_local() {
+                if let Some(path) = self.video_ready.remove(&play_key) {
+                    tracing::info!(target: "transcode", key = %play_key, %path, "video start (file)");
+                    let player = Player::video_only(rune::MediaSource::File(PathBuf::from(&path)));
+                    self.insert_video_player(item_key, &spec, VideoSourceKind::Preview, player);
+                    changed = true;
+                } else if !self.video_queue.is_pending(&play_key) {
                     let sign_album = self.sign_album(&item);
                     tracing::info!(
                         target: "transcode",
-                        %key,
+                        key = %play_key,
                         album = %sign_album,
                         media = %item.hash,
+                        spec = %spec,
                         "video transcode requested"
                     );
                     self.video_queue.enqueue(VideoJob {
                         tab_id: self.active_tab_id,
                         context_album: self.album.clone(),
-                        key,
+                        key: play_key,
+                        item_key,
                         sign_album,
                         media_hash: item.hash.clone(),
-                        spec: "w480".to_string(),
+                        spec,
                     });
                     changed = true;
                 }
             } else {
-                let url = self.video_url(&item);
-                tracing::info!(target: "transcode", %key, %url, "video start (http)");
+                let url = self.video_url(&item, &spec);
+                tracing::info!(target: "transcode", key = %play_key, %url, "video start (http)");
                 let player = Player::request(url).video_only();
-                player.set_looping(true);
-                player.play();
-                self.videos.insert(key, player);
+                self.insert_video_player(item_key, &spec, VideoSourceKind::Preview, player);
                 changed = true;
             }
         }
+
         let stale: Vec<String> = self
             .videos
             .keys()
-            .filter(|key| !active.contains(*key))
+            .filter(|key| !active_item_keys.contains(*key))
             .cloned()
             .collect();
         for key in stale {
@@ -4430,16 +4804,23 @@ impl AppState {
                 player.pause();
                 changed = true;
             }
+            self.video_playback.remove(&key);
+            self.video_monitor.remove(&key);
         }
-        // Drop completed file paths for cards that scrolled out of view.
-        self.video_ready.retain(|key, _| active.contains(key));
-        let failed: Vec<String> = self
+        self.video_ready
+            .retain(|key, _| active_play_keys.contains(key));
+        self.video_estimates
+            .retain(|key, _| active_play_keys.contains(key));
+        self.video_original_paths
+            .retain(|key, _| active_play_keys.contains(key));
+
+        let failed: Vec<(String, Option<VideoPlayback>)> = self
             .videos
             .iter()
             .filter(|(_, player)| matches!(player.state(), rune::PlayerState::Failed(_)))
-            .map(|(key, _)| key.clone())
+            .map(|(key, _)| (key.clone(), self.video_playback.get(key).cloned()))
             .collect();
-        for key in failed {
+        for (key, playback) in failed {
             if let Some(player) = self.videos.remove(&key) {
                 let state = player.state();
                 let time = player.time();
@@ -4452,13 +4833,28 @@ impl AppState {
                     time,
                     ?duration,
                     buffering,
+                    source = ?playback.as_ref().map(|item| item.source),
                     "video playback failed"
                 );
                 player.pause();
                 self.video_monitor.remove(&key);
                 changed = true;
             }
-            self.video_failed.insert(key);
+            self.video_playback.remove(&key);
+            if let Some(playback) = playback
+                && playback.source == VideoSourceKind::Original
+            {
+                let play_key = format!("{key}@{}", playback.spec);
+                self.video_original_failed.insert(play_key);
+                tracing::warn!(
+                    target: "transcode",
+                    key = %key,
+                    spec = %playback.spec,
+                    "original video playback failed; falling back to preview"
+                );
+            } else {
+                self.video_failed.insert(key);
+            }
         }
         changed
     }
@@ -4955,6 +5351,97 @@ fn spawn_workers(
                             });
                         }
                     },
+                    Job::VideoEstimate {
+                        tab_id,
+                        epoch,
+                        album,
+                        play_key,
+                        sign_album,
+                        media_hash,
+                        spec,
+                    } => {
+                        let result = fetch_transcode_info(
+                            &backend,
+                            agent.as_ref(),
+                            &sign_album,
+                            &media_hash,
+                            &spec,
+                        );
+                        if let Err(err) = &result {
+                            tracing::warn!(
+                                target: "transcode",
+                                %play_key,
+                                album = %sign_album,
+                                media = %media_hash,
+                                spec = %spec,
+                                error = %err,
+                                "video preview estimate failed"
+                            );
+                        }
+                        handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                            if s.active_tab_id != tab_id
+                                || s.media_epoch != epoch
+                                || s.album != album
+                            {
+                                return;
+                            }
+                            if !matches!(
+                                s.video_estimates.get(&play_key),
+                                Some(VideoEstimateState::Pending)
+                            ) {
+                                return;
+                            }
+                            let state = match result {
+                                Ok(info) => VideoEstimateState::Ready(info),
+                                Err(_) => VideoEstimateState::Failed,
+                            };
+                            s.video_estimates.insert(play_key, state);
+                            tx.instant();
+                        });
+                    }
+                    Job::VideoOriginalPath {
+                        tab_id,
+                        epoch,
+                        album,
+                        play_key,
+                        sign_album,
+                        media_hash,
+                        path_hint,
+                    } => {
+                        let result =
+                            resolve_local_media_path(&backend, path_hint, &sign_album, &media_hash)
+                                .ok_or_else(|| "original media path is unavailable".to_string());
+                        if let Err(err) = &result {
+                            tracing::warn!(
+                                target: "transcode",
+                                %play_key,
+                                album = %sign_album,
+                                media = %media_hash,
+                                error = %err,
+                                "original video path failed"
+                            );
+                        }
+                        handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                            if s.active_tab_id != tab_id
+                                || s.media_epoch != epoch
+                                || s.album != album
+                            {
+                                return;
+                            }
+                            if !matches!(
+                                s.video_original_paths.get(&play_key),
+                                Some(VideoOriginalState::Pending)
+                            ) {
+                                return;
+                            }
+                            let state = match result {
+                                Ok(path) => VideoOriginalState::Ready(path),
+                                Err(err) => VideoOriginalState::Failed(err),
+                            };
+                            s.video_original_paths.insert(play_key, state);
+                            tx.instant();
+                        });
+                    }
                     Job::Thumb {
                         tab_id,
                         album,
@@ -5326,6 +5813,7 @@ fn spawn_video_worker(connection: AppConnection, handle: AppHandle<AppState>, qu
                 }
 
                 let key = job.key.clone();
+                let item_key = job.item_key.clone();
                 let context_album = job.context_album.clone();
                 let tab_id = job.tab_id;
                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
@@ -5340,7 +5828,7 @@ fn spawn_video_worker(connection: AppConnection, handle: AppHandle<AppState>, qu
                             s.video_ready.insert(key, path);
                         }
                         Err(err) if !err.contains("cancelled") => {
-                            s.video_failed.insert(key);
+                            s.video_failed.insert(item_key);
                         }
                         Err(_) => return,
                     }
@@ -5492,6 +5980,35 @@ where
     let mut text = String::new();
     std::io::Read::read_to_string(&mut body, &mut text).map_err(|err| err.to_string())?;
     serde_json::from_str(&text).map_err(|err| err.to_string())
+}
+
+fn fetch_transcode_info(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+    album: &str,
+    media: &str,
+    spec: &str,
+) -> Result<TranscodeEstimateInfo, String> {
+    match backend {
+        Backend::Local { endpoint } => ipc_call::<TranscodeEstimateInfo>(
+            endpoint,
+            wepics_protocol::Method::TranscodeInfo {
+                album: album.to_string(),
+                media: media.to_string(),
+                spec: spec.to_string(),
+            },
+        ),
+        Backend::Remote { base, .. } => {
+            let agent = agent.expect("remote HTTP agent");
+            fetch_json_url(
+                agent,
+                &format!(
+                    "{base}/api/v1/album/{album}/media/{media}/transcode?spec={}",
+                    percent_encode(spec)
+                ),
+            )
+        }
+    }
 }
 
 fn fetch_media_menu(
@@ -6639,7 +7156,7 @@ fn debug_overlay(
             )
         } else if s.video_failed.contains(video_key) {
             "video failed → poster".to_string()
-        } else if s.video_queue.is_pending(video_key) {
+        } else if s.video_queue.is_pending(&format!("{video_key}@{spec}")) {
             "video transcoding".to_string()
         } else {
             "video queued".to_string()
@@ -10459,10 +10976,250 @@ mod tests {
             tab_id: 1,
             context_album: album.to_string(),
             key: key.to_string(),
+            item_key: key.to_string(),
             sign_album: album.to_string(),
             media_hash: key.to_string(),
             spec: "w480".to_string(),
         }
+    }
+
+    fn video_item(
+        ext: &str,
+        codec: &str,
+        width: i64,
+        height: i64,
+        size: i64,
+        duration: Option<f64>,
+        bitrate: Option<f64>,
+    ) -> MediaItem {
+        MediaItem {
+            hash: "hash".into(),
+            sign: "sign".into(),
+            exp: 0,
+            name: "clip".into(),
+            ext: ext.into(),
+            media_type: "video".into(),
+            width,
+            height,
+            ratio: None,
+            size,
+            date: None,
+            rating_level: None,
+            duration,
+            bitrate,
+            framerate: None,
+            codec: Some(codec.into()),
+            tags: Vec::new(),
+            hidden: false,
+            album: None,
+        }
+    }
+
+    fn estimate(bitrate_kbps: u32) -> TranscodeEstimateInfo {
+        TranscodeEstimateInfo {
+            direction: "h".into(),
+            size: 240,
+            width: 670,
+            height: 240,
+            bitrate_kbps,
+        }
+    }
+
+    #[test]
+    fn video_original_format_allowlist_covers_open_codecs() {
+        for (ext, codec) in [
+            ("mp4", "h264"),
+            ("m4v", "h265"),
+            ("mov", "av1"),
+            ("mp4", "vp9"),
+            ("webm", "vp8"),
+            ("webm", "vp9"),
+            ("webm", "av1"),
+            ("mkv", "h264"),
+            ("mkv", "h265"),
+            ("mkv", "vp8"),
+            ("mkv", "vp9"),
+            ("mkv", "av1"),
+            ("MP4", "H264"),
+        ] {
+            let item = video_item(ext, codec, 1000, 358, 1_000, Some(5.0), None);
+            assert!(
+                video_original_format_compatible(&item),
+                "{ext}/{codec} should be allowed"
+            );
+        }
+        for (ext, codec) in [
+            ("webm", "h264"),
+            ("avi", "h264"),
+            ("mp4", "mpeg4"),
+            ("mp4", ""),
+            ("", "h264"),
+        ] {
+            let item = video_item(ext, codec, 1000, 358, 1_000, Some(5.0), None);
+            assert!(
+                !video_original_format_compatible(&item),
+                "{ext}/{codec} should fall back to preview"
+            );
+        }
+    }
+
+    #[test]
+    fn video_original_size_uses_next_tier_strictly() {
+        let height_358 = video_item("mp4", "h264", 1000, 358, 1_000, Some(5.0), None);
+        let height_360 = video_item("mp4", "h264", 1000, 360, 1_000, Some(5.0), None);
+        assert!(video_original_size_eligible(&height_358, 'h', 240));
+        assert!(!video_original_size_eligible(&height_360, 'h', 240));
+
+        let width_358 = video_item("mp4", "h264", 358, 1000, 1_000, Some(5.0), None);
+        let width_360 = video_item("mp4", "h264", 360, 1000, 1_000, Some(5.0), None);
+        assert!(video_original_size_eligible(&width_358, 'w', 240));
+        assert!(!video_original_size_eligible(&width_360, 'w', 240));
+
+        let width_1619 = video_item("mp4", "h264", 1619, 1000, 1_000, Some(5.0), None);
+        let width_1620 = video_item("mp4", "h264", 1620, 1000, 1_000, Some(5.0), None);
+        assert!(video_original_size_eligible(&width_1619, 'w', 1080));
+        assert!(!video_original_size_eligible(&width_1620, 'w', 1080));
+
+        let missing = video_item("mp4", "h264", 0, 358, 1_000, Some(5.0), None);
+        assert!(!video_original_size_eligible(&missing, 'w', 240));
+        assert_eq!(parse_video_preview_spec("h240"), Some(('h', 240)));
+        assert_eq!(parse_video_preview_spec("w480"), Some(('w', 480)));
+        assert_eq!(parse_video_preview_spec("x240"), None);
+        assert_eq!(parse_video_preview_spec("h0"), None);
+    }
+
+    #[test]
+    fn video_original_bitrate_allows_exactly_150_percent() {
+        let mut item = video_item(
+            "mp4",
+            "h264",
+            1000,
+            358,
+            187_500,
+            Some(1.0),
+            Some(1_500_000.0),
+        );
+        assert!(video_original_bitrate_eligible(&item, &estimate(1_000)));
+        item.bitrate = Some(1_500_001.0);
+        assert!(!video_original_bitrate_eligible(&item, &estimate(1_000)));
+
+        item.bitrate = None;
+        item.size = 187_500;
+        item.duration = Some(1.0);
+        assert!(video_original_bitrate_eligible(&item, &estimate(1_000)));
+        item.duration = None;
+        assert!(!video_original_bitrate_eligible(&item, &estimate(1_000)));
+        assert!(!video_original_bitrate_eligible(
+            &video_item("mp4", "h264", 1000, 358, 1_000, Some(5.0), Some(1.0)),
+            &estimate(0)
+        ));
+    }
+
+    #[test]
+    fn media_spec_picks_best_axis_for_card_dimensions() {
+        // Regression: a very wide 2012x203 card in Justified Vertical was
+        // requesting w1080; h240 covers both axes and is the right preview.
+        assert_eq!(choose_media_spec(2012.0, 203.0), "h240");
+        // The same aspect at a smaller size uses the width cap.
+        assert_eq!(choose_media_spec(1000.0, 100.0), "w1080");
+        assert_eq!(choose_media_spec(240.0, 240.0), "w240");
+        // Both axes need more than the largest tier: pick the highest
+        // effective resolution rather than an arbitrary axis.
+        assert_eq!(choose_media_spec(3840.0, 2160.0), "h1080");
+        assert_eq!(choose_media_spec(2160.0, 3840.0), "w1080");
+        // Display scaling is applied before selection.
+        assert_eq!(choose_media_spec(2012.0 * 1.25, 203.0 * 1.25), "h360");
+        assert_eq!(choose_media_spec(0.0, 0.0), "w144");
+    }
+
+    #[test]
+    fn video_source_decision_requires_all_conditions() {
+        let compatible = video_item(
+            "mp4",
+            "h264",
+            1000,
+            358,
+            100_000,
+            Some(1.0),
+            Some(1_000_000.0),
+        );
+        assert_eq!(
+            choose_video_source(&compatible, "h240", None, false),
+            VideoSourceDecision::NeedsEstimate
+        );
+        assert_eq!(
+            choose_video_source(
+                &compatible,
+                "h240",
+                Some(&VideoEstimateState::Pending),
+                false
+            ),
+            VideoSourceDecision::NeedsEstimate
+        );
+        assert_eq!(
+            choose_video_source(
+                &compatible,
+                "h240",
+                Some(&VideoEstimateState::Ready(estimate(1_000))),
+                false
+            ),
+            VideoSourceDecision::Original
+        );
+        assert_eq!(
+            choose_video_source(
+                &compatible,
+                "h240",
+                Some(&VideoEstimateState::Ready(estimate(500))),
+                false
+            ),
+            VideoSourceDecision::Preview(VideoPreviewReason::Bitrate)
+        );
+        assert_eq!(
+            choose_video_source(
+                &compatible,
+                "h240",
+                Some(&VideoEstimateState::Failed),
+                false
+            ),
+            VideoSourceDecision::Preview(VideoPreviewReason::EstimateFailed)
+        );
+        assert_eq!(
+            choose_video_source(
+                &compatible,
+                "h240",
+                Some(&VideoEstimateState::Ready(estimate(1_000))),
+                true
+            ),
+            VideoSourceDecision::Preview(VideoPreviewReason::OriginalFailed)
+        );
+
+        let incompatible = video_item(
+            "mkv",
+            "theora",
+            1000,
+            358,
+            100_000,
+            Some(1.0),
+            Some(1_000_000.0),
+        );
+        assert_eq!(
+            choose_video_source(&incompatible, "h240", None, false),
+            VideoSourceDecision::Preview(VideoPreviewReason::Format)
+        );
+
+        let too_large = video_item(
+            "mp4",
+            "h264",
+            1000,
+            360,
+            100_000,
+            Some(1.0),
+            Some(1_000_000.0),
+        );
+        assert_eq!(
+            choose_video_source(&too_large, "h240", None, false),
+            VideoSourceDecision::Preview(VideoPreviewReason::Size)
+        );
     }
 
     #[test]

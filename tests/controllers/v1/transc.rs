@@ -435,6 +435,60 @@ async fn queued_transcode_is_cancelled_when_viewer_leaves_before_start() {
     drop(dir);
 }
 
+#[tokio::test]
+async fn transcode_info_reports_scaled_dimensions_and_encoder_target() {
+    use wepics_server::helpers::video::scaled_dimensions;
+
+    let (dir, state) = setup().await;
+    let root_id = root_album_id(&state).await;
+    insert_typed_media(
+        &state.db,
+        root_id,
+        "clip.mp4",
+        "vid",
+        MediaType::Video,
+        1000,
+        360,
+        None,
+        4096,
+    )
+    .await;
+    std::fs::write(state.config.path.media.join("clip.mp4"), b"mp4").unwrap();
+
+    let router = app(state.clone());
+    let (status, _, body) = send(&router, "/api/v1/album/root/media/vid/transcode?spec=h240").await;
+    assert_eq!(status, StatusCode::OK);
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let (width, height) = scaled_dimensions('h', 240, 1000, 360);
+    let encoder = state.capabilities.encoder.expect("test encoder");
+    assert_eq!(info["direction"], "h");
+    assert_eq!(info["size"], 240);
+    assert_eq!(info["width"], width);
+    assert_eq!(info["height"], height);
+    assert_eq!(
+        info["bitrateKbps"],
+        encoder.target_bitrate_kbps(width, height)
+    );
+
+    let (status, _, _) = send(&router, "/api/v1/album/root/media/vid/transcode?spec=x240").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut disabled = state.clone();
+    Arc::make_mut(&mut disabled.config)
+        .preview
+        .transcode
+        .enabled = false;
+    let disabled_router = app(disabled);
+    let (status, _, _) = send(
+        &disabled_router,
+        "/api/v1/album/root/media/vid/transcode?spec=h240",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+
+    drop(dir);
+}
+
 /// Waits until a background transcode has written a non-empty cache file.
 async fn wait_for_file(path: &Path) {
     for _ in 0..600 {
