@@ -1665,6 +1665,13 @@ enum LayoutMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeAnchor {
+    Start,
+    End,
+    Center(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Orientation {
     Vertical,
     Horizontal,
@@ -4307,6 +4314,226 @@ impl AppState {
         self.layout_fit = self.fit_mode;
     }
 
+    fn breadcrumbs_in_titlebar_for_width(&self, width: f32) -> bool {
+        #[cfg(target_os = "windows")]
+        let default_trailing_inset = Titlebar::CAPTION_BUTTON_WIDTH * 3.0;
+        #[cfg(not(target_os = "windows"))]
+        let default_trailing_inset = 0.0;
+        let trailing_inset = self
+            .titlebar_trailing_inset
+            .get()
+            .max(default_trailing_inset);
+        show_titlebar_breadcrumbs(
+            self,
+            width,
+            self.titlebar_leading_inset.get(),
+            trailing_inset,
+        )
+    }
+
+    fn vertical_content_top(&self, width: f32) -> f32 {
+        let in_content =
+            !self.breadcrumbs.is_empty() && !self.breadcrumbs_in_titlebar_for_width(width);
+        if in_content {
+            TITLEBAR_H + 2.0 + 22.0
+        } else {
+            TITLEBAR_H
+        }
+    }
+
+    fn content_extent(&self, horizontal: bool, width: f32) -> f32 {
+        if horizontal {
+            let inner = match self.mode {
+                LayoutMode::Justified => self.layout.just_w,
+                LayoutMode::Masonry => self.layout.masonry_w,
+            };
+            inner + PAD_X * 2.0
+        } else {
+            let inner = match self.mode {
+                LayoutMode::Justified => self.layout.total_h,
+                LayoutMode::Masonry => self.layout.masonry_h,
+            };
+            self.vertical_content_top(width) + inner + PAD_X
+        }
+    }
+
+    fn layout_card_rect(&self, idx: usize, width: f32) -> Option<(f32, f32, f32, f32)> {
+        let vertical_top = self.vertical_content_top(width);
+        match (self.mode, self.orientation) {
+            (LayoutMode::Justified, Orientation::Vertical) => {
+                for row in &self.layout.rows {
+                    for p in &row.items {
+                        if p.idx == idx {
+                            return Some((PAD_X + p.x, vertical_top + row.y + p.y, p.w, p.h));
+                        }
+                    }
+                }
+                None
+            }
+            (LayoutMode::Justified, Orientation::Horizontal) => {
+                for col in &self.layout.rows {
+                    for p in &col.items {
+                        if p.idx == idx {
+                            return Some((PAD_X + col.y + p.x, TITLEBAR_H + p.y, p.w, p.h));
+                        }
+                    }
+                }
+                None
+            }
+            (LayoutMode::Masonry, Orientation::Vertical) => self
+                .layout
+                .cards
+                .iter()
+                .find(|card| card.idx == idx)
+                .map(|card| (PAD_X + card.x, vertical_top + card.y, card.w, card.h)),
+            (LayoutMode::Masonry, Orientation::Horizontal) => self
+                .layout
+                .cards
+                .iter()
+                .find(|card| card.idx == idx)
+                .map(|card| (PAD_X + card.x, TITLEBAR_H + card.y, card.w, card.h)),
+        }
+    }
+
+    fn nearest_layout_card(&self, width: f32, point_x: f32, point_y: f32) -> Option<usize> {
+        let vertical_top = self.vertical_content_top(width);
+        let mut best: Option<(f32, f32, usize)> = None;
+        let mut consider = |idx: usize, x: f32, y: f32, w: f32, h: f32| {
+            let nearest_x = point_x.clamp(x, x + w);
+            let nearest_y = point_y.clamp(y, y + h);
+            let dx = point_x - nearest_x;
+            let dy = point_y - nearest_y;
+            let distance2 = dx * dx + dy * dy;
+            let center_dx = point_x - (x + w * 0.5);
+            let center_dy = point_y - (y + h * 0.5);
+            let center2 = center_dx * center_dx + center_dy * center_dy;
+            let is_better = match best {
+                None => true,
+                Some((best_distance, best_center, best_idx)) => {
+                    distance2 < best_distance
+                        || (distance2 == best_distance && center2 < best_center)
+                        || (distance2 == best_distance && center2 == best_center && idx < best_idx)
+                }
+            };
+            if is_better {
+                best = Some((distance2, center2, idx));
+            }
+        };
+        match (self.mode, self.orientation) {
+            (LayoutMode::Justified, Orientation::Vertical) => {
+                for row in &self.layout.rows {
+                    for p in &row.items {
+                        consider(p.idx, PAD_X + p.x, vertical_top + row.y + p.y, p.w, p.h);
+                    }
+                }
+            }
+            (LayoutMode::Justified, Orientation::Horizontal) => {
+                for col in &self.layout.rows {
+                    for p in &col.items {
+                        consider(p.idx, PAD_X + col.y + p.x, TITLEBAR_H + p.y, p.w, p.h);
+                    }
+                }
+            }
+            (LayoutMode::Masonry, Orientation::Vertical) => {
+                for card in &self.layout.cards {
+                    consider(
+                        card.idx,
+                        PAD_X + card.x,
+                        vertical_top + card.y,
+                        card.w,
+                        card.h,
+                    );
+                }
+            }
+            (LayoutMode::Masonry, Orientation::Horizontal) => {
+                for card in &self.layout.cards {
+                    consider(
+                        card.idx,
+                        PAD_X + card.x,
+                        TITLEBAR_H + card.y,
+                        card.w,
+                        card.h,
+                    );
+                }
+            }
+        }
+        best.map(|(_, _, idx)| idx)
+    }
+
+    fn capture_resize_anchor(&self) -> Option<ResizeAnchor> {
+        let horizontal = self.is_horizontal();
+        let old_width = self.layout_width;
+        let old_height = self.layout_height;
+        if old_width <= 0.0 || old_height <= 0.0 {
+            return None;
+        }
+        let viewport_extent = if horizontal {
+            old_width
+        } else {
+            old_height + TITLEBAR_H
+        };
+        let content_extent = self.content_extent(horizontal, old_width);
+        let max_scroll = (content_extent - viewport_extent).max(0.0);
+        let position = if horizontal {
+            self.scroll_x.get().max(0.0)
+        } else {
+            self.scroll_y.get().max(0.0)
+        };
+        if position <= 0.5 {
+            return Some(ResizeAnchor::Start);
+        }
+        if max_scroll > 0.5 && position >= max_scroll - 0.5 {
+            return Some(ResizeAnchor::End);
+        }
+        if max_scroll <= 0.5 {
+            return Some(ResizeAnchor::Start);
+        }
+        let center_x = self.scroll_x.get().max(0.0) + old_width * 0.5;
+        let center_y = self.scroll_y.get().max(0.0) + (old_height + TITLEBAR_H) * 0.5;
+        self.nearest_layout_card(old_width, center_x, center_y)
+            .map(ResizeAnchor::Center)
+    }
+
+    fn apply_resize_anchor(&mut self, anchor: ResizeAnchor, tx: &mut Tx) {
+        let horizontal = self.is_horizontal();
+        let width = self.layout_width;
+        let height = self.layout_height;
+        let viewport_extent = if horizontal {
+            width
+        } else {
+            height + TITLEBAR_H
+        };
+        let content_extent = self.content_extent(horizontal, width);
+        let max_scroll = (content_extent - viewport_extent).max(0.0);
+        let position = match anchor {
+            ResizeAnchor::Start => 0.0,
+            ResizeAnchor::End => max_scroll,
+            ResizeAnchor::Center(idx) => {
+                if let Some((x, y, w, h)) = self.layout_card_rect(idx, width) {
+                    if horizontal {
+                        x + w * 0.5 - width * 0.5
+                    } else {
+                        y + h * 0.5 - (height + TITLEBAR_H) * 0.5
+                    }
+                } else if horizontal {
+                    self.scroll_x.get().max(0.0)
+                } else {
+                    self.scroll_y.get().max(0.0)
+                }
+            }
+        }
+        .clamp(0.0, max_scroll);
+        let (new_x, new_y) = if horizontal {
+            (position, self.scroll_y.get().max(0.0))
+        } else {
+            (self.scroll_x.get().max(0.0), position)
+        };
+        self.scroll_x.set(new_x);
+        self.scroll_y.set(new_y);
+        self.session_dirty = true;
+        tx.scroll_to_instant("scroll", new_x, new_y);
+    }
+
     fn is_horizontal(&self) -> bool {
         self.orientation == Orientation::Horizontal
     }
@@ -4412,11 +4639,7 @@ impl AppState {
     }
 
     fn content_width(&self) -> f32 {
-        let inner = match self.mode {
-            LayoutMode::Justified => self.layout.just_w,
-            LayoutMode::Masonry => self.layout.masonry_w,
-        };
-        inner + PAD_X * 2.0
+        self.content_extent(true, self.viewport_w.get())
     }
 
     fn sign_album(&self, item: &MediaItem) -> String {
@@ -4504,10 +4727,7 @@ impl AppState {
     }
 
     fn content_height(&self) -> f32 {
-        match self.mode {
-            LayoutMode::Justified => self.layout.total_h + PAD_X + TITLEBAR_H,
-            LayoutMode::Masonry => self.layout.masonry_h + PAD_X + TITLEBAR_H,
-        }
+        self.content_extent(false, self.viewport_w.get())
     }
 
     fn request_visible_thumbs(&mut self) {
@@ -6340,18 +6560,41 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     s.maybe_auto_refresh(tx);
     s.check_token_expiry(now, tx);
     let w = s.viewport_w.get();
+    let width_changed = (s.layout_width - w).abs() > 0.5;
+    let height_changed = (s.layout_height - s.viewport_h.get()).abs() > 0.5;
+    let scale_changed = (s.layout_scale - s.scale.get()).abs() > 0.01;
+    let items_changed = s.layout_items != s.items.len();
+    let mode_changed = s.layout_mode != s.mode;
+    let orientation_changed = s.layout_orientation != s.orientation;
+    let fit_changed = s.layout_fit != s.fit_mode;
+    let target_changed = (s.layout_target - s.target_size).abs() > 0.5;
     if s.cache.is_some()
-        && ((s.layout_width - w).abs() > 0.5
-            || (s.layout_height - s.viewport_h.get()).abs() > 0.5
-            || s.layout_items != s.items.len()
-            || s.layout_mode != s.mode
-            || s.layout_orientation != s.orientation
-            || s.layout_fit != s.fit_mode
-            || (s.layout_scale - s.scale.get()).abs() > 0.01
-            || (s.layout_target - s.target_size).abs() > 0.5)
+        && (width_changed
+            || height_changed
+            || items_changed
+            || mode_changed
+            || orientation_changed
+            || fit_changed
+            || scale_changed
+            || target_changed)
     {
+        let resize_only = (width_changed || height_changed || scale_changed)
+            && !items_changed
+            && !mode_changed
+            && !orientation_changed
+            && !fit_changed
+            && !target_changed
+            && s.started
+            && !s.items.is_empty()
+            && s.layout_width > 0.0
+            && s.layout_height > 0.0
+            && s.pending_scroll_restore.is_none();
+        let anchor = resize_only.then(|| s.capture_resize_anchor()).flatten();
         s.layout_width = w;
         s.recompute_layout();
+        if let Some(anchor) = anchor {
+            s.apply_resize_anchor(anchor, tx);
+        }
         changed = true;
     }
     if let Some((sx, sy)) = s.pending_scroll_restore

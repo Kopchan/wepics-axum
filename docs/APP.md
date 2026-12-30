@@ -109,6 +109,10 @@ file (written atomically and flushed on close/quit):
   disappears with the same motion. Its background fades between transparent
   and blurred/tinted over 0.2 s, and the right-side controls keep their reserved
   space when the system caption buttons hide.
+- Resizing the window keeps the currently central media item centered after
+  the layout reflows (in both vertical and horizontal layouts, justified and
+  masonry). When the view was at the start or at the end of the list, it stays
+  anchored to that start or end instead.
 - The album title is centered in the titlebar. Breadcrumbs appear at the left
   in a compact font when the window is wide enough; otherwise they fall back
   to the in-content or floating breadcrumb bar.
