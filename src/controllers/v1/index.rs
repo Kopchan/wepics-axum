@@ -16,7 +16,7 @@ use crate::access::can_view_album;
 use crate::auth::Viewer;
 use crate::error::AppError;
 use crate::helpers::flags::flag;
-use crate::hubs::indexer::IndexEvent;
+use crate::hubs::indexer::{IndexEvent, IndexStatus};
 use crate::indexer::{self, IndexOptions};
 use crate::resolvers::resolve_album;
 use crate::state::AppState;
@@ -148,4 +148,20 @@ fn event_to_sse(event: IndexEvent) -> Result<Event, Infallible> {
     Ok(Event::default()
         .json_data(event)
         .unwrap_or_else(|_| Event::default().comment("index event serialization failed")))
+}
+
+/// `GET /api/v1/index/status` - snapshot of running and recently finished jobs.
+///
+/// Polling this endpoint gives CLIENTS that cannot hold an SSE connection the
+/// same progress counters and change notifications.
+#[utoipa::path(
+    get,
+    path = "/api/v1/index/status",
+    tag = "Indexing",
+    responses(
+        (status = 200, description = "Running and recently finished index jobs", body = IndexStatus),
+    )
+)]
+pub async fn index_status(State(state): State<AppState>) -> Json<IndexStatus> {
+    Json(state.index_hub().status())
 }

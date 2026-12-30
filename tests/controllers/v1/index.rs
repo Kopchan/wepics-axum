@@ -273,6 +273,101 @@ async fn global_index_sse_covers_every_album() {
 }
 
 #[tokio::test]
+async fn index_status_reports_existing_new_and_deleted_rows() {
+    let (dir, state) = setup().await;
+    let album = insert_album(&state.db, "Trip", "trip").await;
+    let album_dir = state.config.path.media.join("trip");
+    std::fs::create_dir_all(album_dir.join("Old")).unwrap();
+    std::fs::write(album_dir.join("a.jpg"), b"a").unwrap();
+
+    let app = app(state.clone());
+    set_indexed_at(&state, album.id, Some(Utc::now() - chrono::Duration::hours(2))).await;
+    let since = Utc::now();
+    let (status, _, _) = send(&app, "/api/v1/album/trip/index?force").await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_indexed(&state, album.id, since).await;
+    wait_for_media_count(&state, "trip", 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Replace the media and the child album.
+    std::fs::remove_file(album_dir.join("a.jpg")).unwrap();
+    std::fs::write(album_dir.join("b.jpg"), b"b").unwrap();
+    std::fs::remove_dir(album_dir.join("Old")).unwrap();
+    std::fs::create_dir(album_dir.join("New")).unwrap();
+
+    let since = Utc::now();
+    let (status, _, _) = send(&app, "/api/v1/album/trip/index?force").await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_indexed(&state, album.id, since).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (status, _, body) = send(&app, "/api/v1/index/status").await;
+    assert_eq!(status, StatusCode::OK);
+    let status = parse_v1(&body);
+    let event = status["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["rootHash"] == album.hash && event["done"] == true)
+        .max_by_key(|event| event["jobId"].as_u64().unwrap())
+        .expect("finished index event");
+    assert_eq!(event["existingMedia"], 1);
+    assert_eq!(event["existingAlbums"], 1);
+    assert_eq!(event["newMedia"], 1);
+    assert_eq!(event["deletedMedia"], 1);
+    assert_eq!(event["newAlbums"], 1);
+    assert_eq!(event["deletedAlbums"], 1);
+    assert_eq!(event["changed"], true);
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn nested_index_status_reports_album_and_walk_progress() {
+    let (dir, state) = setup().await;
+    let album = insert_album(&state.db, "Trip", "trip").await;
+    let album_dir = state.config.path.media.join("trip");
+    std::fs::create_dir_all(album_dir.join("A")).unwrap();
+    std::fs::create_dir_all(album_dir.join("B")).unwrap();
+    std::fs::write(album_dir.join("root.jpg"), b"root").unwrap();
+    std::fs::write(album_dir.join("A").join("a.jpg"), b"a").unwrap();
+    std::fs::write(album_dir.join("B").join("b.jpg"), b"b").unwrap();
+
+    let app = app(state.clone());
+    set_indexed_at(&state, album.id, Some(Utc::now() - chrono::Duration::hours(2))).await;
+    let since = Utc::now();
+    let (status, _, _) = send(&app, "/api/v1/album/trip/index?force&nested").await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_indexed(&state, album.id, since).await;
+    wait_for_media_count(&state, "trip", 3).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (status, _, body) = send(&app, "/api/v1/index/status").await;
+    assert_eq!(status, StatusCode::OK);
+    let status = parse_v1(&body);
+    let event = status["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["rootHash"] == album.hash && event["nested"] == true)
+        .max_by_key(|event| event["jobId"].as_u64().unwrap())
+        .expect("finished nested event");
+    assert_eq!(event["albumsTotal"], 3);
+    assert_eq!(event["albumsDone"], 3);
+    assert_eq!(event["filesTotal"], 3);
+    assert_eq!(event["filesDone"], 3);
+    assert!(event["walkTotal"].as_u64().unwrap() >= 1);
+    assert_eq!(event["walkDone"], event["walkTotal"]);
+    assert_eq!(event["newMedia"], 3);
+    assert_eq!(event["newAlbums"], 2);
+    assert_eq!(event["existingMedia"], 0);
+    assert_eq!(event["existingAlbums"], 0);
+    assert!(event["durationSecs"].as_f64().unwrap() >= 0.0);
+
+    drop(dir);
+}
+
+#[tokio::test]
 async fn sync_indexes_files_and_discovers_child_albums() {
     let (dir, state) = setup().await;
     let root_id = root_album_id(&state).await;

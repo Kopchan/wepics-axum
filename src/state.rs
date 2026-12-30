@@ -233,6 +233,17 @@ impl AppState {
         )
     }
 
+    /// Validates only the media link HMAC, without checking whether it expired.
+    pub fn verify_media_signature(
+        &self,
+        album_hash: &str,
+        media_hash: &str,
+        token: &str,
+        exp: i64,
+    ) -> bool {
+        secure_link::signature_matches(self.secret.as_ref(), album_hash, media_hash, token, exp)
+    }
+
     /// Directory that holds an album's files.
     ///
     /// In library mode this is the real folder bound through `album_sources`;

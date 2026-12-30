@@ -127,3 +127,29 @@ file (written atomically and flushed on close/quit):
   indexing status instead of a permanent loading message.
 - Local media opens through the system default application without the Windows
   "untrusted location" prompt for files marked as downloaded.
+
+## Indexing progress and new media
+
+- A floating refresh button sits at the bottom-right, below the scroll-to-start
+  button. Its border ring is hidden at rest; while an index job runs, a white
+  arc shows the directory walk and an accent arc shows indexing progress.
+- Hovering the refresh button opens a details panel. During a job it shows the
+  current stage (Walk/Indexing), albums passed for nested jobs, media passed,
+  the current file, and existing media/album counts alongside green `+N` new
+  and red `-N` deleted counters. After a job finishes, hovering shows the last
+  job's summary and total running time (for example `3m05s` or `1h03m05s`).
+- While the wall is scrolled to the start, changes found by the server's
+  `offset` watermark (new or deleted media) silently refresh all loaded pages,
+  throttled, so new items appear and removed items disappear automatically.
+- Once the list is scrolled, the same changes are not applied in place; a
+  pill at the top of the wall shows `N new media` and/or `-M removed`.
+  Clicking it discards the loaded pages, requests a fresh first page and
+  scrolls to the top.
+- Media list pages carry creation-order cursors (`latestCursor` /
+  `createdCursor`) and the server accepts `created_after` / `created_before`
+  for stable new-media queries, plus `offset` and returns `newCount`,
+  `deletedCount` and `checkedAt` for change detection.
+- Expired signed preview links return HTTP 403 with `code: "link_expired"`.
+  The remote app proactively refreshes loaded pages shortly before `exp`
+  expires, and also refreshes them when a thumbnail request reports an
+  expired link; local mode uses unsigned IPC and is unaffected.

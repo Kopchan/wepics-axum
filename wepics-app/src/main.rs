@@ -21,10 +21,10 @@ use session::{
 };
 
 use rune::{
-    Align, App, AppHandle, AppSpec, Curve, Cx, Easing, El, GrowthSpec, Image, ImageCache, Key,
-    KeyEvent, Player, ScrollSpec, Side, SurfaceFit, TextEdit, TextStyle, Titlebar, Transition, Tx,
-    VirtualFill, Waker, WindowBackdrop, WindowOptions, WindowSpec, col, el, oklch, oklcha, row,
-    text, text_input,
+    Align, App, AppHandle, AppSpec, Curve, Cx, Easing, El, GrowthSpec, Icon, Image, ImageCache, Key,
+    KeyEvent, LineCap, Player, ScrollSpec, Shape, Side, SurfaceFit, TextEdit, TextStyle, Titlebar,
+    Transition, Tx, VirtualFill, Waker, WindowBackdrop, WindowOptions, WindowSpec, col, el, oklch,
+    oklcha, row, text, text_input,
 };
 use serde::Deserialize;
 
@@ -45,6 +45,16 @@ const SERVER_SIZES: &[u32] = &[144, 240, 360, 480, 720, 1080];
 const WORKERS: usize = 6;
 const TAB_WIDTH: f32 = 176.0;
 const UI_MOTION_SECS: f32 = 0.10;
+const INDEX_POLL_SECS: f64 = 0.5;
+const NEW_MEDIA_CHECK_SECS: f32 = 1.0;
+const TOKEN_REFRESH_MARGIN_SECS: i64 = 30;
+const TOKEN_EXP_CHECK_SECS: f64 = 5.0;
+
+static REFRESH_ICON: Icon = Icon {
+    name: "wepics-refresh",
+    view: 16.0,
+    body: r#"<path d="M13.25 8A5.25 5.25 0 1 1 11.71 4.18" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M12.1 2.4V5.6H8.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 
 #[derive(Clone, Debug, Deserialize)]
 struct AlbumRef {
@@ -114,6 +124,84 @@ impl MediaItem {
 struct MediaPage {
     total: i64,
     items: Vec<MediaItem>,
+    #[serde(default, rename = "newCount")]
+    new_count: i64,
+    #[serde(default, rename = "deletedCount")]
+    deleted_count: i64,
+    #[serde(default, rename = "checkedAt")]
+    checked_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+struct IndexEvent {
+    job_id: u64,
+    root_hash: String,
+    album_hash: String,
+    album_name: String,
+    phase: String,
+    files_done: u64,
+    files_total: u64,
+    dirs_done: u64,
+    dirs_total: u64,
+    album_files_done: u64,
+    album_files_total: u64,
+    album_dirs_done: u64,
+    album_dirs_total: u64,
+    nested: bool,
+    existing_albums: u64,
+    existing_media: u64,
+    new_albums: u64,
+    new_media: u64,
+    deleted_albums: u64,
+    deleted_media: u64,
+    albums_done: u64,
+    albums_total: u64,
+    walk_done: u64,
+    walk_total: u64,
+    changed: bool,
+    current: Option<String>,
+    duration_secs: f64,
+    done: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct IndexStatus {
+    active: Vec<IndexEvent>,
+    recent: Vec<IndexEvent>,
+}
+
+#[derive(Debug)]
+enum ThumbFetchError {
+    LinkExpired(String),
+    Other(String),
+}
+
+impl ThumbFetchError {
+    fn message(&self) -> &str {
+        match self {
+            Self::LinkExpired(message) | Self::Other(message) => message,
+        }
+    }
+
+    fn link_expired(&self) -> bool {
+        matches!(self, Self::LinkExpired(_))
+    }
+}
+
+#[derive(Debug)]
+struct RefreshedMedia {
+    items: Vec<MediaItem>,
+    total: i64,
+    checked_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshReason {
+    LinkExpired,
+    IndexChanged,
 }
 
 #[derive(Clone, Debug)]
@@ -276,6 +364,9 @@ struct TabState {
     total: i64,
     next_page: u32,
     started: bool,
+    media_offset: Option<String>,
+    pending_new_count: i64,
+    pending_deleted_count: i64,
 }
 
 impl TabState {
@@ -332,6 +423,9 @@ impl TabState {
             total: 0,
             next_page: 1,
             started: false,
+            media_offset: None,
+            pending_new_count: 0,
+            pending_deleted_count: 0,
         }
     }
 
@@ -671,6 +765,7 @@ enum Job {
     },
     Page {
         tab_id: u64,
+        epoch: u64,
         album: String,
         page: u32,
         sort: &'static str,
@@ -692,6 +787,28 @@ enum Job {
         sign: String,
         exp: i64,
         path_hint: Option<PathBuf>,
+    },
+    IndexStatus,
+    TriggerIndex {
+        album: String,
+        nested: bool,
+    },
+    CheckMediaChanges {
+        tab_id: u64,
+        epoch: u64,
+        album: String,
+        offset: String,
+        sort: &'static str,
+        nested: bool,
+    },
+    RefreshAll {
+        tab_id: u64,
+        epoch: u64,
+        album: String,
+        pages: u32,
+        sort: &'static str,
+        nested: bool,
+        reason: RefreshReason,
     },
 }
 
@@ -1652,6 +1769,27 @@ struct AppState {
     media_loaded: bool,
     media_error: Option<String>,
     last_sync_poll: f64,
+    media_offset: Option<String>,
+    pending_new_count: i64,
+    pending_deleted_count: i64,
+    changes_check_in_flight: bool,
+    changes_check_again: bool,
+    index_check_pending: bool,
+    last_changes_check: Option<Instant>,
+    auto_refresh_pending: bool,
+    last_auto_refresh: Option<Instant>,
+    media_epoch: u64,
+    refresh_in_flight: bool,
+    refresh_pending: Option<RefreshReason>,
+    index_trigger_in_flight: bool,
+    last_exp_check: f64,
+    index_active: Vec<IndexEvent>,
+    index_last_done: Option<IndexEvent>,
+    index_recent_seen: HashSet<u64>,
+    last_index_job_id: u64,
+    index_hover: bool,
+    index_poll_in_flight: bool,
+    last_index_poll: f64,
     status: String,
     target_size: f32,
     card_size_edit: TextEdit,
@@ -1777,6 +1915,27 @@ impl AppState {
             media_loaded: active.media_loaded,
             media_error: active.media_error.clone(),
             last_sync_poll: -100.0,
+            media_offset: active.media_offset.clone(),
+            pending_new_count: active.pending_new_count,
+            pending_deleted_count: active.pending_deleted_count,
+            changes_check_in_flight: false,
+            changes_check_again: false,
+            index_check_pending: false,
+            last_changes_check: None,
+            auto_refresh_pending: false,
+            last_auto_refresh: None,
+            media_epoch: 0,
+            refresh_in_flight: false,
+            refresh_pending: None,
+            index_trigger_in_flight: false,
+            last_exp_check: -100.0,
+            index_active: Vec::new(),
+            index_last_done: None,
+            index_recent_seen: HashSet::new(),
+            last_index_job_id: 0,
+            index_hover: false,
+            index_poll_in_flight: false,
+            last_index_poll: -100.0,
             status: "Starting…".to_string(),
             target_size: active.target_size,
             card_size_edit,
@@ -1828,6 +1987,7 @@ impl AppState {
         if let Some(tx) = &self.job_tx {
             let _ = tx.send(Job::Page {
                 tab_id: self.active_tab_id,
+                epoch: self.media_epoch,
                 album: self.album.clone(),
                 page,
                 sort: SORT_OPTIONS[self.sort_idx].1,
@@ -1844,8 +2004,23 @@ impl AppState {
         self.media_loaded = true;
         self.media_error = None;
         self.total = page.total;
-        if requested_page == self.next_page {
-            self.items.extend(page.items);
+        let initial_load = self.items.is_empty() && requested_page == 1;
+        // Page 1 can arrive after an earlier empty response already advanced
+        // `next_page`; accept it whenever the list is still empty.
+        let accept = (requested_page == 1 && self.items.is_empty())
+            || requested_page == self.next_page;
+        let checked_at = page.checked_at.clone();
+        if accept {
+            let mut seen: HashSet<String> = self
+                .items
+                .iter()
+                .map(|item| item.key(&self.album))
+                .collect();
+            for item in page.items {
+                if seen.insert(item.key(&self.album)) {
+                    self.items.push(item);
+                }
+            }
             self.next_page = requested_page + 1;
             self.status = format!(
                 "{} loaded / {} total (page {})",
@@ -1854,6 +2029,385 @@ impl AppState {
                 requested_page
             );
         }
+        if initial_load {
+            if let Some(checked_at) = checked_at {
+                self.media_offset = Some(checked_at);
+            }
+            self.pending_new_count = 0;
+            self.pending_deleted_count = 0;
+            self.auto_refresh_pending = false;
+            self.index_check_pending = true;
+        }
+        if self.index_check_pending || self.changes_check_again {
+            self.changes_check_again = false;
+        }
+    }
+
+    fn is_scrolled(&self) -> bool {
+        if self.is_horizontal() {
+            self.scroll_x.get() > 0.5
+        } else {
+            self.scroll_y.get() > 0.5
+        }
+    }
+
+    fn request_refresh_all(&mut self, tx: &mut Tx, reason: RefreshReason) {
+        if self.refresh_in_flight {
+            self.refresh_pending = Some(reason);
+            return;
+        }
+        if !self.started || self.items.is_empty() && !self.media_loaded {
+            return;
+        }
+        let pages = self.next_page.saturating_sub(1).max(1);
+        if let Some(tx_jobs) = &self.job_tx {
+            self.refresh_in_flight = true;
+            let _ = tx_jobs.send(Job::RefreshAll {
+                tab_id: self.active_tab_id,
+                epoch: self.media_epoch,
+                album: self.album.clone(),
+                pages,
+                sort: SORT_OPTIONS[self.sort_idx].1,
+                nested: self.nested,
+                reason,
+            });
+            tx.instant();
+        }
+    }
+
+    fn apply_refreshed_media(
+        &mut self,
+        album: &str,
+        sort: &str,
+        nested: bool,
+        pages: u32,
+        _reason: RefreshReason,
+        refreshed: RefreshedMedia,
+        tx: &mut Tx,
+    ) {
+        if self.album != album
+            || SORT_OPTIONS[self.sort_idx].1 != sort
+            || self.nested != nested
+        {
+            return;
+        }
+        self.refresh_in_flight = false;
+        self.media_loaded = true;
+        self.media_error = None;
+        self.items = refreshed.items;
+        self.total = refreshed.total;
+        self.next_page = pages.saturating_add(1);
+        if let Some(checked_at) = refreshed.checked_at {
+            self.media_offset = Some(checked_at);
+        }
+        self.pending_new_count = 0;
+        self.pending_deleted_count = 0;
+        self.auto_refresh_pending = false;
+        self.requested.clear();
+        self.failed_images.clear();
+        for stat in self.thumb_stats.values_mut() {
+            stat.error = None;
+        }
+        self.layout_items = usize::MAX;
+        self.save_active_tab();
+        self.sync_window_session();
+        if let Some(next) = self.refresh_pending.take() {
+            self.request_refresh_all(tx, next);
+        } else if self.changes_check_again {
+            self.changes_check_again = false;
+            self.maybe_request_changes_check(tx);
+        }
+        tx.instant();
+    }
+
+    fn fail_refresh(
+        &mut self,
+        album: &str,
+        sort: &str,
+        nested: bool,
+        _reason: RefreshReason,
+    ) {
+        if self.album != album
+            || SORT_OPTIONS[self.sort_idx].1 != sort
+            || self.nested != nested
+        {
+            return;
+        }
+        self.refresh_in_flight = false;
+        self.refresh_pending = None;
+    }
+
+    fn maybe_request_changes_check(&mut self, _tx: &mut Tx) {
+        if !self.started || !self.media_loaded {
+            return;
+        }
+        if self.changes_check_in_flight || self.refresh_in_flight {
+            self.changes_check_again = true;
+            return;
+        }
+        let Some(offset) = self.media_offset.clone() else {
+            return;
+        };
+        if let Some(tx_jobs) = &self.job_tx {
+            self.changes_check_in_flight = true;
+            self.changes_check_again = false;
+            self.index_check_pending = false;
+            let _ = tx_jobs.send(Job::CheckMediaChanges {
+                tab_id: self.active_tab_id,
+                epoch: self.media_epoch,
+                album: self.album.clone(),
+                offset,
+                sort: SORT_OPTIONS[self.sort_idx].1,
+                nested: self.nested,
+            });
+        }
+    }
+
+    fn apply_media_changes(
+        &mut self,
+        album: &str,
+        sort: &str,
+        nested: bool,
+        offset: &str,
+        new_count: i64,
+        deleted_count: i64,
+        tx: &mut Tx,
+    ) {
+        if self.album != album
+            || SORT_OPTIONS[self.sort_idx].1 != sort
+            || self.nested != nested
+        {
+            return;
+        }
+        self.changes_check_in_flight = false;
+        let current = self.media_offset.as_deref() == Some(offset);
+        if current {
+            let new_count = new_count.max(0);
+            let deleted_count = deleted_count.max(0);
+            let changed = self.pending_new_count != new_count
+                || self.pending_deleted_count != deleted_count;
+            self.pending_new_count = new_count;
+            self.pending_deleted_count = deleted_count;
+            self.auto_refresh_pending = new_count > 0 || deleted_count > 0;
+            if changed {
+                tx.instant();
+            }
+        }
+        if self.changes_check_again {
+            self.changes_check_again = false;
+            self.maybe_request_changes_check(tx);
+        }
+        if current {
+            self.maybe_auto_refresh(tx);
+        }
+    }
+
+    fn fail_changes_check(&mut self, album: &str, sort: &str, nested: bool, tx: &mut Tx) {
+        if self.album != album
+            || SORT_OPTIONS[self.sort_idx].1 != sort
+            || self.nested != nested
+        {
+            return;
+        }
+        self.changes_check_in_flight = false;
+        if self.changes_check_again {
+            self.changes_check_again = false;
+            self.maybe_request_changes_check(tx);
+        }
+    }
+
+    fn maybe_auto_refresh(&mut self, tx: &mut Tx) {
+        if !self.auto_refresh_pending {
+            return;
+        }
+        if self.pending_new_count <= 0 && self.pending_deleted_count <= 0 {
+            self.auto_refresh_pending = false;
+            return;
+        }
+        if self.is_scrolled()
+            || self.refresh_in_flight
+            || !self.started
+            || !self.media_loaded
+        {
+            return;
+        }
+        if self
+            .last_auto_refresh
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+        {
+            return;
+        }
+        self.last_auto_refresh = Some(Instant::now());
+        self.request_refresh_all(tx, RefreshReason::IndexChanged);
+    }
+
+    fn show_new_media(&mut self, tx: &mut Tx) {
+        if self.pending_new_count <= 0 && self.pending_deleted_count <= 0 {
+            return;
+        }
+        // Start again from a fresh first page and forget later loaded pages.
+        self.reset_media(tx);
+    }
+
+    fn trigger_index_refresh(&mut self, tx: &mut Tx) {
+        if self.index_trigger_in_flight {
+            return;
+        }
+        let Some(tx_jobs) = &self.job_tx else {
+            return;
+        };
+        self.index_trigger_in_flight = true;
+        self.status = "Refreshing album…".to_string();
+        let _ = tx_jobs.send(Job::TriggerIndex {
+            album: self.album.clone(),
+            nested: self.nested,
+        });
+        tx.instant();
+    }
+
+    fn event_affects_current(&self, event: &IndexEvent) -> bool {
+        let current_hash = self
+            .breadcrumbs
+            .last()
+            .map(|crumb| crumb.hash.as_str())
+            .unwrap_or(self.album.as_str());
+        if event.root_hash == current_hash || event.album_hash == current_hash {
+            return true;
+        }
+        if event.root_hash == self.album || event.album_hash == self.album {
+            return true;
+        }
+        self.breadcrumbs.iter().any(|crumb| {
+            crumb.hash == event.root_hash
+                || crumb.hash == event.album_hash
+                || crumb.key() == event.root_hash
+                || crumb.key() == event.album_hash
+        })
+    }
+
+    fn apply_index_status(&mut self, status: IndexStatus, tx: &mut Tx) {
+        self.index_poll_in_flight = false;
+        let max_job_id = status
+            .active
+            .iter()
+            .chain(status.recent.iter())
+            .map(|event| event.job_id)
+            .max()
+            .unwrap_or(0);
+        if max_job_id > 0 && max_job_id < self.last_index_job_id {
+            self.index_recent_seen.clear();
+        }
+        if max_job_id > self.last_index_job_id {
+            self.last_index_job_id = max_job_id;
+        }
+        let mut changed = self.index_active != status.active;
+        self.index_active = status.active;
+        for event in status.recent {
+            if event.done
+                && self
+                    .index_last_done
+                    .as_ref()
+                    .is_none_or(|last| event.job_id >= last.job_id)
+            {
+                self.index_last_done = Some(event.clone());
+                changed = true;
+            }
+            if !self.index_recent_seen.insert(event.job_id) {
+                continue;
+            }
+            if event.done && event.changed && self.event_affects_current(&event) {
+                self.index_check_pending = true;
+                self.last_changes_check = Some(Instant::now());
+                if let Some(tx_jobs) = &self.job_tx {
+                    let _ = tx_jobs.send(Job::AlbumInfo {
+                        tab_id: self.active_tab_id,
+                        album: self.album.clone(),
+                    });
+                }
+                changed = true;
+            }
+        }
+        if !self.index_active.is_empty() {
+            let recent_check = self
+                .last_changes_check
+                .map(|at| at.elapsed().as_secs_f32() >= NEW_MEDIA_CHECK_SECS)
+                .unwrap_or(true);
+            if recent_check {
+                let needs_check = self.index_active.iter().any(|event| {
+                    event.changed
+                        && self.event_affects_current(event)
+                        && (event.new_media > 0
+                            || event.deleted_media > 0
+                            || event.deleted_albums > 0)
+                });
+                if needs_check {
+                    self.index_check_pending = true;
+                    self.last_changes_check = Some(Instant::now());
+                }
+            }
+        }
+        if self.index_check_pending {
+            self.maybe_request_changes_check(tx);
+        }
+        if changed {
+            tx.instant();
+        }
+    }
+
+    fn apply_index_trigger_result(&mut self, album: &str, result: Result<(), String>, tx: &mut Tx) {
+        if self.album != album {
+            return;
+        }
+        self.index_trigger_in_flight = false;
+        match result {
+            Ok(()) => {
+                if let Some(tx_jobs) = &self.job_tx {
+                    let _ = tx_jobs.send(Job::AlbumInfo {
+                        tab_id: self.active_tab_id,
+                        album: self.album.clone(),
+                    });
+                }
+                tx.instant();
+            }
+            Err(err) => {
+                self.status = format!("Refresh failed: {err}");
+                tracing::warn!(target: "core", album = %album, error = %err, "index refresh failed");
+                tx.instant();
+            }
+        }
+    }
+
+    fn check_token_expiry(&mut self, now: f64, tx: &mut Tx) {
+        if self.http.backend.is_local()
+            || !self.started
+            || self.refresh_in_flight
+            || self.items.is_empty()
+        {
+            return;
+        }
+        if now - self.last_exp_check < TOKEN_EXP_CHECK_SECS {
+            return;
+        }
+        self.last_exp_check = now;
+        let now_unix = chrono::Utc::now().timestamp();
+        let expired = self
+            .items
+            .iter()
+            .any(|item| item.exp > 0 && item.exp <= now_unix + TOKEN_REFRESH_MARGIN_SECS);
+        if expired {
+            tracing::warn!(target: "http", "media links are about to expire; refreshing pages");
+            self.request_refresh_all(tx, RefreshReason::LinkExpired);
+        }
+    }
+
+    fn active_index_job(&self) -> Option<&IndexEvent> {
+        if self.index_active.is_empty() {
+            return None;
+        }
+        self.index_active
+            .iter()
+            .find(|event| self.event_affects_current(event))
+            .or_else(|| self.index_active.first())
     }
 
     fn set_failed_page(&mut self, album: &str, sort: &str, requested_page: u32, err: &str) {
@@ -1872,6 +2426,19 @@ impl AppState {
         self.page_in_flight = false;
         self.media_loaded = false;
         self.media_error = None;
+        self.media_offset = None;
+        self.pending_new_count = 0;
+        self.pending_deleted_count = 0;
+        self.changes_check_in_flight = false;
+        self.changes_check_again = false;
+        self.index_check_pending = false;
+        self.last_changes_check = None;
+        self.auto_refresh_pending = false;
+        self.last_auto_refresh = None;
+        self.media_epoch = self.media_epoch.wrapping_add(1);
+        self.refresh_in_flight = false;
+        self.refresh_pending = None;
+        self.index_trigger_in_flight = false;
         if let Some(cache) = &self.cache {
             for img in self.images.values() {
                 cache.evict(img.id());
@@ -1989,6 +2556,8 @@ impl AppState {
             && (stats_changed || sync_finished)
         {
             self.request_page(1);
+        } else if self.started && self.media_loaded && !self.items.is_empty() && sync_finished {
+            self.index_check_pending = true;
         }
         true
     }
@@ -2134,6 +2703,9 @@ impl AppState {
         tab.total = 0;
         tab.next_page = 1;
         tab.started = false;
+        tab.media_offset = None;
+        tab.pending_new_count = 0;
+        tab.pending_deleted_count = 0;
         tab.scroll_x = 0.0;
         tab.scroll_y = 0.0;
         self.tabs.push(tab);
@@ -2202,6 +2774,9 @@ impl AppState {
             tab.scroll_y = self.scroll_y.get().max(0.0);
             tab.breadcrumbs = self.breadcrumbs.clone();
             tab.album_path = self.album_path.clone();
+            tab.media_offset = self.media_offset.clone();
+            tab.pending_new_count = self.pending_new_count;
+            tab.pending_deleted_count = self.pending_deleted_count;
         }
     }
 
@@ -2348,6 +2923,21 @@ impl AppState {
         self.media_loaded = tab.media_loaded;
         self.media_error = tab.media_error;
         self.last_sync_poll = -100.0;
+        self.media_offset = tab.media_offset;
+        self.pending_new_count = tab.pending_new_count;
+        self.pending_deleted_count = tab.pending_deleted_count;
+        self.index_hover = false;
+        self.changes_check_in_flight = false;
+        self.changes_check_again = false;
+        self.index_check_pending = false;
+        self.last_changes_check = None;
+        self.auto_refresh_pending = false;
+        self.last_auto_refresh = None;
+        self.media_epoch = self.media_epoch.wrapping_add(1);
+        self.refresh_in_flight = false;
+        self.refresh_pending = None;
+        self.index_trigger_in_flight = false;
+        self.last_exp_check = -100.0;
         self.items = tab.items;
         self.total = tab.total;
         self.next_page = tab.next_page;
@@ -3187,37 +3777,23 @@ fn spawn_workers(
                     }
                     Job::Page {
                         tab_id,
+                        epoch,
                         album,
                         page,
                         sort,
                         nested,
                     } => {
-                        let fetched = match &backend {
-                            Backend::Local { endpoint } => ipc_call::<MediaPage>(
-                                endpoint,
-                                wepics_protocol::Method::AlbumMedia {
-                                    hash: album.clone(),
-                                    params: wepics_protocol::MediaParams {
-                                        page: Some(page),
-                                        limit: Some(PAGE_LIMIT.to_string()),
-                                        sort: (!sort.is_empty()).then(|| sort.to_string()),
-                                        nest: Some(if nested { "1" } else { "0" }.to_string()),
-                                        ..wepics_protocol::MediaParams::default()
-                                    },
-                                },
-                            ),
-                            Backend::Remote { base, .. } => {
-                                let mut url = format!(
-                                    "{base}/api/v1/album/{album}/media?nest={}&page={page}&limit={PAGE_LIMIT}",
-                                    if nested { 1 } else { 0 }
-                                );
-                                if !sort.is_empty() {
-                                    url.push_str("&sort=");
-                                    url.push_str(sort);
-                                }
-                                fetch_page(agent.as_ref().expect("remote HTTP agent"), &url)
-                            }
-                        };
+                        let fetched = load_media_page(
+                            &backend,
+                            agent.as_ref(),
+                            &album,
+                            page,
+                            PAGE_LIMIT.to_string().as_str(),
+                            sort,
+                            nested,
+                            None,
+                            None,
+                        );
                         match fetched {
                             Ok(resp) => {
                                 if backend.is_local() {
@@ -3241,7 +3817,10 @@ fn spawn_workers(
                                 }
                                 let album = album.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id || s.nested != nested {
+                                    if s.active_tab_id != tab_id
+                                        || s.nested != nested
+                                        || s.media_epoch != epoch
+                                    {
                                         return;
                                     }
                                     s.apply_page(&album, sort, page, resp);
@@ -3268,7 +3847,10 @@ fn spawn_workers(
                                 }
                                 let msg = err.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id || s.nested != nested {
+                                    if s.active_tab_id != tab_id
+                                        || s.nested != nested
+                                        || s.media_epoch != epoch
+                                    {
                                         return;
                                     }
                                     s.set_failed_page(&album, sort, page, &msg);
@@ -3360,7 +3942,7 @@ fn spawn_workers(
                         spec,
                     } => {
                         let via = if backend.is_local() { "fs" } else { "http" };
-                        let fetched = match &backend {
+                        let fetched: Result<Vec<u8>, ThumbFetchError> = match &backend {
                             Backend::Local { endpoint } => {
                                 ipc_call::<wepics_protocol::ThumbPathInfo>(
                                     endpoint,
@@ -3375,6 +3957,7 @@ fn spawn_workers(
                                         format!("read thumbnail `{}`: {err}", info.path)
                                     })
                                 })
+                                .map_err(ThumbFetchError::Other)
                             }
                             Backend::Remote { .. } => {
                                 fetch_bytes(agent.as_ref().expect("remote HTTP agent"), &url)
@@ -3412,14 +3995,25 @@ fn spawn_workers(
                                 });
                             }
                             Err(err) => {
-                                tracing::error!(
-                                    target: "thumbnail",
-                                    key = %key,
-                                    via,
-                                    error = %err,
-                                    "thumbnail failed"
-                                );
-                                let msg = err.clone();
+                                let link_expired = err.link_expired();
+                                let msg = err.message().to_string();
+                                if link_expired {
+                                    tracing::warn!(
+                                        target: "thumbnail",
+                                        key = %key,
+                                        via,
+                                        error = %msg,
+                                        "thumbnail link expired; refreshing media pages"
+                                    );
+                                } else {
+                                    tracing::error!(
+                                        target: "thumbnail",
+                                        key = %key,
+                                        via,
+                                        error = %msg,
+                                        "thumbnail failed"
+                                    );
+                                }
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
                                     if s.active_tab_id == tab_id && s.album == album {
                                         if let Some(stat) = s.thumb_stats.get_mut(&key) {
@@ -3427,8 +4021,184 @@ fn spawn_workers(
                                             stat.via = Some(via);
                                         }
                                         s.failed_images.insert(key);
+                                        if link_expired {
+                                            s.request_refresh_all(tx, RefreshReason::LinkExpired);
+                                        }
                                         tx.instant();
                                     }
+                                });
+                            }
+                        }
+                    }
+                    Job::IndexStatus => {
+                        let fetched = fetch_index_status(&backend, agent.as_ref());
+                        match fetched {
+                            Ok(status) => {
+                                handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    s.apply_index_status(status, tx);
+                                });
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    target: "core",
+                                    error = %err,
+                                    "index status poll failed"
+                                );
+                                handle.update(move |s: &mut AppState, _tx: &mut Tx| {
+                                    s.index_poll_in_flight = false;
+                                });
+                            }
+                        }
+                    }
+                    Job::TriggerIndex { album, nested } => {
+                        let result = trigger_index(&backend, agent.as_ref(), &album, nested);
+                        match &result {
+                            Ok(()) => {
+                                tracing::info!(
+                                    target: "core",
+                                    album = %album,
+                                    nested,
+                                    "index refresh requested"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "core",
+                                    album = %album,
+                                    nested,
+                                    error = %err,
+                                    "index refresh request failed"
+                                );
+                            }
+                        }
+                        let album = album.clone();
+                        handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                            s.apply_index_trigger_result(&album, result, tx);
+                        });
+                    }
+                    Job::CheckMediaChanges {
+                        tab_id,
+                        epoch,
+                        album,
+                        offset,
+                        sort,
+                        nested,
+                    } => {
+                        let limit = "1".to_string();
+                        let fetched = load_media_page(
+                            &backend,
+                            agent.as_ref(),
+                            &album,
+                            1,
+                            &limit,
+                            sort,
+                            nested,
+                            None,
+                            Some(offset.as_str()),
+                        );
+                        match fetched {
+                            Ok(page) => {
+                                let new_count = page.new_count;
+                                let deleted_count = page.deleted_count;
+                                handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
+                                        return;
+                                    }
+                                    s.apply_media_changes(
+                                        &album,
+                                        sort,
+                                        nested,
+                                        &offset,
+                                        new_count,
+                                        deleted_count,
+                                        tx,
+                                    );
+                                });
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    target: "core",
+                                    album = %album,
+                                    error = %err,
+                                    "media changes check failed"
+                                );
+                                handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
+                                        return;
+                                    }
+                                    s.fail_changes_check(&album, sort, nested, tx);
+                                });
+                            }
+                        }
+                    }
+                    Job::RefreshAll {
+                        tab_id,
+                        epoch,
+                        album,
+                        pages,
+                        sort,
+                        nested,
+                        reason,
+                    } => {
+                        let mut items = Vec::new();
+                        let mut total = 0_i64;
+                        let mut checked_at = None;
+                        let mut failure = None;
+                        let limit = PAGE_LIMIT.to_string();
+                        for page in 1..=pages.max(1) {
+                            match load_media_page(
+                                &backend,
+                                agent.as_ref(),
+                                &album,
+                                page,
+                                &limit,
+                                sort,
+                                nested,
+                                None,
+                                None,
+                            ) {
+                                Ok(resp) => {
+                                    total = resp.total;
+                                    if checked_at.is_none() {
+                                        checked_at = resp.checked_at.clone();
+                                    }
+                                    items.extend(resp.items);
+                                }
+                                Err(err) => {
+                                    failure = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        match failure {
+                            Some(err) => {
+                                tracing::warn!(
+                                    target: "core",
+                                    album = %album,
+                                    pages,
+                                    error = %err,
+                                    "media refresh failed"
+                                );
+                                handle.update(move |s: &mut AppState, _tx: &mut Tx| {
+                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
+                                        return;
+                                    }
+                                    s.fail_refresh(&album, sort, nested, reason);
+                                });
+                            }
+                            None => {
+                                let refreshed = RefreshedMedia {
+                                    items,
+                                    total,
+                                    checked_at,
+                                };
+                                handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
+                                        return;
+                                    }
+                                    s.apply_refreshed_media(
+                                        &album, sort, nested, pages, reason, refreshed, tx,
+                                    );
                                 });
                             }
                         }
@@ -3635,19 +4405,159 @@ fn fetch_album_children(agent: &ureq::Agent, url: &str) -> Result<AlbumChildrenP
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
-fn fetch_page(agent: &ureq::Agent, url: &str) -> Result<MediaPage, String> {
-    let resp = agent.get(url).call().map_err(|e| e.to_string())?;
-    let mut body = resp.into_reader();
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut body, &mut text).map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
-fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
-    let resp = agent.get(url).call().map_err(|e| e.to_string())?;
+#[allow(clippy::too_many_arguments)]
+fn load_media_page(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+    album: &str,
+    page: u32,
+    limit: &str,
+    sort: &str,
+    nested: bool,
+    created_after: Option<&str>,
+    offset: Option<&str>,
+) -> Result<MediaPage, String> {
+    match backend {
+        Backend::Local { endpoint } => ipc_call::<MediaPage>(
+            endpoint,
+            wepics_protocol::Method::AlbumMedia {
+                hash: album.to_string(),
+                params: wepics_protocol::MediaParams {
+                    page: Some(page),
+                    limit: Some(limit.to_string()),
+                    sort: (!sort.is_empty()).then(|| sort.to_string()),
+                    nest: Some(if nested { "1" } else { "0" }.to_string()),
+                    created_after: created_after.map(str::to_string),
+                    offset: offset.map(str::to_string),
+                    ..wepics_protocol::MediaParams::default()
+                },
+            },
+        ),
+        Backend::Remote { base, .. } => {
+            let mut url = format!(
+                "{base}/api/v1/album/{album}/media?nest={}&page={page}&limit={limit}",
+                if nested { 1 } else { 0 }
+            );
+            if !sort.is_empty() {
+                url.push_str("&sort=");
+                url.push_str(sort);
+            }
+            if let Some(cursor) = created_after {
+                url.push_str("&created_after=");
+                url.push_str(&percent_encode(cursor));
+            }
+            if let Some(offset) = offset {
+                url.push_str("&offset=");
+                url.push_str(&percent_encode(offset));
+            }
+            let resp = agent
+                .expect("remote HTTP agent")
+                .get(&url)
+                .call()
+                .map_err(|err| err.to_string())?;
+            let mut body = resp.into_reader();
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut body, &mut text).map_err(|err| err.to_string())?;
+            serde_json::from_str(&text).map_err(|err| err.to_string())
+        }
+    }
+}
+
+fn fetch_index_status(backend: &Backend, agent: Option<&ureq::Agent>) -> Result<IndexStatus, String> {
+    match backend {
+        Backend::Local { endpoint } => ipc_call::<IndexStatus>(
+            endpoint,
+            wepics_protocol::Method::IndexStatus,
+        ),
+        Backend::Remote { base, .. } => {
+            let url = format!("{base}/api/v1/index/status");
+            let resp = agent
+                .expect("remote HTTP agent")
+                .get(&url)
+                .call()
+                .map_err(|err| err.to_string())?;
+            let mut body = resp.into_reader();
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut body, &mut text).map_err(|err| err.to_string())?;
+            serde_json::from_str(&text).map_err(|err| err.to_string())
+        }
+    }
+}
+
+fn trigger_index(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+    album: &str,
+    nested: bool,
+) -> Result<(), String> {
+    match backend {
+        Backend::Local { endpoint } => ipc_call::<serde_json::Value>(
+            endpoint,
+            wepics_protocol::Method::IndexStart {
+                hash: album.to_string(),
+                nested,
+                force: true,
+            },
+        )
+        .map(|_| ()),
+        Backend::Remote { base, .. } => {
+            let url = format!(
+                "{base}/api/v1/album/{album}/index?force=1&nested={}",
+                if nested { 1 } else { 0 }
+            );
+            let resp = agent
+                .expect("remote HTTP agent")
+                .get(&url)
+                .call()
+                .map_err(|err| err.to_string())?;
+            let mut body = resp.into_reader();
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut body, &mut text).map_err(|err| err.to_string())?;
+            Ok(())
+        }
+    }
+}
+
+fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, ThumbFetchError> {
+    let resp = match agent.get(url).call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, resp)) => {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut resp.into_reader(), &mut text);
+            let trimmed = text.trim();
+            let message = if trimmed.is_empty() {
+                format!("HTTP {code}")
+            } else {
+                format!("HTTP {code}: {trimmed}")
+            };
+            let expired = code == 403
+                && (trimmed.contains("link_expired")
+                    || trimmed.contains("\"reason\":\"expired\""));
+            return Err(if expired {
+                ThumbFetchError::LinkExpired(message)
+            } else {
+                ThumbFetchError::Other(message)
+            });
+        }
+        Err(err) => return Err(ThumbFetchError::Other(err.to_string())),
+    };
     let mut body = resp.into_reader();
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut body, &mut bytes).map_err(|e| e.to_string())?;
+    std::io::Read::read_to_end(&mut body, &mut bytes)
+        .map_err(|err| ThumbFetchError::Other(err.to_string()))?;
     Ok(bytes)
 }
 
@@ -3684,6 +4594,23 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    if s.started
+        && !s.index_poll_in_flight
+        && (s.last_index_poll < 0.0 || now - s.last_index_poll >= INDEX_POLL_SECS)
+    {
+        s.last_index_poll = now;
+        s.index_poll_in_flight = true;
+        if let Some(tx_jobs) = &s.job_tx
+            && tx_jobs.send(Job::IndexStatus).is_err()
+        {
+            s.index_poll_in_flight = false;
+        }
+    }
+    if s.index_check_pending || s.changes_check_again {
+        s.maybe_request_changes_check(tx);
+    }
+    s.maybe_auto_refresh(tx);
+    s.check_token_expiry(now, tx);
     let w = s.viewport_w.get();
     if s.cache.is_some()
         && ((s.layout_width - w).abs() > 0.5
@@ -3718,9 +4645,15 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     } else {
         scroll_y + vh * 2.5 >= s.content_height()
     };
+    let max_page = if s.total > 0 {
+        ((s.total as u64 + u64::from(PAGE_LIMIT) - 1) / u64::from(PAGE_LIMIT)) as u32
+    } else {
+        0
+    };
     if s.started
         && !s.page_in_flight
         && s.items.len() < s.total as usize
+        && s.next_page <= max_page
         && (s.items.is_empty() || near_end)
     {
         let next = s.next_page;
@@ -3835,6 +4768,9 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         s.save_active_tab_meta();
         s.sync_window_session();
         s.session_dirty = false;
+    }
+    if s.started && !s.index_active.is_empty() {
+        tx.wake_after(Duration::from_millis(250));
     }
     if !s.card_size_edit.focused {
         let expected = format!("{:.0}", s.target_size);
@@ -5466,7 +6402,7 @@ fn scroll_to_start_fab(
             .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
             .hover_border(oklcha(0.5, 0.0, 0.0, 0.30))
             .shadow(8.0, 18.0, oklcha(0.0, 0.0, 0.0, 0.28))
-            .pin(None, None, Some(18.0), Some(18.0))
+            .pin(None, None, Some(18.0), Some(80.0))
             .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.scroll_x.set(0.0);
                 s.scroll_y.set(0.0);
@@ -5487,6 +6423,551 @@ fn scroll_to_start_fab(
         Curve::tween(0.18, Easing::EASE_OUT),
         Curve::tween(0.14, Easing::EASE_OUT),
     ))
+}
+
+fn ring_points(
+    center: [f32; 2],
+    radius: f32,
+    fraction: f32,
+    closed: bool,
+) -> Vec<[f32; 2]> {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let full_segments = 72usize;
+    let steps = if closed {
+        full_segments
+    } else {
+        (fraction * full_segments as f32)
+            .ceil()
+            .clamp(1.0, full_segments as f32) as usize
+    };
+    let sweep = if closed {
+        std::f32::consts::TAU
+    } else {
+        fraction * std::f32::consts::TAU
+    };
+    let count = if closed { steps } else { steps + 1 };
+    let mut points = Vec::with_capacity(count);
+    for index in 0..count {
+        let angle =
+            -std::f32::consts::FRAC_PI_2 + sweep * (index as f32 / steps as f32);
+        let (sin, cos) = angle.sin_cos();
+        points.push([
+            center[0] + radius * cos,
+            center[1] + radius * sin,
+        ]);
+    }
+    points
+}
+
+fn index_progress_fractions(job: &IndexEvent) -> (f32, f32) {
+    let ratio = |done: u64, total: u64| -> f32 {
+        if total == 0 {
+            0.0
+        } else {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        }
+    };
+    match job.phase.as_str() {
+        "scanning" => {
+            let walk = if job.walk_total > 0 {
+                ratio(job.walk_done, job.walk_total)
+            } else if job.dirs_total > 0 {
+                ratio(job.dirs_done, job.dirs_total)
+            } else {
+                0.0
+            };
+            (walk, 0.0)
+        }
+        "indexing" => {
+            let indexed = if job.files_total > 0 {
+                ratio(job.files_done, job.files_total)
+            } else if job.albums_total > 0 {
+                ratio(job.albums_done, job.albums_total)
+            } else {
+                0.0
+            };
+            (1.0, indexed)
+        }
+        "done" => (1.0, 1.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+fn progress_ring_shape(
+    size: [f32; 2],
+    white_fraction: f32,
+    accent_fraction: f32,
+    active: bool,
+    track: rune::Color,
+    white: rune::Color,
+    accent: rune::Color,
+) -> Shape {
+    let diameter = size[0].min(size[1]);
+    if diameter <= 0.0 || !active {
+        return Shape::new();
+    }
+    let center = [size[0] * 0.5, size[1] * 0.5];
+    let radius = (diameter * 0.5 - 2.6).max(1.0);
+    let mut shape = Shape::with_capacity(4);
+    let track_points = ring_points(center, radius, 1.0, true);
+    shape = shape.stroke_with(track_points, true, 2.2, LineCap::Round, track);
+    if active {
+        if white_fraction > 0.001 {
+            let closed = white_fraction >= 0.999;
+            let points = ring_points(center, radius, white_fraction, closed);
+            shape = shape.stroke_with(points, closed, 2.8, LineCap::Round, white);
+        }
+        if accent_fraction > 0.001 {
+            let closed = accent_fraction >= 0.999;
+            let points = ring_points(center, radius, accent_fraction, closed);
+            shape = shape.stroke_with(points, closed, 2.8, LineCap::Round, accent);
+        }
+    }
+    shape
+}
+
+fn index_phase_label(job: &IndexEvent) -> &'static str {
+    match job.phase.as_str() {
+        "scanning" => "Walk",
+        "indexing" => "Indexing",
+        "done" => "Done",
+        "error" => "Error",
+        _ => "Indexing",
+    }
+}
+
+fn format_duration(secs: f64) -> String {
+    let total = if secs.is_finite() {
+        secs.max(0.0).round() as u64
+    } else {
+        0
+    };
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}h{minutes:02}m{seconds:02}s")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn index_refresh_fab(s: &AppState, dark: bool, accent: rune::Color) -> El {
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let job = s.active_index_job();
+    let active = job.is_some();
+    let (white_fraction, accent_fraction) = job
+        .map(index_progress_fractions)
+        .unwrap_or((0.0, 0.0));
+    let track = oklcha(0.55, 0.0, 0.0, 0.22);
+    let white = oklch(1.0, 0.0, 0.0);
+    let label = match job {
+        Some(job) => format!(
+            "{} · {} — {}",
+            index_phase_label(job),
+            job.album_name,
+            if job.nested { "nested" } else { "album" }
+        ),
+        None => "Refresh album".to_string(),
+    };
+    let circle_fill = if dark {
+        oklcha(0.16, 0.004, 265.0, 0.72)
+    } else {
+        oklcha(0.98, 0.002, 265.0, 0.78)
+    };
+    let circle_hover = if dark {
+        oklcha(0.22, 0.004, 265.0, 0.82)
+    } else {
+        oklcha(0.93, 0.002, 265.0, 0.86)
+    };
+    row()
+        .key("index-refresh-fab")
+        .no_window_drag()
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .hit()
+        .size(54.0, 54.0)
+        .center()
+        .radius(27.0)
+        .fill(oklcha(0.5, 0.0, 0.0, 0.0))
+        .hover_fill(oklcha(0.0, 0.0, 0.0, 0.0))
+        .hover_group()
+        .hover_motion(
+            Curve::tween(0.12, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
+        .press_motion(
+            Curve::tween(0.08, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
+        .scale(1.0)
+        .hover_scale(1.05)
+        .press_scale(0.96)
+        .shape_with(move |size, _scale| {
+            progress_ring_shape(
+                size,
+                white_fraction,
+                accent_fraction,
+                active,
+                track,
+                white,
+                accent,
+            )
+        })
+        .pin(None, None, Some(13.0), Some(18.0))
+        .on_hover_change(|s: &mut AppState, inside, tx: &mut Tx| {
+            if s.index_hover != inside {
+                s.index_hover = inside;
+                tx.instant();
+            }
+        })
+        .on_press(|s: &mut AppState, tx: &mut Tx| s.trigger_index_refresh(tx))
+        .child(
+            row()
+                .key("index-refresh-circle")
+                .size(42.0, 42.0)
+                .center()
+                .radius(21.0)
+                .backdrop_blur(18.0)
+                .fill(circle_fill)
+                .hover_fill(circle_hover)
+                .hover_group_pointer()
+                .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
+                .shadow(8.0, 18.0, oklcha(0.0, 0.0, 0.0, 0.28))
+                .child(
+                    rune::icon(&REFRESH_ICON, 18.0)
+                        .color(fg)
+                        .group_color(fg)
+                        .a11y_hidden(),
+                ),
+        )
+        .transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
+        .transition_motion(
+            Curve::tween(0.18, Easing::EASE_OUT),
+            Curve::tween(0.14, Easing::EASE_OUT),
+        )
+}
+
+fn index_delta_cell(
+    known: u64,
+    added: u64,
+    deleted: u64,
+    fg: rune::Color,
+    green: rune::Color,
+    red: rune::Color,
+) -> El {
+    let mut row = row()
+        .items_center()
+        .gap(4.0)
+        .child(
+            text(known.to_string())
+                .font(TextStyle::new(11.5, 600.0))
+                .color(fg),
+        );
+    if added > 0 {
+        row = row.child(
+            text(format!("+{added}"))
+                .font(TextStyle::new(11.5, 650.0))
+                .color(green),
+        );
+    }
+    if deleted > 0 {
+        row = row.child(
+            text(format!("-{deleted}"))
+                .font(TextStyle::new(11.5, 650.0))
+                .color(red),
+        );
+    }
+    row
+}
+
+fn index_details_panel(s: &AppState, dark: bool, accent: rune::Color) -> Option<El> {
+    if !s.index_hover {
+        return None;
+    }
+    let active_job = s.active_index_job();
+    let job = active_job.or(s.index_last_done.as_ref())?;
+    let active = active_job.is_some();
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let muted = if dark {
+        oklch(0.72, 0.008, 265.0)
+    } else {
+        oklch(0.44, 0.008, 265.0)
+    };
+    let green = if dark {
+        oklch(0.76, 0.16, 145.0)
+    } else {
+        oklch(0.52, 0.16, 145.0)
+    };
+    let red = if dark {
+        oklch(0.70, 0.19, 25.0)
+    } else {
+        oklch(0.52, 0.19, 25.0)
+    };
+    let panel_bg = if dark {
+        oklcha(0.10, 0.004, 265.0, 0.72)
+    } else {
+        oklcha(0.98, 0.002, 265.0, 0.78)
+    };
+    let mut content = col().w_full().gap(7.0);
+    let phase_label = if !active && job.phase == "done" {
+        "Indexed"
+    } else {
+        index_phase_label(job)
+    };
+    let header = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(if active { accent } else { muted }),
+                )
+                .child(
+                    text(phase_label)
+                        .font(TextStyle::new(12.5, 650.0))
+                        .color(fg),
+                ),
+        )
+        .child(
+            text(format_duration(job.duration_secs))
+                .font(TextStyle::new(11.5, 600.0))
+                .color(fg),
+        );
+    content = content.child(header);
+    let album_text = if job.album_name.trim().is_empty() {
+        job.album_hash.clone()
+    } else {
+        job.album_name.clone()
+    };
+    content = content.child(
+        text(album_text)
+            .max_w(240.0)
+            .truncate()
+            .font(TextStyle::new(11.0, 500.0))
+            .color(muted),
+    );
+    if let Some(current) = &job.current {
+        content = content.child(
+            text(current.clone())
+                .max_w(240.0)
+                .truncate()
+                .font(TextStyle::new(10.5, 450.0))
+                .color(muted),
+        );
+    }
+    if job.nested {
+        content = content.child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Albums passed")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(fg),
+                )
+                .child(
+                    text(format!("{} / {}", job.albums_done, job.albums_total))
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(fg),
+                ),
+        );
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                text("Media passed")
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(fg),
+            )
+            .child(
+                text(format!("{} / {}", job.files_done, job.files_total))
+                    .font(TextStyle::new(11.5, 600.0))
+                    .color(fg),
+            ),
+    );
+    let divider = el()
+        .w_full()
+        .h(1.0)
+        .fill(oklcha(0.5, 0.0, 0.0, 0.14));
+    content = content.child(divider);
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                text("Media")
+                    .font(TextStyle::new(11.5, 550.0))
+                    .color(fg),
+            )
+            .child(index_delta_cell(
+                job.existing_media,
+                job.new_media,
+                job.deleted_media,
+                fg,
+                green,
+                red,
+            )),
+    );
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                text("Albums")
+                    .font(TextStyle::new(11.5, 550.0))
+                    .color(fg),
+            )
+            .child(index_delta_cell(
+                job.existing_albums,
+                job.new_albums,
+                job.deleted_albums,
+                fg,
+                green,
+                red,
+            )),
+    );
+    if active && s.index_active.len() > 1 {
+        content = content.child(
+            text(format!("{} index jobs running", s.index_active.len()))
+                .font(TextStyle::new(10.5, 500.0))
+                .color(muted),
+        );
+    }
+    Some(
+        col()
+            .key("index-details-panel")
+            .anchored("index-refresh-fab", Side::Left, Align::End, 8.0)
+            .w(272.0)
+            .padding(12.0)
+            .radius(14.0)
+            .backdrop_blur(18.0)
+            .fill(panel_bg)
+            .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
+            .shadow(12.0, 30.0, oklcha(0.0, 0.0, 0.0, 0.35))
+            .child(content),
+    )
+}
+
+fn new_media_overlay(s: &AppState, dark: bool, accent: rune::Color) -> Option<El> {
+    let added = s.pending_new_count;
+    let removed = s.pending_deleted_count;
+    if (added <= 0 && removed <= 0) || !s.is_scrolled() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if added > 0 {
+        parts.push(if added == 1 {
+            "1 new media".to_string()
+        } else {
+            format!("{added} new media")
+        });
+    }
+    if removed > 0 {
+        parts.push(format!("{removed} removed"));
+    }
+    let label = parts.join(" · ");
+    let fg = if dark {
+        oklch(0.97, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let red = if dark {
+        oklch(0.70, 0.19, 25.0)
+    } else {
+        oklch(0.52, 0.19, 25.0)
+    };
+    let fill = if dark {
+        oklcha(0.18, 0.004, 265.0, 0.78)
+    } else {
+        oklcha(0.98, 0.002, 265.0, 0.86)
+    };
+    let hover_fill = if dark {
+        oklcha(0.24, 0.004, 265.0, 0.88)
+    } else {
+        oklcha(0.94, 0.002, 265.0, 0.92)
+    };
+    let mut button = row()
+        .key("new-media-button")
+        .no_window_drag()
+        .role("button")
+        .label(format!("Show {label}"))
+        .focusable(true)
+        .hit()
+        .h(34.0)
+        .px(14.0)
+        .gap(8.0)
+        .items_center()
+        .radius(17.0)
+        .backdrop_blur(18.0)
+        .fill(fill)
+        .hover_fill(hover_fill)
+        .press_fill(subtle_press_fill(dark))
+        .border(1.0, accent)
+        .hover_border(accent.brightness(1.12))
+        .shadow(8.0, 20.0, oklcha(0.0, 0.0, 0.0, 0.30))
+        .on_press(|s: &mut AppState, tx: &mut Tx| s.show_new_media(tx))
+        .child(
+            rune::icon(&REFRESH_ICON, 14.0)
+                .color(accent)
+                .a11y_hidden(),
+        );
+    if added > 0 {
+        let new_label = if added == 1 {
+            "1 new media".to_string()
+        } else {
+            format!("{added} new media")
+        };
+        button = button.child(
+            text(new_label)
+                .font(TextStyle::new(12.0, 650.0))
+                .color(fg),
+        );
+    }
+    if removed > 0 {
+        button = button.child(
+            text(format!("-{removed} removed"))
+                .font(TextStyle::new(12.0, 650.0))
+                .color(red),
+        );
+    }
+    let button = smooth_interactive(button);
+    Some(
+        row()
+            .key("new-media-overlay")
+            .no_window_drag()
+            .pin(Some(0.0), Some(TITLEBAR_H + 10.0), Some(0.0), None)
+            .justify_center()
+            .items_center()
+            .child(button)
+            .transition(Transition::offset(0.0, -8.0).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::tween(0.18, Easing::EASE_OUT),
+                Curve::tween(0.14, Easing::EASE_OUT),
+            ),
+    )
 }
 
 fn nested_switch_el(
@@ -6153,6 +7634,15 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     {
         root = root.child(fab);
     }
+    if !hide_titlebar {
+        root = root.child(index_refresh_fab(s, dark, accent));
+        if let Some(panel) = index_details_panel(s, dark, accent) {
+            root = root.child(panel);
+        }
+    }
+    if let Some(overlay) = new_media_overlay(s, dark, accent) {
+        root = root.child(overlay);
+    }
     if s.show_debug {
         root = root.child(debug_hud(s, dark));
     }
@@ -6704,6 +8194,66 @@ mod tests {
         assert!(!fetched.syncing);
         assert_eq!(fetched.direct_media, 0);
         assert_eq!(fetched.nested_media, 12);
+    }
+
+    #[test]
+    fn index_progress_fractions_cover_walk_and_indexing_phases() {
+        let mut event = IndexEvent {
+            phase: "scanning".into(),
+            walk_done: 1,
+            walk_total: 4,
+            ..IndexEvent::default()
+        };
+        assert_eq!(index_progress_fractions(&event), (0.25, 0.0));
+        event.phase = "indexing".into();
+        event.files_done = 3;
+        event.files_total = 6;
+        assert_eq!(index_progress_fractions(&event), (1.0, 0.5));
+        event.phase = "done".into();
+        assert_eq!(index_progress_fractions(&event), (1.0, 1.0));
+    }
+
+    #[test]
+    fn duration_is_formatted_compactly() {
+        assert_eq!(format_duration(0.0), "0s");
+        assert_eq!(format_duration(5.0), "5s");
+        assert_eq!(format_duration(185.0), "3m05s");
+        assert_eq!(format_duration(3785.0), "1h03m05s");
+        assert_eq!(format_duration(f64::NAN), "0s");
+    }
+
+    #[test]
+    fn media_page_parses_change_metadata() {
+        let page: MediaPage = serde_json::from_str(
+            r#"{
+                "total": 1,
+                "newCount": 3,
+                "deletedCount": 2,
+                "checkedAt": "2026-01-01T00:00:00.100Z",
+                "items": [{
+                    "hash": "h",
+                    "sign": "s",
+                    "exp": 1,
+                    "name": "photo",
+                    "ext": "jpg",
+                    "type": "image",
+                    "width": 10,
+                    "height": 10
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(page.new_count, 3);
+        assert_eq!(page.deleted_count, 2);
+        assert_eq!(page.checked_at.as_deref(), Some("2026-01-01T00:00:00.100Z"));
+    }
+
+    #[test]
+    fn query_encoding_escapes_cursor_punctuation() {
+        assert_eq!(
+            percent_encode("2026-01-01T00:00:00.100Z|7"),
+            "2026-01-01T00%3A00%3A00.100Z%7C7"
+        );
     }
 
     #[test]

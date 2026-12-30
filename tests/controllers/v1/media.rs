@@ -515,6 +515,131 @@ async fn random_sort_seed_is_deterministic_and_changes_order() {
     drop(dir);
 }
 
+#[tokio::test]
+async fn creation_cursor_paginates_by_index_creation_date() {
+    let (dir, state) = setup().await;
+    let root_id = root_album_id(&state).await;
+    let mut ids = Vec::new();
+    for index in 1..=3 {
+        let media = insert_media(
+            &state.db,
+            root_id,
+            NewMedia {
+                name: &format!("photo{index}.jpg"),
+                hash: &format!("m{index}"),
+                date: Some(at(index)),
+                size: 10,
+            },
+        )
+        .await;
+        ids.push(media.id);
+    }
+    // First two rows share a millisecond; the id breaks the tie.
+    sqlx::query("UPDATE media SET created_at = '2026-01-01T00:00:00.100Z' WHERE id = ?1")
+        .bind(ids[0])
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media SET created_at = '2026-01-01T00:00:00.100Z' WHERE id = ?1")
+        .bind(ids[1])
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media SET created_at = '2026-01-01T00:00:00.200Z' WHERE id = ?1")
+        .bind(ids[2])
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let app = app(state.clone());
+    let (status, _, body) = send(&app, "/api/v1/album/root/media?limit=*&sort=name").await;
+    assert_eq!(status, StatusCode::OK);
+    let page = parse_v1(&body);
+    assert_eq!(v1_names(&page, "items"), vec!["photo1.jpg", "photo2.jpg", "photo3.jpg"]);
+    let first_cursor = page["items"][0]["createdCursor"].as_str().unwrap().to_string();
+    let second_cursor = page["items"][1]["createdCursor"].as_str().unwrap().to_string();
+    let last_cursor = page["items"][2]["createdCursor"].as_str().unwrap().to_string();
+    assert_eq!(page["items"][0]["createdAt"], "2026-01-01T00:00:00.100Z");
+    assert_eq!(page["latestCursor"], last_cursor.as_str());
+
+    let encode = |cursor: &str| cursor.replace('|', "%7C").replace(':', "%3A");
+    let (status, _, body) = send(
+        &app,
+        &format!(
+            "/api/v1/album/root/media?limit=*&sort=name&created_after={}",
+            encode(&first_cursor)
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(v1_names(&parse_v1(&body), "items"), vec!["photo2.jpg", "photo3.jpg"]);
+
+    let (status, _, body) = send(
+        &app,
+        &format!(
+            "/api/v1/album/root/media?limit=*&sort=name&created_before={}",
+            encode(&second_cursor)
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page = parse_v1(&body);
+    assert_eq!(page["total"], 1);
+    assert_eq!(v1_names(&page, "items"), vec!["photo1.jpg"]);
+
+    let (status, _, _) = send(
+        &app,
+        "/api/v1/album/root/media?created_after=not-a-cursor",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Sync watermark reporting: deleted row 2 after .150, created row 3 after
+    // .150; the count is relative to `offset` and does not filter `items`.
+    let updated = sqlx::query(
+        "UPDATE media SET deleted_at = '2026-01-01T00:00:00.300Z' WHERE id = ?1",
+    )
+    .bind(ids[1])
+    .execute(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    let deleted_at: Option<String> =
+        sqlx::query_scalar("SELECT deleted_at FROM media WHERE id = ?1")
+            .bind(ids[1])
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(deleted_at.as_deref(), Some("2026-01-01T00:00:00.300Z"));
+    sqlx::query("UPDATE media SET created_at = '2026-01-01T00:00:00.400Z' WHERE id = ?1")
+        .bind(ids[2])
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let offset = encode("2026-01-01T00:00:00.150Z");
+    let (status, _, body) = send(
+        &app,
+        &format!("/api/v1/album/root/media?limit=*&sort=name&offset={offset}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let page = parse_v1(&body);
+    assert_eq!(page["newCount"], 1);
+    assert_eq!(page["deletedCount"], 1);
+    assert!(page["checkedAt"].as_str().is_some());
+    assert_eq!(page["total"], 2);
+    assert_eq!(v1_names(&page, "items"), vec!["photo1.jpg", "photo3.jpg"]);
+
+    let (status, _, _) = send(
+        &app,
+        "/api/v1/album/root/media?offset=not-a-timestamp",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    drop(dir);
+}
+
 async fn insert_media_album(state: &wepics_server::state::AppState) -> i64 {
     crate::common::insert_album(&state.db, "Trip", "abc123")
         .await

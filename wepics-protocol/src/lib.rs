@@ -97,6 +97,9 @@ pub struct MediaParams {
     pub rating: Option<String>,
     pub filter: Option<String>,
     pub exclude: Option<String>,
+    pub created_after: Option<String>,
+    pub created_before: Option<String>,
+    pub offset: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -137,6 +140,16 @@ pub enum Method {
         album: String,
         media: String,
         spec: String,
+    },
+    /// Running and recently finished index jobs with progress counters.
+    IndexStatus,
+    /// Start a background index job for an album.
+    IndexStart {
+        hash: String,
+        #[serde(default)]
+        nested: bool,
+        #[serde(default)]
+        force: bool,
     },
 }
 

@@ -34,6 +34,7 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
         "/api/v1/album/{hash}/index",
         "/api/v1/album/{hash}/index/events",
         "/api/v1/index/events",
+        "/api/v1/index/status",
         "/api/v1/setups",
         "/api/v1/setups/ratings",
         "/file/v1/{album_hash}/{media_hash}",
@@ -56,7 +57,18 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
     let media_params = spec["paths"]["/api/v1/album/{hash}/media"]["get"]["parameters"]
         .as_array()
         .expect("media parameters");
-    for name in ["filter", "exclude", "type", "nest", "sort", "limit", "page"] {
+    for name in [
+        "filter",
+        "exclude",
+        "type",
+        "nest",
+        "sort",
+        "limit",
+        "page",
+        "created_after",
+        "created_before",
+        "offset",
+    ] {
         assert!(
             media_params
                 .iter()

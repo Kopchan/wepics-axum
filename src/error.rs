@@ -17,6 +17,8 @@ pub enum AppError {
     TooManyRequests(String),
     Unauthorized(String),
     Forbidden(String),
+    /// A signed media link was well-formed but its `exp` is in the past.
+    LinkExpired,
     Validation(ValidationErrors),
     NotImplemented(String),
     Internal(String),
@@ -42,6 +44,7 @@ impl std::fmt::Display for AppError {
             AppError::TooManyRequests(message) => write!(f, "too many requests: {message}"),
             AppError::Unauthorized(message) => write!(f, "unauthorized: {message}"),
             AppError::Forbidden(message) => write!(f, "forbidden: {message}"),
+            AppError::LinkExpired => write!(f, "media link expired"),
             AppError::Validation(errors) => write!(f, "validation failed: {errors:?}"),
             AppError::NotImplemented(message) => write!(f, "not implemented: {message}"),
             AppError::Internal(message) => write!(f, "internal error: {message}"),
@@ -60,6 +63,7 @@ impl std::error::Error for AppError {
             | AppError::TooManyRequests(_)
             | AppError::Unauthorized(_)
             | AppError::Forbidden(_)
+            | AppError::LinkExpired
             | AppError::Validation(_)
             | AppError::NotImplemented(_)
             | AppError::Internal(_) => None,
@@ -90,24 +94,36 @@ impl From<std::io::Error> for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, message, errors) = match self {
-            AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string(), None),
-            AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message, None),
-            AppError::Conflict(message) => (StatusCode::CONFLICT, message, None),
-            AppError::TooManyRequests(message) => (StatusCode::TOO_MANY_REQUESTS, message, None),
-            AppError::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message, None),
-            AppError::Forbidden(message) => (StatusCode::FORBIDDEN, message, None),
+        let (status, message, errors, code) = match self {
+            AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string(), None, None),
+            AppError::BadRequest(message) => (StatusCode::BAD_REQUEST, message, None, None),
+            AppError::Conflict(message) => (StatusCode::CONFLICT, message, None, None),
+            AppError::TooManyRequests(message) => {
+                (StatusCode::TOO_MANY_REQUESTS, message, None, None)
+            }
+            AppError::Unauthorized(message) => (StatusCode::UNAUTHORIZED, message, None, None),
+            AppError::Forbidden(message) => (StatusCode::FORBIDDEN, message, None, None),
+            AppError::LinkExpired => (
+                StatusCode::FORBIDDEN,
+                "media link expired".to_string(),
+                None,
+                Some("link_expired"),
+            ),
             AppError::Validation(errors) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation failed".to_string(),
                 Some(errors),
+                None,
             ),
-            AppError::NotImplemented(message) => (StatusCode::NOT_IMPLEMENTED, message, None),
+            AppError::NotImplemented(message) => {
+                (StatusCode::NOT_IMPLEMENTED, message, None, None)
+            }
             AppError::Internal(message) => {
                 tracing::error!("internal error: {message}");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".to_string(),
+                    None,
                     None,
                 )
             }
@@ -118,6 +134,7 @@ impl IntoResponse for AppError {
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".to_string(),
                     None,
+                    None,
                 )
             }
             AppError::Io(err) => {
@@ -126,11 +143,16 @@ impl IntoResponse for AppError {
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error".to_string(),
                     None,
+                    None,
                 )
             }
         };
 
         let mut body = json!({ "error": message, "message": message });
+        if let Some(code) = code {
+            body["code"] = json!(code);
+            body["reason"] = json!("expired");
+        }
         if let Some(errors) = errors {
             body["errors"] = json!(errors);
         }

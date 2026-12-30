@@ -45,6 +45,20 @@ pub fn verify(
         return false;
     }
 
+    signature_matches(secret, album_hash, media_hash, signature, exp)
+}
+
+/// Checks only the HMAC signature, ignoring the expiry timestamp.
+///
+/// Handlers use this before checking `exp` so an expired but authentic link
+/// can be reported separately from a forged one.
+pub fn signature_matches(
+    secret: &[u8],
+    album_hash: &str,
+    media_hash: &str,
+    signature: &str,
+    exp: i64,
+) -> bool {
     let expected = token(secret, album_hash, media_hash, exp);
     constant_time_eq(expected.as_bytes(), signature.as_bytes())
 }

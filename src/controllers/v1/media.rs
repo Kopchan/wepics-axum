@@ -16,9 +16,12 @@ use crate::tag_filter;
 
 use super::filter::{EXCLUDE_DESCRIPTION, FILTER_DESCRIPTION, parse_filters, resolve_exclude};
 use super::secure::link_expiry;
+use chrono::{SecondsFormat, Utc};
+
 use super::types::{
-    Limit, MediaItem, MediaListQuery, MediaSelection, PaginateRes, count_media, load_media_items,
-    parse_limit, parse_media_sort, parse_media_types,
+    CreatedCursor, Limit, MediaItem, MediaListQuery, MediaSelection, PaginateRes,
+    count_media, count_media_changes, latest_media_cursor, load_media_items, parse_limit,
+    parse_media_sort, parse_media_types, parse_offset,
 };
 
 /// `GET /api/v1/album/{hash}/media`.
@@ -36,6 +39,9 @@ use super::types::{
         ("nest" = Option<String>, Query, description = "Include media from descendant albums"),
         ("filter" = Option<String>, Query, description = FILTER_DESCRIPTION),
         ("exclude" = Option<String>, Query, description = EXCLUDE_DESCRIPTION),
+        ("created_after" = Option<String>, Query, description = "Creation-order cursor `<RFC3339>|<id>`: only media indexed after it"),
+        ("created_before" = Option<String>, Query, description = "Creation-order cursor `<RFC3339>|<id>`: only media indexed before it"),
+        ("offset" = Option<String>, Query, description = "Sync watermark timestamp; reports media created/deleted after it as `newCount`/`deletedCount`"),
     ),
     responses(
         (status = 200, description = "Page of media", body = PaginateRes<MediaItem>),
@@ -83,6 +89,39 @@ pub(crate) async fn list_media_page(
     if !exclude.is_empty() && !nested {
         return Err(AppError::BadRequest("exclude requires nest".to_string()));
     }
+    let created_after = query
+        .created_after
+        .as_deref()
+        .map(|raw| CreatedCursor::parse(raw, "created_after"))
+        .transpose()?;
+    let created_before = query
+        .created_before
+        .as_deref()
+        .map(|raw| CreatedCursor::parse(raw, "created_before"))
+        .transpose()?;
+    let change_offset = query
+        .offset
+        .as_deref()
+        .map(parse_offset)
+        .transpose()?;
+    let checked_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let (new_count, deleted_count) = match change_offset.as_deref() {
+        Some(offset) => {
+            count_media_changes(
+                &state.db,
+                album.id,
+                nested,
+                &types,
+                &filters,
+                &tag_filters,
+                &exclude,
+                &visible,
+                offset,
+            )
+            .await?
+        }
+        None => (0, 0),
+    };
 
     let total = count_media(
         &state.db,
@@ -93,8 +132,22 @@ pub(crate) async fn list_media_page(
         &tag_filters,
         &exclude,
         &visible,
+        created_after,
+        created_before,
     )
     .await?;
+    let latest_cursor = latest_media_cursor(
+        &state.db,
+        album.id,
+        nested,
+        &types,
+        &filters,
+        &tag_filters,
+        &exclude,
+        &visible,
+    )
+    .await?
+    .map(CreatedCursor::encode);
 
     let (limit, offset) = match limit {
         Limit::All => (None, 0),
@@ -123,12 +176,21 @@ pub(crate) async fn list_media_page(
             sorts: &sorts,
             limit,
             offset,
+            created_after,
+            created_before,
             exp: link_expiry(),
         },
     )
     .await?;
 
-    Ok(PaginateRes { total, items })
+    Ok(PaginateRes {
+        total,
+        items,
+        latest_cursor,
+        new_count: Some(new_count),
+        deleted_count: Some(deleted_count),
+        checked_at: Some(checked_at),
+    })
 }
 
 /// `GET /api/v1/album/{hash}/media/{media}`.

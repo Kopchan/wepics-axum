@@ -27,8 +27,8 @@ pub use album::{
 pub use auth::{__path_login, __path_logout, __path_signup, login, logout, signup};
 pub use file::{__path_get_file, get_file};
 pub use index::{
-    __path_all_index_events, __path_index_events, __path_start_index, IndexResponse,
-    all_index_events, index_events, start_index,
+    __path_all_index_events, __path_index_events, __path_index_status, __path_start_index,
+    IndexResponse, all_index_events, index_events, index_status, start_index,
 };
 pub use media::{__path_get_media, __path_list_media, get_media, list_media};
 pub use tags::{

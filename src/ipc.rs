@@ -125,6 +125,7 @@ fn error_response(id: Option<u64>, err: AppError) -> Response {
         AppError::TooManyRequests(message) => ("too_many_requests", 429, message),
         AppError::Unauthorized(message) => ("unauthorized", 401, message),
         AppError::Forbidden(message) => ("forbidden", 403, message),
+        AppError::LinkExpired => ("link_expired", 403, "media link expired".to_string()),
         AppError::Validation(errors) => ("validation", 422, format!("{errors:?}")),
         AppError::NotImplemented(message) => ("not_implemented", 501, message),
         AppError::Internal(message) => ("internal", 500, message),
@@ -183,6 +184,9 @@ fn media_query(params: MediaParams) -> MediaListQuery {
         rating: params.rating,
         filter: params.filter,
         exclude: params.exclude,
+        created_after: params.created_after,
+        created_before: params.created_before,
+        offset: params.offset,
     }
 }
 
@@ -263,6 +267,23 @@ async fn dispatch(
         }
         Method::TranscodePath { album, media, spec } => {
             serde_json::to_value(transcode_path(state, &album, &media, &spec).await?)
+        }
+        Method::IndexStatus => serde_json::to_value(state.index_hub().status()),
+        Method::IndexStart {
+            hash,
+            nested,
+            force,
+        } => {
+            let album = resolve_album(state, &hash).await?;
+            if !crate::access::can_view_album(&state.db, &owner, album.id).await? {
+                return Err(AppError::Forbidden("no access to this album".into()));
+            }
+            let status = crate::indexer::start(
+                state,
+                &album,
+                crate::indexer::IndexOptions { force, nested },
+            );
+            serde_json::to_value(serde_json::json!({ "sync": status.as_str() }))
         }
     };
     let result = value.map_err(|err| AppError::Internal(format!("serialize response: {err}")))?;

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path as FsPath;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 use utoipa::ToSchema;
@@ -14,15 +14,17 @@ use crate::models::{Album, AlbumAccess, Media, MediaType};
 use crate::state::AppState;
 use crate::tag_filter::{TagFilter, push as push_tag_filters};
 
-use super::filter::{MediaFilter, push_media_exclude, push_media_filters};
+use super::filter::{
+    MediaFilter, push_media_exclude, push_media_filters, push_media_filters_any_state,
+};
 
 /// Columns selected for a media item together with the album it belongs to.
 ///
 /// The album is joined in because nested requests return media from several
 /// albums and every item must say which album it came from.
-pub const MEDIA_COLUMNS: &str = "media.name, media.hash, media.\"type\", media.width, \
-     media.height, media.duration_sec, media.framerate, media.frame_count, media.date, media.size, \
-     media.rating_level, media.album_id, \
+pub const MEDIA_COLUMNS: &str = "media.id, media.created_at, media.name, media.hash, \
+     media.\"type\", media.width, media.height, media.duration_sec, media.framerate, \
+     media.frame_count, media.date, media.size, media.rating_level, media.album_id, \
      albums.hash AS album_hash, albums.path_name AS album_name, albums.path AS album_path, \
      albums.alias AS album_alias, albums.rating_level AS album_rating_level";
 
@@ -95,6 +97,14 @@ pub struct MediaListQuery {
     pub filter: Option<String>,
     /// Album hashes whose subtrees are excluded from a nested selection.
     pub exclude: Option<String>,
+    /// Creation-date cursor: only media indexed after this cursor
+    /// (`<RFC3339>|<media id>`), useful for loading newly appeared media.
+    pub created_after: Option<String>,
+    /// Creation-date cursor: only media indexed before this cursor.
+    pub created_before: Option<String>,
+    /// Sync watermark (`RFC3339`): report how many media were created or
+    /// deleted after it (`newCount` / `deletedCount`).
+    pub offset: Option<String>,
 }
 
 /// `?sign=<token>&exp=<unix timestamp>` on `/thumb/v1` and `/file/v1`.
@@ -109,6 +119,65 @@ pub struct LinkQuery {
 pub enum Limit {
     Fixed(u32),
     All,
+}
+
+/// Stable position in the media creation order stored in the index.
+///
+/// `media.created_at` has millisecond precision and is not necessarily unique
+/// for rows inserted in one batch, so `id` breaks ties. The encoded form is
+/// `<RFC3339>|<id>` and is exposed as `createdCursor` on media items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreatedCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: i64,
+}
+
+impl CreatedCursor {
+    pub fn new(created_at: DateTime<Utc>, id: i64) -> Self {
+        Self { created_at, id }
+    }
+
+    pub fn encode(self) -> String {
+        format!(
+            "{}|{}",
+            self.created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+            self.id
+        )
+    }
+
+    pub fn parse(raw: &str, field: &str) -> Result<Self, AppError> {
+        let raw = raw.trim();
+        let Some((timestamp, id)) = raw.rsplit_once('|') else {
+            return Err(AppError::BadRequest(format!(
+                "invalid `{field}` cursor `{raw}`, expected `<RFC3339>|<id>`"
+            )));
+        };
+        let created_at = DateTime::parse_from_rfc3339(timestamp)
+            .map_err(|_| {
+                AppError::BadRequest(format!(
+                    "invalid `{field}` cursor timestamp `{timestamp}`"
+                ))
+            })?
+            .with_timezone(&Utc);
+        let id = id.parse::<i64>().map_err(|_| {
+            AppError::BadRequest(format!("invalid `{field}` cursor id `{id}`"))
+        })?;
+        Ok(Self { created_at, id })
+    }
+
+    /// Formats the timestamp exactly like SQLite's `strftime('%f')` storage.
+    fn sql_timestamp(self) -> String {
+        self.created_at.to_rfc3339_opts(SecondsFormat::Millis, true)
+    }
+}
+
+/// Parses and normalizes an `offset` sync watermark to the storage format.
+pub fn parse_offset(raw: &str) -> Result<String, AppError> {
+    let offset = DateTime::parse_from_rfc3339(raw.trim())
+        .map_err(|_| AppError::BadRequest(format!("invalid `offset` timestamp `{raw}`")))?;
+    Ok(offset
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 /// Largest value accepted for a per-layer preview count.
@@ -299,6 +368,11 @@ pub struct MediaItem {
     /// Short-lived signature for the link query.
     pub sign: String,
     pub exp: i64,
+    /// When the row was first written to the index.
+    pub created_at: DateTime<Utc>,
+    /// Opaque creation-order cursor (`<RFC3339>|<id>`) usable as
+    /// `created_after` / `created_before`.
+    pub created_cursor: String,
     /// File stem without the extension.
     pub name: String,
     /// Extension without the leading dot.
@@ -339,6 +413,19 @@ pub struct MediaItem {
 pub struct PaginateRes<T> {
     pub total: i64,
     pub items: Vec<T>,
+    /// Latest creation-order cursor among matching media, present on media
+    /// lists so clients can ask for media appearing after this point.
+    #[serde(rename = "latestCursor", skip_serializing_if = "Option::is_none")]
+    pub latest_cursor: Option<String>,
+    /// Media created after the request's `offset` watermark.
+    #[serde(rename = "newCount", skip_serializing_if = "Option::is_none")]
+    pub new_count: Option<i64>,
+    /// Media soft-deleted after the request's `offset` watermark.
+    #[serde(rename = "deletedCount", skip_serializing_if = "Option::is_none")]
+    pub deleted_count: Option<i64>,
+    /// Server timestamp to pass as `offset` on the next delta check.
+    #[serde(rename = "checkedAt", skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
 }
 
 impl AlbumItem {
@@ -385,6 +472,7 @@ struct MediaParts<'a> {
     /// owning album's canonical hash (media of the album in the request path).
     /// When omitted, the owning album's alias is preferred over its hash.
     sign_album_hash: Option<&'a str>,
+    created_cursor: String,
     name: &'a str,
     hash: &'a str,
     media_type: MediaType,
@@ -417,6 +505,7 @@ impl MediaItem {
                 album: media_album(album),
                 include_album: false,
                 sign_album_hash: Some(requested_album_hash),
+                created_cursor: CreatedCursor::new(media.created_at, media.id).encode(),
                 name: &media.name,
                 hash: &media.hash,
                 media_type: media.r#type,
@@ -459,6 +548,7 @@ impl MediaItem {
                 },
                 include_album,
                 sign_album_hash: (!include_album).then_some(context_album_hash),
+                created_cursor: CreatedCursor::new(row.created_at, row.id).encode(),
                 name: &row.name,
                 hash: &row.hash,
                 media_type: row.media_type,
@@ -479,6 +569,7 @@ impl MediaItem {
             album,
             include_album,
             sign_album_hash,
+            created_cursor,
             name: raw_name,
             hash,
             media_type,
@@ -498,11 +589,18 @@ impl MediaItem {
         let sign_album_hash = sign_album_hash
             .or(album.alias.as_deref())
             .unwrap_or(&album.hash);
+        let created_at = created_cursor
+            .split_once('|')
+            .and_then(|(timestamp, _)| DateTime::parse_from_rfc3339(timestamp).ok())
+            .map(|value| value.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
 
         Self {
             hash: hash.to_string(),
             sign: state.sign_media(sign_album_hash, hash, exp),
             exp,
+            created_at,
+            created_cursor,
             name,
             ext,
             media_type: media_type_name(media_type),
@@ -1299,6 +1397,8 @@ pub fn push_album_order_exprs(builder: &mut QueryBuilder<Sqlite>, sorts: &[Album
 /// A joined media row, ready to be turned into a [`MediaItem`].
 #[derive(Debug, FromRow)]
 struct MediaRow {
+    id: i64,
+    created_at: DateTime<Utc>,
     name: String,
     hash: String,
     #[sqlx(rename = "type")]
@@ -1341,7 +1441,40 @@ pub struct MediaSelection<'a> {
     /// `None` means "no limit".
     pub limit: Option<u32>,
     pub offset: i64,
+    /// Creation-order cursor bounds (index insertion date).
+    pub created_after: Option<CreatedCursor>,
+    pub created_before: Option<CreatedCursor>,
     pub exp: i64,
+}
+
+/// Appends `(created_at, id)` cursor bounds to a media query.
+fn push_media_created_cursors(
+    builder: &mut QueryBuilder<Sqlite>,
+    after: Option<&CreatedCursor>,
+    before: Option<&CreatedCursor>,
+) {
+    if let Some(cursor) = after {
+        let timestamp = cursor.sql_timestamp();
+        builder
+            .push(" AND (media.created_at > ")
+            .push_bind(timestamp.clone())
+            .push(" OR (media.created_at = ")
+            .push_bind(timestamp)
+            .push(" AND media.id > ")
+            .push_bind(cursor.id)
+            .push("))");
+    }
+    if let Some(cursor) = before {
+        let timestamp = cursor.sql_timestamp();
+        builder
+            .push(" AND (media.created_at < ")
+            .push_bind(timestamp.clone())
+            .push(" OR (media.created_at = ")
+            .push_bind(timestamp)
+            .push(" AND media.id < ")
+            .push_bind(cursor.id)
+            .push("))");
+    }
 }
 
 /// Counts media in one album or its whole subtree.
@@ -1355,6 +1488,8 @@ pub async fn count_media(
     tag_filters: &[TagFilter],
     exclude: &[i64],
     visible: &[i64],
+    created_after: Option<CreatedCursor>,
+    created_before: Option<CreatedCursor>,
 ) -> Result<i64, AppError> {
     let mut builder = QueryBuilder::<Sqlite>::new("");
     if nested {
@@ -1379,8 +1514,115 @@ pub async fn count_media(
         push_media_visible(&mut builder, visible);
         push_media_exclude(&mut builder, exclude);
     }
+    push_media_created_cursors(&mut builder, created_after.as_ref(), created_before.as_ref());
 
     Ok(builder.build_query_scalar().fetch_one(pool).await?)
+}
+
+/// Counts media created and soft-deleted after an `offset` watermark.
+#[allow(clippy::too_many_arguments)]
+pub async fn count_media_changes(
+    pool: &SqlitePool,
+    album_id: i64,
+    nested: bool,
+    types: &[MediaType],
+    filters: &[MediaFilter],
+    tag_filters: &[TagFilter],
+    exclude: &[i64],
+    visible: &[i64],
+    offset: &str,
+) -> Result<(i64, i64), AppError> {
+    let mut created = QueryBuilder::<Sqlite>::new("");
+    let mut deleted = QueryBuilder::<Sqlite>::new("");
+    for (builder, deleted_only) in [(&mut created, false), (&mut deleted, true)] {
+        if nested {
+            builder
+                .push("WITH RECURSIVE tree(id) AS (SELECT ")
+                .push_bind(album_id)
+                .push(
+                    " UNION SELECT albums.id FROM albums JOIN tree \
+                       ON albums.parent_id = tree.id AND albums.deleted_at IS NULL) \
+                     SELECT COUNT(*) FROM media WHERE media.album_id IN (SELECT id FROM tree)",
+                );
+        } else {
+            builder
+                .push("SELECT COUNT(*) FROM media WHERE media.album_id = ")
+                .push_bind(album_id);
+        }
+        if deleted_only {
+            builder
+                .push(" AND media.deleted_at IS NOT NULL AND media.deleted_at > ")
+                .push_bind(offset.to_string());
+        } else {
+            builder
+                .push(" AND media.deleted_at IS NULL AND media.created_at > ")
+                .push_bind(offset.to_string());
+        }
+        push_media_type_filter(builder, types);
+        if deleted_only {
+            push_media_filters_any_state(builder, filters);
+        } else {
+            push_media_filters(builder, filters);
+        }
+        push_tag_filters(builder, tag_filters);
+        if nested {
+            push_media_visible(builder, visible);
+            push_media_exclude(builder, exclude);
+        }
+    }
+    let created: i64 = created.build_query_scalar().fetch_one(pool).await?;
+    let deleted: i64 = deleted.build_query_scalar().fetch_one(pool).await?;
+    Ok((created, deleted))
+}
+
+/// Newest creation-order cursor among media matching the album selection,
+/// ignoring creation cursor bounds, paging and sorting.
+#[allow(clippy::too_many_arguments)]
+pub async fn latest_media_cursor(
+    pool: &SqlitePool,
+    album_id: i64,
+    nested: bool,
+    types: &[MediaType],
+    filters: &[MediaFilter],
+    tag_filters: &[TagFilter],
+    exclude: &[i64],
+    visible: &[i64],
+) -> Result<Option<CreatedCursor>, AppError> {
+    let mut builder = QueryBuilder::<Sqlite>::new("");
+    if nested {
+        builder
+            .push("WITH RECURSIVE tree(id) AS (SELECT ")
+            .push_bind(album_id)
+            .push(
+                " UNION SELECT albums.id FROM albums JOIN tree \
+                   ON albums.parent_id = tree.id AND albums.deleted_at IS NULL) \
+                 SELECT media.created_at, media.id FROM media \
+                   JOIN albums ON albums.id = media.album_id AND albums.deleted_at IS NULL \
+                   WHERE media.deleted_at IS NULL AND media.album_id IN (SELECT id FROM tree)",
+            );
+    } else {
+        builder
+            .push("SELECT media.created_at, media.id FROM media \
+                   JOIN albums ON albums.id = media.album_id AND albums.deleted_at IS NULL \
+                   WHERE media.deleted_at IS NULL AND media.album_id = ")
+            .push_bind(album_id);
+    }
+    push_media_type_filter(&mut builder, types);
+    push_media_filters(&mut builder, filters);
+    push_tag_filters(&mut builder, tag_filters);
+    if nested {
+        push_media_visible(&mut builder, visible);
+        push_media_exclude(&mut builder, exclude);
+    }
+    builder.push(" ORDER BY media.created_at DESC, media.id DESC LIMIT 1");
+
+    #[derive(sqlx::FromRow)]
+    struct CursorRow {
+        created_at: DateTime<Utc>,
+        id: i64,
+    }
+    let row: Option<CursorRow> = builder.build_query_as().fetch_optional(pool).await?;
+    Ok(row.map(|row| CreatedCursor::new(row.created_at, row.id)))
 }
 
 /// Loads media items for one album or its whole subtree.
@@ -1420,6 +1662,11 @@ pub async fn load_media_items(
         push_media_visible(&mut builder, selection.visible);
         push_media_exclude(&mut builder, selection.exclude);
     }
+    push_media_created_cursors(
+        &mut builder,
+        selection.created_after.as_ref(),
+        selection.created_before.as_ref(),
+    );
     push_media_order(&mut builder, selection.sorts);
 
     match selection.limit {

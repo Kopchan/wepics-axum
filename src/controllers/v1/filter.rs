@@ -680,9 +680,22 @@ pub async fn resolve_exclude(pool: &SqlitePool, raw: Option<&str>) -> Result<Vec
     Ok(builder.build_query_scalar().fetch_all(pool).await?)
 }
 
-/// Appends `AND (...)` clauses for every parsed filter.
+/// Appends `AND (...)` clauses for every parsed filter on active media.
 pub fn push_media_filters(builder: &mut QueryBuilder<Sqlite>, filters: &[MediaFilter]) {
     builder.push(" AND media.deleted_at IS NULL");
+    push_media_filter_conditions(builder, filters);
+}
+
+/// Appends filter conditions without the active-row guard, so change counters
+/// can also match soft-deleted rows.
+pub fn push_media_filters_any_state(
+    builder: &mut QueryBuilder<Sqlite>,
+    filters: &[MediaFilter],
+) {
+    push_media_filter_conditions(builder, filters);
+}
+
+fn push_media_filter_conditions(builder: &mut QueryBuilder<Sqlite>, filters: &[MediaFilter]) {
     for filter in filters {
         builder.push(" AND (");
         push_condition(builder, filter);

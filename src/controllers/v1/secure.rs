@@ -31,8 +31,11 @@ pub fn verify_link(
         .exp
         .ok_or_else(|| AppError::Forbidden("missing `exp` link parameter".into()))?;
 
-    if !state.verify_media(album_hash, media_hash, token, exp) {
-        return Err(AppError::Forbidden("invalid or expired media link".into()));
+    if !state.verify_media_signature(album_hash, media_hash, token, exp) {
+        return Err(AppError::Forbidden("invalid media link".into()));
+    }
+    if exp < Utc::now().timestamp() {
+        return Err(AppError::LinkExpired);
     }
 
     Ok(exp)

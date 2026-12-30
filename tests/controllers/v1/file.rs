@@ -205,12 +205,14 @@ async fn files_require_a_valid_signature() {
 
     let expired_at = chrono::Utc::now().timestamp() - 10;
     let expired = state.sign_media("root", "media1", expired_at);
-    let (status, _, _) = send(
+    let (status, _, body) = send(
         &app,
         &format!("/file/v1/root/media1?sign={expired}&exp={expired_at}"),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "link_expired");
 
     // A token for another media hash does not unlock this file.
     let other = state.sign_media("root", "other", exp);

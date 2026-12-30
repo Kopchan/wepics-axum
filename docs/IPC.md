@@ -64,9 +64,20 @@ An unsupported `v` returns `unsupported_version` (400).
 - `album_get {hash, params}` — album info with optional child/media previews
   (`params` mirrors the REST `AlbumQuery` fields; defaults to no layers).
 - `album_children {hash, params}` — paginated direct children.
-- `album_media {hash, params}` — paginated media (`page`, `limit`, `sort`,
-  `type`, `nest`, `tag`, `filter`, `exclude`), nested by default only when
-  `nest` is set, matching REST.
+- `album_media {hash, params}` - paginated media (`page`, `limit`, `sort`,
+  `type`, `nest`, `tag`, `filter`, `exclude`, `created_after`,
+  `created_before`, `offset`), nested by default only when `nest` is set,
+  matching REST. Media items carry `createdAt` and an opaque `createdCursor`;
+  the page response carries `latestCursor`. The creation cursors are stable
+  positions in the index creation order. Passing `offset=<RFC3339>` returns
+  `newCount` (active media created after the watermark) and `deletedCount`
+  (media soft-deleted after it) plus `checkedAt`, the server timestamp to use
+  as the next `offset`.
+- `index_status` - running jobs and recently finished jobs, including nested
+  album progress, walk/indexing progress, existing/new/deleted media and album
+  counters, and how long the job has been running (`durationSecs`).
+- `index_start {hash, nested, force}` - starts a background index job for an
+  album (used by the refresh button).
 - `media_get {album, media}` — one media item.
 - `thumb_path {album, media, spec}` — resolves the cached WebP preview; on a
   miss renders it through the thumbnail pipeline and returns the absolute path.

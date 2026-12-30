@@ -622,7 +622,14 @@ pub(crate) async fn list_children_page(
         .map(|child| tree.build_item(child.id))
         .collect();
 
-    Ok(PaginateRes { total, items })
+    Ok(PaginateRes {
+        total,
+        items,
+        latest_cursor: None,
+        new_count: None,
+        deleted_count: None,
+        checked_at: None,
+    })
 }
 
 fn is_disabled(limit: Limit) -> bool {

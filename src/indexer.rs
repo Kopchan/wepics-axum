@@ -143,7 +143,21 @@ pub fn start(state: &AppState, album: &Album, options: IndexOptions) -> SyncStar
 
     tokio::spawn(async move {
         let _guard = guard;
-        let mut progress = Progress::new(hub, job_id, &album);
+        let (existing_media, existing_albums) = match baseline_counts(&state, album.id, options.nested).await {
+            Ok(counts) => counts,
+            Err(err) => {
+                tracing::warn!("cannot count existing rows for `{}`: {err}", album.hash);
+                (0, 0)
+            }
+        };
+        let mut progress = Progress::new(
+            hub,
+            job_id,
+            &album,
+            options.nested,
+            existing_media,
+            existing_albums,
+        );
         progress.publish(&album, IndexPhase::Scanning, false, None);
 
         let result = if options.nested {
@@ -166,10 +180,57 @@ pub fn start(state: &AppState, album: &Album, options: IndexOptions) -> SyncStar
     SyncStart::Started
 }
 
+/// Existing active media and descendant albums before a job starts.
+async fn baseline_counts(
+    state: &AppState,
+    album_id: i64,
+    nested: bool,
+) -> Result<(u64, u64), sqlx::Error> {
+    if nested {
+        let media: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE tree(id) AS (SELECT ?1 \
+             UNION SELECT albums.id FROM albums JOIN tree \
+               ON albums.parent_id = tree.id AND albums.deleted_at IS NULL) \
+             SELECT COUNT(*) FROM media JOIN albums ON albums.id = media.album_id \
+             WHERE media.deleted_at IS NULL AND albums.deleted_at IS NULL \
+               AND media.album_id IN (SELECT id FROM tree)",
+        )
+        .bind(album_id)
+        .fetch_one(&state.db)
+        .await?;
+        let albums: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE tree(id) AS (SELECT ?1 \
+             UNION SELECT albums.id FROM albums JOIN tree \
+               ON albums.parent_id = tree.id AND albums.deleted_at IS NULL) \
+             SELECT COUNT(*) FROM tree JOIN albums ON albums.id = tree.id \
+             WHERE albums.deleted_at IS NULL AND tree.id <> ?1",
+        )
+        .bind(album_id)
+        .fetch_one(&state.db)
+        .await?;
+        Ok((media.max(0) as u64, albums.max(0) as u64))
+    } else {
+        let media: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media WHERE album_id = ?1 AND deleted_at IS NULL",
+        )
+        .bind(album_id)
+        .fetch_one(&state.db)
+        .await?;
+        let albums: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM albums WHERE parent_id = ?1 AND deleted_at IS NULL",
+        )
+        .bind(album_id)
+        .fetch_one(&state.db)
+        .await?;
+        Ok((media.max(0) as u64, albums.max(0) as u64))
+    }
+}
+
 struct Progress {
     hub: IndexHub,
     job_id: u64,
     root_hash: String,
+    nested: bool,
     files_done: u64,
     files_total: u64,
     dirs_done: u64,
@@ -179,8 +240,16 @@ struct Progress {
     album_files_total: u64,
     album_dirs_done: u64,
     album_dirs_total: u64,
+    existing_albums: u64,
+    existing_media: u64,
     new_albums: u64,
     new_media: u64,
+    deleted_albums: u64,
+    deleted_media: u64,
+    albums_done: u64,
+    albums_total: u64,
+    walk_done: u64,
+    walk_total: u64,
     /// Rows of the album currently being scanned actually changed; reset by each
     /// `sync_one`, so every event describes only its own album.
     album_changed: bool,
@@ -190,14 +259,24 @@ struct Progress {
     current: Option<String>,
     /// When the last event was published, used to throttle per-file updates.
     published_at: Instant,
+    /// When the job started, used to report its running time.
+    started_at: Instant,
 }
 
 impl Progress {
-    fn new(hub: IndexHub, job_id: u64, album: &Album) -> Self {
+    fn new(
+        hub: IndexHub,
+        job_id: u64,
+        album: &Album,
+        nested: bool,
+        existing_media: u64,
+        existing_albums: u64,
+    ) -> Self {
         Self {
             hub,
             job_id,
             root_hash: album.hash.clone(),
+            nested,
             files_done: 0,
             files_total: 0,
             dirs_done: 0,
@@ -206,13 +285,22 @@ impl Progress {
             album_files_total: 0,
             album_dirs_done: 0,
             album_dirs_total: 0,
+            existing_albums,
+            existing_media,
             new_albums: 0,
             new_media: 0,
+            deleted_albums: 0,
+            deleted_media: 0,
+            albums_done: 0,
+            albums_total: if nested { 0 } else { 1 },
+            walk_done: 0,
+            walk_total: 0,
             album_changed: false,
             job_changed: false,
             current: None,
             // Allow the first throttled update to go out immediately.
             published_at: Instant::now() - PROGRESS_INTERVAL,
+            started_at: Instant::now(),
         }
     }
 
@@ -232,8 +320,17 @@ impl Progress {
             album_files_total: self.album_files_total,
             album_dirs_done: self.album_dirs_done,
             album_dirs_total: self.album_dirs_total,
+            nested: self.nested,
+            existing_albums: self.existing_albums,
+            existing_media: self.existing_media,
             new_albums: self.new_albums,
             new_media: self.new_media,
+            deleted_albums: self.deleted_albums,
+            deleted_media: self.deleted_media,
+            albums_done: self.albums_done,
+            albums_total: self.albums_total,
+            walk_done: self.walk_done,
+            walk_total: self.walk_total,
             // A finished job reports its whole subtree, a running one only the
             // album it is working on.
             changed: if done {
@@ -242,6 +339,7 @@ impl Progress {
                 self.album_changed
             },
             current: self.current.clone(),
+            duration_secs: self.started_at.elapsed().as_secs_f64(),
             done,
             error,
         });
@@ -281,6 +379,17 @@ impl Progress {
         self.album_files_total = self.files_total;
         self.album_dirs_done = self.dirs_done;
         self.album_dirs_total = self.dirs_total;
+        if !self.nested {
+            self.albums_total = 1;
+            self.albums_done = 1;
+        }
+        if matches!(phase, IndexPhase::Done | IndexPhase::Error) {
+            if self.albums_total == 0 {
+                self.albums_total = self.albums_done;
+            }
+            self.albums_done = self.albums_total.max(self.albums_done);
+            self.walk_done = self.walk_total.max(self.walk_done);
+        }
         self.current = None;
         self.publish(album, phase, true, error);
     }
@@ -349,8 +458,11 @@ async fn sync_one(
     source_dirs = existing_source_dirs;
     if source_dirs.is_empty() {
         if album.hash != ROOT_ALBUM_HASH {
-            let removed = soft_delete_album_tree(state, album.id).await?;
-            if removed > 0 {
+            let (removed_albums, removed_media) =
+                soft_delete_album_tree(state, album.id).await?;
+            if removed_albums > 0 || removed_media > 0 {
+                progress.deleted_albums += removed_albums;
+                progress.deleted_media += removed_media;
                 progress.mark_changed();
             }
             return Ok(AlbumSyncStats {
@@ -411,6 +523,10 @@ async fn sync_one(
     if count_totals {
         progress.files_total += media.len() as u64;
         progress.dirs_total += dirs.len() as u64;
+        if !progress.nested {
+            progress.walk_total = 1;
+            progress.walk_done = 1;
+        }
     }
     progress.publish(album, IndexPhase::Scanning, false, None);
 
@@ -487,9 +603,6 @@ async fn sync_one(
     for row in existing_dups.iter().filter(|row| row.deleted_at.is_some()) {
         deleted_history_names.insert(row.name.clone());
     }
-    let existing_names: HashSet<&str> = existing.iter().map(|row| row.name.as_str()).collect();
-    let existing_dup_names: HashSet<&str> =
-        existing_dups.iter().map(|row| row.name.as_str()).collect();
     let observed: HashSet<&str> = media.iter().map(|entry| entry.name.as_str()).collect();
 
     // Scanning and writing are interleaved: every 100 files are committed in
@@ -621,10 +734,11 @@ async fn sync_one(
         };
 
         // The first file with a given content becomes a `media` row; everything
-        // else is a duplicate. Only count genuinely new names as new media.
+        // else is a duplicate. Only count genuinely new active rows as new media
+        // (a restored soft-deleted row becomes active again and counts as new).
         if seen_hashes.insert(file.hash.clone())
-            && !existing_names.contains(entry.name.as_str())
-            && !existing_dup_names.contains(entry.name.as_str())
+            && !existing_by_name.contains_key(entry.name.as_str())
+            && !existing_dups_by_name.contains_key(entry.name.as_str())
         {
             progress.new_media += 1;
         }
@@ -649,7 +763,7 @@ async fn sync_one(
         progress.publish(album, IndexPhase::Indexing, false, None);
     }
 
-    let (children, new_albums, deleted) = {
+    let (children, new_albums, deleted, deleted_albums, deleted_media) = {
         let _write_guard = state.lock_writes().await;
         let mut tx = state
             .db
@@ -657,6 +771,8 @@ async fn sync_one(
             .await
             .map_err(|err| step("begin metadata transaction", err))?;
         let mut deleted = false;
+        let mut deleted_albums = 0_u64;
+        let mut deleted_media = 0_u64;
 
         for row in &existing {
             if !observed.contains(row.name.as_str()) {
@@ -669,7 +785,10 @@ async fn sync_one(
                 .execute(&mut *tx)
                 .await
                 .map_err(|err| step(&format!("soft-delete `{}`", row.name), err))?;
-                deleted |= removed.rows_affected() > 0;
+                if removed.rows_affected() > 0 {
+                    deleted = true;
+                    deleted_media += removed.rows_affected();
+                }
             }
         }
 
@@ -755,6 +874,7 @@ async fn sync_one(
                     .await
                     .map_err(|err| step(&format!("unhide child album `{}`", child.name), err))?;
                     deleted = true;
+                    new_albums += 1;
                     continue;
                 }
             }
@@ -857,7 +977,7 @@ async fn sync_one(
             .await
             .map_err(|err| step("select missing child subtree", err))?;
             for id in ids {
-                sqlx::query(
+                let removed_album = sqlx::query(
                     "UPDATE albums \
                      SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
                      WHERE id = ?1 AND deleted_at IS NULL",
@@ -866,7 +986,11 @@ async fn sync_one(
                 .execute(&mut *tx)
                 .await
                 .map_err(|err| step("soft-delete child album", err))?;
-                sqlx::query(
+                deleted_albums += removed_album.rows_affected();
+                if removed_album.rows_affected() > 0 {
+                    deleted = true;
+                }
+                let removed_media = sqlx::query(
                     "UPDATE media \
                      SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
                      WHERE album_id = ?1 AND deleted_at IS NULL",
@@ -875,6 +999,7 @@ async fn sync_one(
                 .execute(&mut *tx)
                 .await
                 .map_err(|err| step("soft-delete child media", err))?;
+                deleted_media += removed_media.rows_affected();
                 sqlx::query(
                     "UPDATE duplica \
                      SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -885,7 +1010,6 @@ async fn sync_one(
                 .await
                 .map_err(|err| step("soft-delete child duplicates", err))?;
             }
-            deleted = true;
         }
 
         let children: Vec<i64> = sqlx::query_scalar(
@@ -908,13 +1032,15 @@ async fn sync_one(
             .await
             .map_err(|err| step("commit metadata transaction", err))?;
 
-        (children, new_albums, deleted)
+        (children, new_albums, deleted, deleted_albums, deleted_media)
     };
 
-    if new_albums > 0 || deleted {
+    if new_albums > 0 || deleted || deleted_albums > 0 || deleted_media > 0 {
         progress.mark_changed();
     }
     progress.new_albums += new_albums;
+    progress.deleted_albums += deleted_albums;
+    progress.deleted_media += deleted_media;
     progress.current = None;
     progress.publish(album, IndexPhase::Indexing, false, None);
 
@@ -923,7 +1049,7 @@ async fn sync_one(
 
 /// Soft-deletes an album, its descendants and all of their media/duplicates.
 /// Rows keep their ids and relations; files on disk are untouched.
-async fn soft_delete_album_tree(state: &AppState, album_id: i64) -> IndexResult<u64> {
+async fn soft_delete_album_tree(state: &AppState, album_id: i64) -> IndexResult<(u64, u64)> {
     let _write_guard = state.lock_writes().await;
     let mut tx = state
         .db
@@ -941,9 +1067,10 @@ async fn soft_delete_album_tree(state: &AppState, album_id: i64) -> IndexResult<
     .fetch_all(&mut *tx)
     .await
     .map_err(|err| step("select album subtree", err))?;
-    let mut removed = 0_u64;
+    let mut removed_albums = 0_u64;
+    let mut removed_media = 0_u64;
     for id in ids {
-        removed += sqlx::query(
+        removed_albums += sqlx::query(
             "UPDATE albums \
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), indexed_at = NULL \
              WHERE id = ?1 AND deleted_at IS NULL",
@@ -953,7 +1080,7 @@ async fn soft_delete_album_tree(state: &AppState, album_id: i64) -> IndexResult<
         .await
         .map_err(|err| step("soft-delete album", err))?
         .rows_affected();
-        removed += sqlx::query(
+        removed_media += sqlx::query(
             "UPDATE media \
              SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
              WHERE album_id = ?1 AND deleted_at IS NULL",
@@ -976,7 +1103,7 @@ async fn soft_delete_album_tree(state: &AppState, album_id: i64) -> IndexResult<
     tx.commit()
         .await
         .map_err(|err| step("commit album soft delete", err))?;
-    Ok(removed)
+    Ok((removed_albums, removed_media))
 }
 
 async fn clear_album_media(
@@ -1019,6 +1146,7 @@ async fn clear_album_media(
         .await
         .map_err(|err| step("commit clear album", err))?;
     if removed > 0 {
+        progress.deleted_media += removed;
         progress.mark_changed();
     }
     Ok(())
@@ -1281,6 +1409,9 @@ async fn sync_tree(state: &AppState, album: &Album, progress: &mut Progress) -> 
     if virtual_container {
         progress.files_total = 0;
         progress.dirs_total = 0;
+        progress.walk_total = progress.walk_total.max(1);
+        progress.walk_done = progress.walk_total;
+        progress.albums_total = progress.existing_albums.saturating_add(1);
         progress.publish(album, IndexPhase::Scanning, false, None);
     } else {
         let dirs = state.album_dirs(album).await;
@@ -1299,6 +1430,8 @@ async fn sync_tree(state: &AppState, album: &Album, progress: &mut Progress) -> 
         }
         progress.files_total = files_total;
         progress.dirs_total = dirs_total;
+        progress.albums_total = dirs_total.saturating_add(1);
+        progress.walk_done = progress.walk_total.max(progress.walk_done);
         progress.publish(album, IndexPhase::Scanning, false, None);
     }
 
@@ -1320,6 +1453,7 @@ async fn sync_subtree(
     visited_dirs: &mut HashSet<PathBuf>,
 ) -> IndexResult<()> {
     let stats = sync_one(state, album, progress, false).await?;
+    progress.albums_done = progress.albums_done.saturating_add(1);
 
     for child_id in stats.children {
         if !visited_albums.insert(child_id) {
@@ -1394,6 +1528,11 @@ async fn count_tree(
     visited.insert(tokio::fs::canonicalize(dir).await?);
     let mut files = 0_u64;
     let mut dirs = 0_u64;
+    let base_walk_done = progress.walk_done;
+    let base_walk_total = progress.walk_total;
+    let mut local_walk_done = 0_u64;
+    let mut local_walk_total = 1_u64;
+    progress.walk_total = base_walk_total + local_walk_total;
 
     while let Some(current_dir) = stack.pop() {
         progress.current = current_dir
@@ -1437,6 +1576,8 @@ async fn count_tree(
                     continue;
                 }
                 dirs += 1;
+                local_walk_total += 1;
+                progress.walk_total = base_walk_total + local_walk_total;
                 stack.push(path);
             } else if metadata.is_file() && classify_path(&path, support).await.is_some() {
                 files += 1;
@@ -1448,6 +1589,9 @@ async fn count_tree(
             progress.dirs_total = dirs;
             progress.publish_throttled(album, IndexPhase::Scanning);
         }
+        local_walk_done += 1;
+        progress.walk_done = base_walk_done + local_walk_done;
+        progress.publish_throttled(album, IndexPhase::Scanning);
     }
 
     progress.files_total = files;
