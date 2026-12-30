@@ -45,11 +45,16 @@ COPY src ./src
 COPY migrations ./migrations
 COPY site ./site
 COPY wepics-paths ./wepics-paths
-# The workspace lists the launcher even though the server image does not build
-# it; Cargo needs the member manifest to resolve the workspace.
+COPY wepics-protocol ./wepics-protocol
+# The workspace lists the launcher and desktop app even though the server image
+# does not build them; Cargo needs every member manifest to resolve the
+# workspace.
 COPY wepics-launcher/Cargo.toml ./wepics-launcher/Cargo.toml
 COPY wepics-launcher/build.rs ./wepics-launcher/build.rs
 COPY wepics-launcher/src ./wepics-launcher/src
+COPY wepics-app/Cargo.toml ./wepics-app/Cargo.toml
+COPY wepics-app/build.rs ./wepics-app/build.rs
+COPY wepics-app/src ./wepics-app/src
 
 # cargo-tools.sh points the linker (and the rpath baked into the binary) at the
 # bundled tools/vips/lib, so the release binary matches the runtime layout.

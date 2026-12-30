@@ -30,14 +30,19 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "68bbb641ccfa3d4f05390
   "headless",
   "jpeg",
   "layer-effects",
+  "macos-media",
   "media",
+  "metal-backend",
   "png",
   "text-edit",
   "tooling",
   "uber-shaders",
   "virtual-list",
+  "wayland-csd-frame",
+  "wayland-csd-title",
   "webp",
   "windows-media",
+  "x11",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd", default-features = false, features = ["extra-widgets"] }
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

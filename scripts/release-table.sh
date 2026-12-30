@@ -36,6 +36,7 @@ badge() {
 
 declare -A setup=()
 declare -A portable=()
+declare -A app=()
 other=()
 scripts=()
 
@@ -59,6 +60,11 @@ for f in "$artifacts"/*; do
   esac
 
   case "$name" in
+    wepics-app_*portable_linux*x64*.tar.gz|wepics-app_*portable_linux*x86_64*.tar.gz) app[x64_linux]="$name" ;;
+    wepics-app_*portable_linux*arm64*.tar.gz|wepics-app_*portable_linux*aarch64*.tar.gz) app[arm64_linux]="$name" ;;
+    wepics-app_*portable_macos*arm64*.tar.gz|wepics-app_*portable_macos*aarch64*.tar.gz) app[arm64_macos]="$name" ;;
+    wepics-app_*portable_windows*x64*.zip|wepics-app_*portable_windows*amd64*.zip) app[x64_windows]="$name" ;;
+    wepics-app_*portable_windows*arm64*.zip) app[arm64_windows]="$name" ;;
     *portable_linux*x64*.tar.gz|*portable_linux*x86_64*.tar.gz)  portable[x64_linux]="$name" ;;
     *portable_linux*arm64*.tar.gz|*portable_linux*aarch64*.tar.gz) portable[arm64_linux]="$name" ;;
     *portable_macos*arm64*.tar.gz) portable[arm64_macos]="$name" ;;
@@ -76,6 +82,17 @@ link() {
 
 portable_cell() {
   local name="${portable[$1]:-}"
+  if [[ -z "$name" ]]; then
+    [[ "$1" == "x64_macos" ]] && printf '&mdash;'
+    return 0
+  fi
+  local label="portable tar.gz"
+  [[ "$name" == *.zip ]] && label="portable zip"
+  link "$name" "$label"
+}
+
+app_cell() {
+  local name="${app[$1]:-}"
   if [[ -z "$name" ]]; then
     [[ "$1" == "x64_macos" ]] && printf '&mdash;'
     return 0
@@ -139,6 +156,26 @@ portable_cell() {
   echo "  <tbody>"
   echo "    <tr><th>x64</th><td>$(portable_cell x64_linux)</td><td>$(portable_cell x64_windows)</td><td>$(portable_cell x64_macos)</td></tr>"
   echo "    <tr><th>arm64</th><td>$(portable_cell arm64_linux)</td><td>$(portable_cell arm64_windows)</td><td>$(portable_cell arm64_macos)</td></tr>"
+  echo "  </tbody>"
+  echo "</table>"
+  echo
+  echo "</details>"
+  echo
+  echo "<details>"
+  echo "<summary>Wepics App</summary>"
+  echo
+  echo "<table>"
+  echo "  <thead>"
+  echo "    <tr>"
+  echo "      <th></th>"
+  echo "      <th><img src=\"${devicon}/linux/linux-original.svg\" height=\"22\" alt=\"Linux\"><br>Linux</th>"
+  echo "      <th><img src=\"${devicon}/windows8/windows8-original.svg\" height=\"22\" alt=\"Windows\"><br>Windows</th>"
+  echo "      <th><img src=\"${apple}\" height=\"22\" alt=\"macOS\"><br>macOS</th>"
+  echo "    </tr>"
+  echo "  </thead>"
+  echo "  <tbody>"
+  echo "    <tr><th>x64</th><td>$(app_cell x64_linux)</td><td>$(app_cell x64_windows)</td><td>$(app_cell x64_macos)</td></tr>"
+  echo "    <tr><th>arm64</th><td>$(app_cell arm64_linux)</td><td>$(app_cell arm64_windows)</td><td>$(app_cell arm64_macos)</td></tr>"
   echo "  </tbody>"
   echo "</table>"
   echo

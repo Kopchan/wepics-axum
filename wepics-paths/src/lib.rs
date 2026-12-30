@@ -238,12 +238,12 @@ impl AppPaths {
         if self.portable {
             return self.config_dir.clone();
         }
-        sibling_subapp(&self.config_dir).unwrap_or_else(|| self.config_dir.clone())
+        sibling_subapp(self.host, &self.config_dir).unwrap_or_else(|| self.config_dir.clone())
     }
 
     /// Path of the desktop app configuration file (`app.toml`).
     pub fn app_config(&self) -> PathBuf {
-        self.app_config_dir().join(APP_CONFIG_FILE)
+        join(self.host, &self.app_config_dir(), &[APP_CONFIG_FILE])
     }
 
     /// Directory holding the desktop app's log files.
@@ -255,7 +255,7 @@ impl AppPaths {
         if self.portable {
             return self.logs_dir.clone();
         }
-        sibling_subapp(&self.logs_dir).unwrap_or_else(|| self.logs_dir.clone())
+        sibling_subapp(self.host, &self.logs_dir).unwrap_or_else(|| self.logs_dir.clone())
     }
 
     /// Path of the desktop app session file (`session.json`).
@@ -265,23 +265,25 @@ impl AppPaths {
     /// `<root>/data/app`.
     pub fn app_session_file(&self) -> PathBuf {
         if self.portable {
-            return self.data_dir.join("app").join("session.json");
+            return join(self.host, &self.data_dir, &["app", "session.json"]);
         }
         match self.host {
             HostOs::Windows | HostOs::MacOs => {
-                let app_root = sibling_subapp(&self.data_dir).unwrap_or_else(|| self.data_dir.clone());
-                app_root.join("State").join("session.json")
+                let app_root = sibling_subapp(self.host, &self.data_dir)
+                    .unwrap_or_else(|| self.data_dir.clone());
+                join(self.host, &app_root, &["State", "session.json"])
             }
             HostOs::Linux => {
                 let app_root = if self.scope == Scope::System {
-                    sibling_subapp(&self.data_dir).unwrap_or_else(|| self.data_dir.clone())
+                    sibling_subapp(self.host, &self.data_dir)
+                        .unwrap_or_else(|| self.data_dir.clone())
                 } else {
-                    self.app_logs_dir()
-                        .parent()
+                    let logs = self.app_logs_dir();
+                    logs.parent()
                         .map(Path::to_path_buf)
-                        .unwrap_or_else(|| self.app_logs_dir())
+                        .unwrap_or(logs)
                 };
-                app_root.join("session.json")
+                join(self.host, &app_root, &["session.json"])
             }
         }
     }
@@ -289,29 +291,20 @@ impl AppPaths {
 
 /// Replaces the `server`/`Server` component of a path with `app`/`App`,
 /// keeping the same case convention.
-fn sibling_subapp(path: &Path) -> Option<PathBuf> {
-    let components: Vec<_> = path.components().collect();
-    let index = components.iter().rposition(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .is_some_and(|part| part.eq_ignore_ascii_case(SERVER_NAME))
-    })?;
-    let original = components[index].as_os_str().to_str()?;
-    let replacement = if original == original.to_ascii_lowercase() {
+fn sibling_subapp(host: HostOs, path: &Path) -> Option<PathBuf> {
+    let separator = host.separator();
+    let text = path.to_string_lossy();
+    let mut components: Vec<String> = text.split(separator).map(str::to_string).collect();
+    let index = components
+        .iter()
+        .rposition(|part| part.eq_ignore_ascii_case(SERVER_NAME))?;
+    let original = components[index].clone();
+    components[index] = if original == original.to_ascii_lowercase() {
         APP_SUBAPP.to_ascii_lowercase()
     } else {
         APP_SUBAPP.to_string()
     };
-    let mut result = PathBuf::new();
-    for (position, component) in components.iter().enumerate() {
-        if position == index {
-            result.push(&replacement);
-        } else {
-            result.push(component.as_os_str());
-        }
-    }
-    Some(result)
+    Some(PathBuf::from(components.join(&separator.to_string())))
 }
 
 /// Computes the installed layout without touching the filesystem.
@@ -1337,26 +1330,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for host in [HostOs::Windows, HostOs::Linux, HostOs::MacOs] {
             let p = portable_paths(dir.path(), host);
+            let sep = host.separator();
+            let suffix = host.exe_suffix();
             assert!(p.portable);
+            let server = p.server_binary.to_string_lossy();
             assert!(
-                p.server_binary.ends_with(
-                    "wepics-server.exe"
-                        .to_string()
-                        .trim_end_matches(".exe")
-                        .to_string()
-                        + host.exe_suffix()
-                )
+                server.ends_with(&format!("{sep}wepics-server{suffix}")),
+                "{server}"
             );
+            let launcher = p.launcher_binary.to_string_lossy();
             assert!(
-                p.launcher_binary
-                    .ends_with(format!("wepics-launcher{}", host.exe_suffix()))
+                launcher.ends_with(&format!("{sep}wepics-launcher{suffix}")),
+                "{launcher}"
             );
-            assert!(p.config_dir.ends_with("data/config"));
-            assert!(p.server_config.ends_with("data/config/server.toml"));
-            assert!(p.shim_dir.ends_with("shims"));
-            assert!(p.cache_dir.ends_with("data/cache"));
-            assert!(p.site_override_dir.ends_with("site-override"));
-            assert_eq!(p.app_session_file(), dir.path().join("data/app/session.json"));
+            for (path, tail) in [
+                (&p.config_dir, vec!["data", "config"]),
+                (&p.server_config, vec!["data", "config", "server.toml"]),
+                (&p.shim_dir, vec!["shims"]),
+                (&p.cache_dir, vec!["data", "cache"]),
+                (&p.site_override_dir, vec!["site-override"]),
+            ] {
+                let tail = tail.join(&sep.to_string());
+                let value = path.to_string_lossy();
+                assert!(
+                    value.ends_with(&format!("{sep}{tail}")),
+                    "{value} should end with {tail}"
+                );
+            }
+            assert_eq!(
+                p.app_session_file(),
+                join(host, dir.path(), &["data", "app", "session.json"])
+            );
         }
     }
 
