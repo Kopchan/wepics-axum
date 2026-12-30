@@ -7545,8 +7545,62 @@ fn titlebar_center_width(s: &AppState) -> f32 {
     }
 }
 
-fn show_titlebar_breadcrumbs(s: &AppState, width: f32, leading: f32, _trailing: f32) -> bool {
+fn titlebar_controls_width(s: &AppState) -> f32 {
+    let mut width = 0.0_f32;
+    let mut count = 0usize;
+    if album_has_subalbums(s) {
+        width += approx_text_width("Nested", 11.5) + 8.0 * 2.0 + 6.0 + 28.0;
+        count += 1;
+    }
+    let sort_label = SORT_OPTIONS[s.sort_idx].0;
+    width += approx_text_width(&format!("Sort: {sort_label} ▾"), 12.0) + 11.0 * 2.0 + 4.0;
+    count += 1;
+    width += approx_text_width("View", 12.0) + 11.0 * 2.0 + 4.0;
+    count += 1;
+    width + 8.0 * count.saturating_sub(1) as f32
+}
+
+fn titlebar_left_aligned_width(
+    center_width: f32,
+    controls_width: f32,
+    width: f32,
+    leading: f32,
+    trailing: f32,
+) -> Option<f32> {
+    if width <= 0.0 {
+        return None;
+    }
+    let left_start = leading + 10.0;
+    let right_limit = width - trailing - 10.0 - controls_width - 8.0;
+    let center_left = width * 0.5 - center_width * 0.5;
+    let center_right = center_left + center_width;
+    if center_left >= left_start && center_right <= right_limit {
+        None
+    } else {
+        Some((right_limit - left_start).max(0.0))
+    }
+}
+
+fn titlebar_tabs_left_aligned_width(
+    s: &AppState,
+    width: f32,
+    leading: f32,
+    trailing: f32,
+) -> Option<f32> {
+    titlebar_left_aligned_width(
+        titlebar_center_width(s),
+        titlebar_controls_width(s),
+        width,
+        leading,
+        trailing,
+    )
+}
+
+fn show_titlebar_breadcrumbs(s: &AppState, width: f32, leading: f32, trailing: f32) -> bool {
     if s.breadcrumbs.is_empty() || width <= 0.0 {
+        return false;
+    }
+    if titlebar_tabs_left_aligned_width(s, width, leading, trailing).is_some() {
         return false;
     }
     let center_width = titlebar_center_width(s);
@@ -7707,12 +7761,26 @@ fn titlebar(
             ),
     );
 
+    let titlebar_width = s.viewport_w.get();
+    let left_aligned_width = titlebar_tabs_left_aligned_width(s, titlebar_width, leading, trailing);
+    let left_aligned = left_aligned_width.is_some();
+    let available_center_width = left_aligned_width.unwrap_or(titlebar_width);
+    let single_title_max_w = if left_aligned {
+        available_center_width.max(24.0)
+    } else {
+        320.0
+    };
+
     let mut center = row()
         .key("titlebar-center")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .h(TITLEBAR_H)
-        .justify_center()
         .items_center();
+    if left_aligned {
+        center = center.justify_start().pl(leading + 10.0);
+    } else {
+        center = center.justify_center();
+    }
 
     if s.tabs.len() <= 1 {
         let title = if s.album_display.trim().is_empty() {
@@ -7760,7 +7828,7 @@ fn titlebar(
                     .drag_preview_label(preview_label)
                     .child(
                         text(title)
-                            .max_w(320.0)
+                            .max_w(single_title_max_w)
                             .truncate()
                             .font(TextStyle::new(14.0, 700.0))
                             .color(fg),
@@ -7770,14 +7838,24 @@ fn titlebar(
         } else {
             center = center.child(
                 text(title)
-                    .max_w(320.0)
+                    .max_w(single_title_max_w)
                     .truncate()
                     .font(TextStyle::new(14.0, 700.0))
                     .color(fg),
             );
         }
     } else {
+        let tab_count = s.tabs.len() as f32;
+        let tab_width = if left_aligned {
+            let gaps = 4.0 * (tab_count - 1.0).max(0.0);
+            ((available_center_width - gaps) / tab_count.max(1.0)).clamp(64.0, TAB_WIDTH)
+        } else {
+            TAB_WIDTH
+        };
         let mut group = row().key("tab-group").h(TITLEBAR_H).items_center().gap(4.0);
+        if left_aligned {
+            group = group.max_w(available_center_width.max(1.0)).clip_x();
+        }
         for (index, tab) in s.tabs.iter().enumerate() {
             let active = index == s.active_tab;
             let tab_id = tab.id;
@@ -7831,7 +7909,7 @@ fn titlebar(
                     .label(tab_label.clone())
                     .focusable(true)
                     .hit()
-                    .w(TAB_WIDTH)
+                    .w(tab_width)
                     .h(30.0)
                     .px(6.0)
                     .gap(4.0)
@@ -11356,6 +11434,30 @@ mod tests {
             &video_item("mp4", "h264", 1000, 358, 1_000, Some(5.0), Some(1.0)),
             &estimate(0)
         ));
+    }
+
+    #[test]
+    fn titlebar_tabs_shift_left_before_right_controls() {
+        // 356px centered tabs overlap right controls on a 700px titlebar.
+        assert_eq!(
+            titlebar_left_aligned_width(356.0, 220.0, 700.0, 0.0, 0.0),
+            Some(452.0)
+        );
+        // Wide titlebar: centered tabs fit between left margin and controls.
+        assert_eq!(
+            titlebar_left_aligned_width(356.0, 220.0, 1200.0, 0.0, 0.0),
+            None
+        );
+        // Leading inset moves the left alignment boundary.
+        assert_eq!(
+            titlebar_left_aligned_width(500.0, 220.0, 700.0, 40.0, 0.0),
+            Some(412.0)
+        );
+        // Right caption/trailing inset is reserved too.
+        assert_eq!(
+            titlebar_left_aligned_width(356.0, 220.0, 700.0, 0.0, 100.0),
+            Some(352.0)
+        );
     }
 
     #[test]

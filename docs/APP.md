@@ -115,7 +115,10 @@ file (written atomically and flushed on close/quit):
   anchored to that start or end instead.
 - The album title is centered in the titlebar. Breadcrumbs appear at the left
   in a compact font when the window is wide enough; otherwise they fall back
-  to the in-content or floating breadcrumb bar.
+  to the in-content or floating breadcrumb bar. When multiple tabs no longer
+  fit centered without touching the right-side controls (`Sort`/`View`), the
+  tab strip is left-aligned instead and its width is capped at the right
+  controls, shrinking/clipping tabs if needed.
 - Breadcrumb albums and chevron-menu entries navigate normally, open in a new
   tab on middle click, and open in a new window with `Shift` + left click.
 - The `Nested` switch sits to the left of `Sort` and is off by default. Sort,
