@@ -21,8 +21,8 @@ pub use access::{
 };
 pub use album::AlbumPatch;
 pub use album::{
-    __path_get_album, __path_list_children, __path_update_album, get_album, list_children,
-    update_album,
+    __path_get_album, __path_list_children, __path_resolve_album_route, __path_update_album,
+    AlbumResolveItem, get_album, list_children, resolve_album_route, update_album,
 };
 pub use auth::{__path_login, __path_logout, __path_signup, login, logout, signup};
 pub use file::{__path_get_file, get_file};

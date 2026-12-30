@@ -126,6 +126,8 @@ pub enum Method {
         #[serde(default)]
         params: MediaParams,
     },
+    /// Resolve an album by hash, alias, folder name or title.
+    AlbumResolve { query: String },
     /// Single media item of an album.
     MediaGet { album: String, media: String },
     /// Resolve (and generate on a miss) a thumbnail file on disk.
@@ -158,6 +160,8 @@ pub enum Method {
         #[serde(default)]
         force: bool,
     },
+    /// Age-rating choices in level order (code, name, level, default preset).
+    Ratings,
     /// Context-menu data for one media item: attached tags, tag picker,
     /// recent tags and the age-rating choices.
     MediaMenu { album: String, media: String },

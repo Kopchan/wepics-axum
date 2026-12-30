@@ -67,7 +67,9 @@ An unsupported `v` returns `unsupported_version` (400).
 - `album_media {hash, params}` - paginated media (`page`, `limit`, `sort`,
   `type`, `nest`, `tag`, `filter`, `exclude`, `created_after`,
   `created_before`, `offset`, `show_hidden`), nested by default only when
-  `nest` is set, matching REST. Media items carry `createdAt` and an opaque
+  `nest` is set, matching REST. `exclude` is a comma-separated list of album
+  hashes or aliases whose subtrees are omitted from nested results and requires
+  `nest`. Media items carry `createdAt` and an opaque
   `createdCursor`; the page response carries `latestCursor`. The creation
   cursors are stable positions in the index creation order. Passing
   `offset=<RFC3339>` returns `newCount` (active media created after the
@@ -75,6 +77,12 @@ An unsupported `v` returns `unsupported_version` (400).
   the server timestamp to use as the next `offset`. `show_hidden=1` includes
   hidden media for local-owner/admin callers; other callers never see hidden
   rows.
+- `ratings` - age-rating choices in level order (`id`, `code`, `name`,
+  `description`, `color`, `level`, `preset`), used by the desktop app's filter
+  panel and blur/hide policy.
+- `album_resolve {query}` - resolves an album by hash, canonical/old alias,
+  folder name (`name`) or display title, returning `{hash, alias, name, title}`;
+  REST equivalent: `GET /api/v1/albums/resolve?query=...`.
 - `media_menu {album, media}` - context-menu data: attached tag names, visible
   tags, recently attached tags and the age-rating choices. The desktop app
   computes its own five recent tags locally from tags the user enabled/added.

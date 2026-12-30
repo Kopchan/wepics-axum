@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::filters::FilterState;
+
 pub(crate) const SESSION_VERSION: u32 = 1;
 
 fn default_version() -> u32 {
@@ -72,6 +74,8 @@ pub(crate) struct TabSession {
     pub sort: String,
     #[serde(default)]
     pub nested: bool,
+    #[serde(default)]
+    pub filters: FilterState,
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub breadcrumbs: Vec<BreadcrumbSession>,
@@ -88,6 +92,7 @@ impl Default for TabSession {
             target_size: default_size(),
             sort: default_sort(),
             nested: false,
+            filters: FilterState::default(),
             scroll_x: 0.0,
             scroll_y: 0.0,
             breadcrumbs: Vec::new(),
@@ -270,6 +275,17 @@ mod tests {
                     album: "good".into(),
                     album_display: "Good".into(),
                     sort: "-size".into(),
+                    filters: FilterState {
+                        types: vec!["img".into()],
+                        size_min_mb: 10.0,
+                        ratio_preset: "wide+".into(),
+                        album_exclusions: vec![crate::filters::AlbumExclusion {
+                            key: "album-hash".into(),
+                            label: "Album".into(),
+                            enabled: false,
+                        }],
+                        ..FilterState::default()
+                    },
                     scroll_y: 120.0,
                     ..TabSession::default()
                 },
@@ -295,6 +311,17 @@ mod tests {
         assert_eq!(parsed.windows[0].active_tab, 1);
         assert_eq!(parsed.windows[0].tabs[1].album, "blue");
         assert_eq!(parsed.windows[0].tabs[0].scroll_y, 120.0);
+        assert_eq!(parsed.windows[0].tabs[0].filters.types, vec!["img".to_string()]);
+        assert_eq!(parsed.windows[0].tabs[0].filters.size_min_mb, 10.0);
+        assert_eq!(parsed.windows[0].tabs[0].filters.ratio_preset, "wide+");
+        assert_eq!(
+            parsed.windows[0].tabs[0].filters.album_exclusions,
+            vec![crate::filters::AlbumExclusion {
+                key: "album-hash".into(),
+                label: "Album".into(),
+                enabled: false,
+            }]
+        );
     }
 
     #[test]

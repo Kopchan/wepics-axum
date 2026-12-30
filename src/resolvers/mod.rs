@@ -7,5 +7,7 @@
 mod album;
 mod media;
 
-pub(crate) use album::resolve_album;
+pub(crate) use album::{
+    resolve_album, resolve_album_by_hash_or_alias, resolve_album_reference,
+};
 pub(crate) use media::resolve_media;

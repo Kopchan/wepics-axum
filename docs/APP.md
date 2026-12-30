@@ -90,10 +90,11 @@ file (written atomically and flushed on close/quit):
 
 - every window restores its placement, backdrop, tabs and active tab;
 - each tab restores its album, display name, view mode/orientation/size mode,
-  card size, sort order, nested-media visibility, breadcrumbs and scroll
-  position;
+  card size, sort order, nested-media visibility, filters, breadcrumbs and
+  scroll position;
 - middle-clicking a breadcrumb album or subalbum link opens it in a new tab
-  with the active tab's view, sort, nested-media and other settings copied;
+  with the active tab's view, sort, nested-media, filter and other settings
+  copied; opening a new window copies the same per-tab state;
 - the titlebar has no `+` button; tabs are created from breadcrumb/subalbum
   actions (middle click or breadcrumb menu);
 - tabs are draggable between windows, close with `×` or a middle click, and a
@@ -122,8 +123,82 @@ file (written atomically and flushed on close/quit):
 - Breadcrumb albums and chevron-menu entries navigate normally, open in a new
   tab on middle click, and open in a new window with `Shift` + left click.
 - The `Nested` switch sits to the left of `Sort` and is off by default. Sort,
-  nested visibility and view settings are per-tab and are copied from the
-  active tab when opening a tab or window from a breadcrumb.
+  nested visibility, filters and view settings are per-tab and are copied from
+  the active tab when opening a tab or window from a breadcrumb.
+- `Sort` opens a two-column menu with the media sort keys from the Vue client
+  (`Name`, `Date`, `Random`, `Size`, `Height`, `Width`, `Ratio`, `Squareness`,
+  `Reacts`, `Duration`, `Bitrate`, `Framerate`) and a `Reverse` row. Choosing a
+  key applies its default direction; `Reverse` flips it for all keys except
+  `Random`. `Random` keeps a persisted seed so pagination stays stable. Existing
+  session sort strings (`-date`, `date`, `-size`, `size`, `name`, `-name`) load
+  into the matching key and direction.
+- `Filter` opens the per-tab filter panel; when filters are active, the button
+  shows the applied-filter count inside an accent-colored circular badge. The
+  panel has a `Filters` header with a `Reset` button, no section dividers, and
+  only scrolls when the window is too short to fit its content. Its six
+  sections are ordered:
+  1. **Type**: Image, Video, Animation, Audio, Vector. Five equal full-width
+     capsules with centered labels form a multi-select subset; selecting all
+     five resets the type filter to none. Right-clicking an enabled type
+     deselects all others (solo); right-clicking a disabled type selects every
+     other type. `Show hidden` sits in this section.
+  - **Exclude albums**: an input accepts an album hash, alias, folder name or
+    title. Pressing Enter resolves it (via `album_resolve` / `GET
+    /api/v1/albums/resolve`) to its canonical hash and adds a capsule under the
+    input, like tags in the media context menu. Clicking a capsule toggles it between excluded
+    (accent) and skipped (outline); skipped capsules stay visible for the tab
+    lifetime (and are persisted/copied with the tab). Hovering a skipped
+    capsule reveals a close cross on its right edge (like tabs) that removes it
+    from the exclusion history. Enabled capsules are sent
+    as the `exclude` parameter (hashes only) whenever `Nested` is on; the alert
+    under the input notes when Nested is off. In the media context menu, nested media
+    also offers `Exclude album`, which excludes that media's owning album.
+  2. **Age ratings**: every server rating has a `Default | Show | Blur | Hide`
+     segmented control, plus a separate `Unrated` row. `Default` follows the
+     rating's server preset and shows the resulting effective segment in gray;
+     the `Default` segment itself appears only when that rating has an explicit
+     override. A manually chosen segment is highlighted with the accent color. `Show`
+     leaves the card clear; `Blur` blurs the card's media
+     and smoothly unblurs it while the left mouse button is held; `Hide`
+     excludes that rating (and `Unrated` excludes unrated media) from the
+     server request with a negated `rating` list filter, so hidden items are
+     not returned. The filter also considers album-inherited ratings.
+  3. **File size**: centered label and logarithmic dual-ended slider
+     (0..2048 MiB, right end = infinity). Hovering a value under a slider end
+     replaces it in place (without changing the layout) with a numeric input
+     and monolithic `-`/`+` step-1 buttons. Values at the maximum omit the
+     bound and show as infinity.
+  4. **Megapixels**: the same logarithmic dual-ended slider (0..100 MP, right
+     end = infinity) with hover-over value controls.
+  5. **Resolution**: Vue presets (`Any resolution`, custom by axes, orientation-free
+     custom, `HD`, `FHD`, `QHD`, `4K`, `8K`, `UWFHD`, `UWQHD`, `UW5K`,
+     `DFHD`, `DQHD`, `DUHD`), a `Strict match` switch shown in the preset menu
+     only when a fixed resolution preset is selected, and `Any`/`Wide`/`Tall`
+     orientation buttons for fixed presets. Custom modes expose logarithmic
+     dual-ended width/height or long/short-side sliders (0..10000 px, right
+     end = infinity).
+  6. **Ratio**: Vue ratio presets with ratio badges (portrait, tall, square,
+     landscape, wide, ultrawide and their strict/or-wider variants), a custom
+     logarithmic dual-ended range slider allowing 0 and infinity, and custom
+     proportions with two-ended Numerator/Denominator range sliders (1..64,
+     step 0.5) whose active range fills with the accent color. Only the
+     last-dragged proportion slider keeps a range; the other collapses to a
+     single value. All filter range slider values
+     reveal a numeric input with monolithic `-`/`+` controls on hover without
+     changing the layout; the View menu's card-size value uses the same
+     hover-revealed control. Size labels use binary units (`MiB`/`GiB`).
+  All menu panels and dropdowns share the same translucent blurred background
+  and play a short fade/slide-in transition when opened; dropdowns also blur
+  the content behind them. Filter panels consume
+  clicks inside their bounds so presses do not fall through to media cards
+  behind them. Filters are serialized as the REST/IPC `type` and `filter`
+  query terms for every page, refresh, and change-check request, and are
+  persisted with the tab.
+- Cards only open media when the pointer stays near the press point; moving
+  the cursor away while holding cancels the click, which makes holding to
+  inspect blurred media convenient. For nested media, a small content-width
+  album link appears under the media title: left click navigates, middle click
+  opens a new tab, and `Shift` + left click opens a new window.
 - The `Debug` switch (also toggled with `d`) controls card debug overlays and
   the bottom-center blur HUD. Tabs are centered and labels are centered inside
   tabs.
@@ -141,9 +216,13 @@ file (written atomically and flushed on close/quit):
   and no media-type label. Metadata includes the file size in binary units
   (`KiB`/`MiB`/`GiB`), resolution, and for videos `CONTAINER/CODEC`
   (for example `MP4/H.264`, `MKV/AV1`), `WxH/fps`, bitrate and duration
-  (`5s`, `.7s`, `1m05s`, `1h03m`). If a long title would wrap metadata it is
-  truncated to half width with `…`; metadata that still needs more than two
-  lines moves under the title. Date shows the exact local date-time on hover.
+  (`5s`, `.7s`, `1m05s`, `1h03m`). Title width is budgeted against the
+  metadata using measured text widths: when a title and single-line metadata fit
+  side by side neither is truncated; otherwise metadata wraps to the narrowest
+  width that keeps it in at most two lines and the title uses the remaining
+  width (so it only truncates with `…` when actually needed); if metadata still
+  needs more than two lines beside a half-width title it moves under the title.
+  Date shows the exact local date-time on hover.
   Tags sit at the bottom-left on a single line with overflowing tags hidden and
   `…` appended. Glyphs and controls are pure white or pure black, with soft
   shadows instead of hard outlines, and contrast is computed independently for
@@ -164,7 +243,7 @@ file (written atomically and flushed on close/quit):
   option, `Left`/`Right` cycle through tag capsules, `Enter` activates the
   highlighted item, and `Right` on `Age rating` expands its sub-options
   (`Left` collapses them).
-- `View` has a `Show hidden` switch. Hidden media is invisible to everyone
+- `Filter` (in its Type section) has a `Show hidden` switch. Hidden media is invisible to everyone
   (including administrators) until an administrator enables this switch; the
   server enforces the rule and accepts `show_hidden=1` only from administrators.
 

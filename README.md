@@ -436,8 +436,10 @@ Values accept `100`, `100..200`, `100...200`, `100..`, `..200`, `<`, `<=`,
 
 Negating a nullable field also matches rows where it is missing, so
 `-date:2024-01-01..2024-12-31` keeps undated files. To drop whole album
-subtrees from a nested selection, add `?nest&exclude=<hash>,<hash>`; `/album`
-and `/childs` use `mexclude` together with `mnest`.
+subtrees from a nested selection, add `?nest&exclude=<album>,<album>` where each
+album is a hash or alias; `/album` and `/childs` use `mexclude` together with
+`mnest`. `GET /api/v1/albums/resolve?query=...` resolves a single album by hash,
+alias, folder name or title.
 
 ## Development
 

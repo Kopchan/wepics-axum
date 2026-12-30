@@ -13,6 +13,10 @@ pub fn router() -> Router<AppState> {
                 .patch(controllers::v1::update_album)
                 .post(controllers::v1::update_album),
         )
+        .route(
+            "/albums/resolve",
+            get(controllers::v1::resolve_album_route),
+        )
         .route("/album/{hash}/childs", get(controllers::v1::list_children))
         .route("/album/{hash}/media", get(controllers::v1::list_media))
         .route(

@@ -39,7 +39,7 @@ Danbooru-style meta filter. Conditions are comma-separated and ANDed; prefix `-`
 
 /// Markdown shown by Swagger UI for `exclude` / `mexclude`.
 pub const EXCLUDE_DESCRIPTION: &str = "\
-Comma-separated album hashes. Each album and its whole subtree are removed from a nested selection; requires `nest=true` on `/media`, or an enabled `mnest` layer on `/album` and `/childs`. Unknown hashes return `400`.";
+Comma-separated album hashes or aliases. Each album and its whole subtree are removed from a nested selection; requires `nest=true` on `/media`, or an enabled `mnest` layer on `/album` and `/childs`. Unknown albums return `400`.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterField {
@@ -116,6 +116,8 @@ enum FilterValue {
     Types(Vec<MediaType>),
     Exts(Vec<String>),
     Hashes(Vec<String>),
+    /// Age-rating levels; `None` represents unrated media.
+    RatingLevels(Vec<Option<i64>>),
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +188,9 @@ fn parse_term(term: &str) -> Result<MediaFilter, AppError> {
         FilterField::Type => FilterOp::Eq(FilterValue::Types(parse_types(value)?)),
         FilterField::Ext => FilterOp::Eq(FilterValue::Exts(parse_exts(value)?)),
         FilterField::Hash => FilterOp::Eq(FilterValue::Hashes(parse_hashes(value)?)),
+        FilterField::Rating if rating_is_list(value) => {
+            FilterOp::Eq(FilterValue::RatingLevels(parse_rating_levels(value)?))
+        }
         _ => parse_numeric_term(field, value, term)?,
     };
 
@@ -329,7 +334,10 @@ fn numeric_value(value: &FilterValue) -> Option<f64> {
         FilterValue::Int(value) => Some(*value as f64),
         FilterValue::Float(value) => Some(*value),
         FilterValue::Date(value) => Some(value.instant.timestamp() as f64),
-        FilterValue::Types(_) | FilterValue::Exts(_) | FilterValue::Hashes(_) => None,
+        FilterValue::Types(_)
+        | FilterValue::Exts(_)
+        | FilterValue::Hashes(_)
+        | FilterValue::RatingLevels(_) => None,
     }
 }
 
@@ -615,6 +623,54 @@ fn parse_hashes(raw: &str) -> Result<Vec<String>, AppError> {
     Ok(hashes)
 }
 
+fn rating_is_list(raw: &str) -> bool {
+    if raw.contains('/') {
+        return true;
+    }
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "none" | "null" | "unrated"
+    )
+}
+
+fn parse_rating_levels(raw: &str) -> Result<Vec<Option<i64>>, AppError> {
+    let mut levels = Vec::new();
+    for part in raw.split('/') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "invalid rating list `{raw}`, empty entry"
+            )));
+        }
+        let level = match part.to_ascii_lowercase().as_str() {
+            "none" | "null" | "unrated" => None,
+            _ => {
+                let level: i64 = part.parse().map_err(|_| {
+                    AppError::BadRequest(format!(
+                        "invalid rating `{part}`, expected a numeric level or `none`"
+                    ))
+                })?;
+                if level < 0 {
+                    return Err(AppError::BadRequest(format!(
+                        "invalid rating `{part}`, expected a non-negative level"
+                    )));
+                }
+                Some(level)
+            }
+        };
+        if !levels.contains(&level) {
+            levels.push(level);
+        }
+    }
+    if levels.is_empty() {
+        return Err(AppError::BadRequest(format!("invalid rating list `{raw}`")));
+    }
+    Ok(levels)
+}
+
+const RATING_SQL: &str = "COALESCE(media.rating_level, \
+    (SELECT album.rating_level FROM albums album WHERE album.id = media.album_id))";
+
 fn invalid(term: &str, reason: &str) -> AppError {
     AppError::BadRequest(format!("invalid filter `{term}`: {reason}"))
 }
@@ -646,17 +702,12 @@ pub async fn resolve_exclude(pool: &SqlitePool, raw: Option<&str>) -> Result<Vec
     }
 
     let mut roots = Vec::new();
-    for hash in &hashes {
-        let id: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM albums WHERE hash = ?1 AND deleted_at IS NULL")
-                .bind(hash)
-                .fetch_optional(pool)
-                .await?;
-        match id {
-            Some(id) => roots.push(id),
+    for reference in &hashes {
+        match crate::resolvers::resolve_album_by_hash_or_alias(pool, reference).await? {
+            Some(album) => roots.push(album.id),
             None => {
                 return Err(AppError::BadRequest(format!(
-                    "unknown album hash `{hash}` in exclude"
+                    "unknown album `{reference}` in exclude"
                 )));
             }
         }
@@ -721,6 +772,12 @@ pub fn push_media_exclude(builder: &mut QueryBuilder<Sqlite>, album_ids: &[i64])
 
 fn push_condition(builder: &mut QueryBuilder<Sqlite>, filter: &MediaFilter) {
     if filter.negated {
+        if filter.field == FilterField::Rating
+            && let FilterOp::Eq(FilterValue::RatingLevels(levels)) = &filter.op
+        {
+            push_rating_levels_negated(builder, levels);
+            return;
+        }
         match null_expression(filter.field) {
             Some(null) => {
                 builder.push("(").push(null).push(" OR NOT (");
@@ -780,6 +837,12 @@ fn push_positive(builder: &mut QueryBuilder<Sqlite>, filter: &MediaFilter) {
             }
             builder.push(")");
         }
+        FilterField::Rating if matches!(filter.op, FilterOp::Eq(FilterValue::RatingLevels(_))) => {
+            let FilterOp::Eq(FilterValue::RatingLevels(levels)) = &filter.op else {
+                unreachable!("rating lists are parsed as equality");
+            };
+            push_rating_levels(builder, levels);
+        }
         FilterField::Date => push_date_op(builder, &filter.op),
         _ => push_number_op(builder, field_sql(filter.field), &filter.op),
     }
@@ -801,7 +864,7 @@ fn field_sql(field: FilterField) -> &'static str {
         FilterField::Bitrate => {
             "(CASE WHEN media.duration_sec > 0 THEN media.size * 8.0 / media.duration_sec END)"
         }
-        FilterField::Rating => "media.rating_level",
+        FilterField::Rating => RATING_SQL,
         FilterField::Date | FilterField::Type | FilterField::Ext | FilterField::Hash => {
             unreachable!("handled separately")
         }
@@ -814,11 +877,65 @@ fn null_expression(field: FilterField) -> Option<&'static str> {
         FilterField::Duration => Some("media.duration_sec IS NULL"),
         FilterField::Framerate => Some("media.framerate IS NULL"),
         FilterField::Frames => Some("media.frame_count IS NULL"),
-        FilterField::Rating => Some("media.rating_level IS NULL"),
+        FilterField::Rating => Some("(media.rating_level IS NULL AND (SELECT album.rating_level FROM albums album WHERE album.id = media.album_id) IS NULL)"),
         FilterField::Ratio => Some("media.height = 0"),
         FilterField::Bitrate => Some("(media.duration_sec IS NULL OR media.duration_sec <= 0)"),
         _ => None,
     }
+}
+
+fn push_rating_levels(builder: &mut QueryBuilder<Sqlite>, levels: &[Option<i64>]) {
+    let has_unrated = levels.iter().any(Option::is_none);
+    let rated: Vec<i64> = levels.iter().filter_map(|level| *level).collect();
+    builder.push("(");
+    if !rated.is_empty() {
+        builder.push(RATING_SQL).push(" IN (");
+        for (index, level) in rated.iter().enumerate() {
+            if index > 0 {
+                builder.push(", ");
+            }
+            builder.push_bind(*level);
+        }
+        builder.push(")");
+    }
+    if has_unrated {
+        if !rated.is_empty() {
+            builder.push(" OR ");
+        }
+        builder.push(RATING_SQL).push(" IS NULL");
+    }
+    builder.push(")");
+}
+
+fn push_rating_levels_negated(builder: &mut QueryBuilder<Sqlite>, levels: &[Option<i64>]) {
+    let has_unrated = levels.iter().any(Option::is_none);
+    let rated: Vec<i64> = levels.iter().filter_map(|level| *level).collect();
+    builder.push("(");
+    if has_unrated {
+        // `-rating:30/none` excludes both the listed levels and unrated rows.
+        builder.push(RATING_SQL).push(" IS NOT NULL");
+        if !rated.is_empty() {
+            builder.push(" AND ").push(RATING_SQL).push(" NOT IN (");
+            for (index, level) in rated.iter().enumerate() {
+                if index > 0 {
+                    builder.push(", ");
+                }
+                builder.push_bind(*level);
+            }
+            builder.push(")");
+        }
+    } else {
+        // Negating a rated level keeps unrated rows unless `none` is listed.
+        builder.push(RATING_SQL).push(" IS NULL OR ").push(RATING_SQL).push(" NOT IN (");
+        for (index, level) in rated.iter().enumerate() {
+            if index > 0 {
+                builder.push(", ");
+            }
+            builder.push_bind(*level);
+        }
+        builder.push(")");
+    }
+    builder.push(")");
 }
 
 fn push_number_op(builder: &mut QueryBuilder<Sqlite>, expression: &str, op: &FilterOp) {
@@ -970,7 +1087,10 @@ fn push_bind_value(builder: &mut QueryBuilder<Sqlite>, value: &FilterValue) {
         FilterValue::Date(value) => {
             builder.push_bind(value.instant);
         }
-        FilterValue::Types(_) | FilterValue::Exts(_) | FilterValue::Hashes(_) => {
+        FilterValue::Types(_)
+        | FilterValue::Exts(_)
+        | FilterValue::Hashes(_)
+        | FilterValue::RatingLevels(_) => {
             unreachable!("list values are not numeric")
         }
     }

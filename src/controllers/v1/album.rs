@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{QueryBuilder, Sqlite};
 use utoipa::ToSchema;
 
@@ -19,7 +19,7 @@ use crate::error::AppError;
 use crate::helpers::flags::flag;
 use crate::indexer::{self, SyncStart};
 use crate::models::{Album, AlbumAccess, MediaType, natural_sort_key};
-use crate::resolvers::resolve_album;
+use crate::resolvers::{resolve_album, resolve_album_reference};
 use crate::state::AppState;
 use crate::tag_filter;
 
@@ -201,6 +201,74 @@ impl AlbumTree {
     fn content_for(&self, id: i64) -> Option<String> {
         self.content.get(&id).cloned()
     }
+}
+
+/// Minimal album reference returned by `/api/v1/albums/resolve`.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumResolveItem {
+    pub hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl AlbumResolveItem {
+    pub(crate) fn from_album(album: &Album) -> Self {
+        Self {
+            hash: album.hash.clone(),
+            alias: album.alias.clone(),
+            name: album.path_name.clone(),
+            title: album.title.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AlbumResolveQuery {
+    pub query: String,
+}
+
+pub(crate) async fn resolve_album_lookup(
+    state: &AppState,
+    query: &str,
+    viewer: &Viewer,
+) -> Result<AlbumResolveItem, AppError> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(AppError::BadRequest("query must not be empty".into()));
+    }
+    let album = resolve_album_reference(&state.db, query)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if !can_view_album(&state.db, viewer, album.id).await? {
+        return Err(AppError::NotFound);
+    }
+    Ok(AlbumResolveItem::from_album(&album))
+}
+
+/// `GET /api/v1/albums/resolve` - resolve an album by hash, alias, folder name or title.
+#[utoipa::path(
+    get,
+    path = "/api/v1/albums/resolve",
+    tag = "Albums",
+    params(
+        ("query" = String, Query, description = "Album hash, alias, folder name or title"),
+    ),
+    responses(
+        (status = 200, description = "Resolved album reference", body = AlbumResolveItem),
+        (status = 400, description = "Empty query", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album not found", body = String, content_type = "text/plain"),
+    )
+)]
+pub async fn resolve_album_route(
+    State(state): State<AppState>,
+    Query(query): Query<AlbumResolveQuery>,
+    viewer: Viewer,
+) -> Result<Json<AlbumResolveItem>, AppError> {
+    Ok(Json(resolve_album_lookup(&state, &query.query, &viewer).await?))
 }
 
 /// Editable album fields. Absent fields stay unchanged; `null` clears a

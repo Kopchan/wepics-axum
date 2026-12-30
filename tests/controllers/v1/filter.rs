@@ -251,6 +251,77 @@ async fn exclude_drops_nested_album_subtrees() {
 }
 
 #[tokio::test]
+async fn exclude_accepts_hashes_and_aliases_but_lookup_accepts_names_and_titles() {
+    let (_dir, state) = setup().await;
+    let root_id = root_album_id(&state).await;
+    let child = insert_child(&state.db, root_id, "kid", Utc::now()).await;
+    sqlx::query("UPDATE albums SET alias = 'kid-alias', title = 'Kid Title' WHERE id = ?1")
+        .bind(child.id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    insert_media(
+        &state.db,
+        root_id,
+        NewMedia {
+            name: "root.jpg",
+            hash: "root-media",
+            date: Some(at(1)),
+            size: 100,
+        },
+    )
+    .await;
+    insert_media(
+        &state.db,
+        child.id,
+        NewMedia {
+            name: "kid.jpg",
+            hash: "kid-media",
+            date: Some(at(2)),
+            size: 100,
+        },
+    )
+    .await;
+
+    let app = app(state);
+    for reference in [child.hash.as_str(), "kid-alias"] {
+        let (status, _, body) = send(
+            &app,
+            &format!("/api/v1/album/root/media?nest&limit=*&exclude={reference}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reference}");
+        assert_eq!(v1_names(&parse_v1(&body), "items"), vec!["root.jpg"], "{reference}");
+    }
+    for reference in ["kid", "Kid%20Title"] {
+        let (status, _, _) = send(
+            &app,
+            &format!("/api/v1/album/root/media?nest&limit=*&exclude={reference}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reference}");
+    }
+
+    for query in ["kid-alias", "kid", "Kid%20Title"] {
+        let (status, _, body) =
+            send(&app, &format!("/api/v1/albums/resolve?query={query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        let item = parse_v1(&body);
+        assert_eq!(item["hash"], child.hash.as_str());
+        assert_eq!(item["name"], "kid");
+        assert_eq!(item["title"], "Kid Title");
+    }
+    let (status, _, _) = send(&app, "/api/v1/albums/resolve?query=missing").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send(
+        &app,
+        "/api/v1/album/root/media?nest&limit=*&exclude=unknown-album",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+#[tokio::test]
 async fn album_filters_and_excludes_previews() {
     let (_dir, state) = setup().await;
     let root_id = root_album_id(&state).await;
@@ -325,6 +396,112 @@ async fn album_filters_and_excludes_previews() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn rating_lists_and_album_inheritance() {
+    let (_dir, state) = setup().await;
+    let root_id = root_album_id(&state).await;
+    let child = insert_child(&state.db, root_id, "plain", Utc::now()).await;
+
+    sqlx::query("UPDATE albums SET rating_level = 40 WHERE id = ?1")
+        .bind(root_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    insert_media(
+        &state.db,
+        root_id,
+        NewMedia {
+            name: "inherited.jpg",
+            hash: "inherited",
+            date: Some(at(1)),
+            size: 100,
+        },
+    )
+    .await;
+    insert_media(
+        &state.db,
+        root_id,
+        NewMedia {
+            name: "r30.jpg",
+            hash: "r30",
+            date: Some(at(2)),
+            size: 100,
+        },
+    )
+    .await;
+    insert_media(
+        &state.db,
+        root_id,
+        NewMedia {
+            name: "r50.jpg",
+            hash: "r50",
+            date: Some(at(3)),
+            size: 100,
+        },
+    )
+    .await;
+    insert_media(
+        &state.db,
+        child.id,
+        NewMedia {
+            name: "unrated.jpg",
+            hash: "unrated",
+            date: Some(at(4)),
+            size: 100,
+        },
+    )
+    .await;
+
+    for (hash, level) in [("r30", 30_i64), ("r50", 50_i64)] {
+        sqlx::query("UPDATE media SET rating_level = ?1 WHERE hash = ?2")
+            .bind(level)
+            .bind(hash)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+
+    let app = app(state);
+
+    assert_eq!(names(&app, "filter=rating:40").await, vec!["inherited.jpg"]);
+    assert_eq!(
+        names(&app, "filter=rating:30/50").await,
+        vec!["r30.jpg", "r50.jpg"]
+    );
+    assert_eq!(
+        names(&app, "filter=-rating:40/none").await,
+        vec!["r30.jpg", "r50.jpg"]
+    );
+    assert_eq!(names(&app, "filter=-rating:50").await, vec!["inherited.jpg", "r30.jpg"]);
+
+    let (status, _, body) = send(
+        &app,
+        &format!("/api/v1/album/{}/media?limit=*&filter=rating:none", child.hash),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v1_names(&parse_v1(&body), "items"), vec!["unrated.jpg"]);
+    let (status, _, body) = send(
+        &app,
+        &format!("/api/v1/album/{}/media?limit=*&filter=-rating:50", child.hash),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v1_names(&parse_v1(&body), "items"), vec!["unrated.jpg"]);
+    let (status, _, body) = send(
+        &app,
+        &format!("/api/v1/album/{}/media?limit=*&filter=-rating:50/none", child.hash),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(v1_names(&parse_v1(&body), "items").is_empty());
+
+    for bad in ["filter=rating:bad", "filter=rating:10/"] {
+        let (status, _, _) = send(&app, &format!("/api/v1/album/root/media?{bad}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
 async fn names(app: &axum::Router, query: &str) -> Vec<String> {
     let (status, _, body) = send(app, &format!("/api/v1/album/root/media?limit=*&{query}")).await;
     assert_eq!(status, StatusCode::OK, "{query}");

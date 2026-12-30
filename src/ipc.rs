@@ -190,6 +190,32 @@ fn media_query(params: MediaParams) -> MediaListQuery {
     }
 }
 
+async fn rating_items(state: &AppState) -> Result<Vec<RatingInfo>, AppError> {
+    let ratings = sqlx::query_as::<_, crate::models::AgeRating>(
+        "SELECT id, code, name, description, color, level, preset, created_at, updated_at \
+         FROM age_ratings ORDER BY level, id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    Ok(ratings
+        .into_iter()
+        .map(|rating| RatingInfo {
+            id: rating.id,
+            code: rating.code,
+            name: rating.name,
+            description: rating.description,
+            color: rating.color,
+            level: rating.level,
+            preset: match rating.preset {
+                crate::models::RatingPreset::Show => "show",
+                crate::models::RatingPreset::Blur => "blur",
+                crate::models::RatingPreset::Hide => "hide",
+            }
+            .to_string(),
+        })
+        .collect())
+}
+
 async fn media_menu_info(
     state: &AppState,
     viewer: &Viewer,
@@ -200,12 +226,7 @@ async fn media_menu_info(
         crate::controllers::v1::tags::media_tag_items(state, album, media, viewer).await?;
     let tags = crate::controllers::v1::tags::list_tag_items(state, viewer, None, 200).await?;
     let recent = crate::controllers::v1::tags::recent_tag_items(state, viewer, 5).await?;
-    let ratings = sqlx::query_as::<_, crate::models::AgeRating>(
-        "SELECT id, code, name, description, color, level, preset, created_at, updated_at \
-         FROM age_ratings ORDER BY level, id",
-    )
-    .fetch_all(&state.db)
-    .await?;
+    let ratings = rating_items(state).await?;
     Ok(MediaMenuInfo {
         attached: attached.into_iter().map(|tag| tag.name).collect(),
         tags: tags
@@ -226,23 +247,7 @@ async fn media_menu_info(
                 state: tag.state,
             })
             .collect(),
-        ratings: ratings
-            .into_iter()
-            .map(|rating| RatingInfo {
-                id: rating.id,
-                code: rating.code,
-                name: rating.name,
-                description: rating.description,
-                color: rating.color,
-                level: rating.level,
-                preset: match rating.preset {
-                    crate::models::RatingPreset::Show => "show",
-                    crate::models::RatingPreset::Blur => "blur",
-                    crate::models::RatingPreset::Hide => "hide",
-                }
-                .to_string(),
-            })
-            .collect(),
+        ratings,
     })
 }
 
@@ -302,6 +307,11 @@ async fn dispatch(
             apply_full_media_paths(state, &mut page.items, &mut cache).await;
             serde_json::to_value(page)
         }
+        Method::AlbumResolve { query } => {
+            let item =
+                crate::controllers::v1::album::resolve_album_lookup(state, &query, &owner).await?;
+            serde_json::to_value(item)
+        }
         Method::MediaGet { album, media } => {
             let mut item =
                 crate::controllers::v1::media::get_media_item(state, &album, &media, &owner)
@@ -339,6 +349,7 @@ async fn dispatch(
             );
             serde_json::to_value(serde_json::json!({ "sync": status.as_str() }))
         }
+        Method::Ratings => serde_json::to_value(rating_items(state).await?),
         Method::MediaMenu { album, media } => {
             serde_json::to_value(media_menu_info(state, &owner, &album, &media).await?)
         }

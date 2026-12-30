@@ -5,6 +5,7 @@
 //! The media wall is laid out as a justified wall or shortest-column masonry.
 
 mod config;
+mod filters;
 mod logging;
 mod session;
 
@@ -27,7 +28,14 @@ use rune::{
     WindowOptions, WindowSpec, col, el, oklch, oklcha, row, text, text_input,
 };
 use serde::Deserialize;
-use wepics_protocol::TranscodeEstimateInfo;
+use wepics_protocol::{RatingInfo, TranscodeEstimateInfo};
+
+use filters::{
+    FilterState, MEGAPIXELS_MAX, PIXELS_MAX, PROPORTION_MAX, PROPORTION_MIN, PROPORTION_STEP,
+    RATIO_MAX, RATIO_PRESETS, RESOLUTION_PRESETS, RatingPolicy, SIZE_MAX_MB, format_megapixels_label,
+    format_number, format_pixels_label, format_proportion, format_ratio_label, format_size_label,
+    log_position, log_value, ratio_preset, resolution_preset,
+};
 
 const PAD_X: f32 = 24.0;
 const PAD_Y: f32 = 16.0;
@@ -53,6 +61,249 @@ const TOKEN_EXP_CHECK_SECS: f64 = 5.0;
 const MAX_CLIPBOARD_FILE_BYTES: i64 = 50 * 1024 * 1024;
 const MEDIA_TAG_LIMIT: u32 = 200;
 const RECENT_TAG_LIMIT: usize = 5;
+pub const FILTER_EDIT_COUNT: usize = 18;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterNumberField {
+    SizeMin = 0,
+    SizeMax = 1,
+    MpMin = 2,
+    MpMax = 3,
+    WidthMin = 4,
+    WidthMax = 5,
+    HeightMin = 6,
+    HeightMax = 7,
+    LongSideMin = 8,
+    LongSideMax = 9,
+    ShortSideMin = 10,
+    ShortSideMax = 11,
+    RatioMin = 12,
+    RatioMax = 13,
+    ProportionWidthMin = 14,
+    ProportionWidthMax = 15,
+    ProportionHeightMin = 16,
+    ProportionHeightMax = 17,
+}
+
+impl FilterNumberField {
+    const ALL: [Self; FILTER_EDIT_COUNT] = [
+        Self::SizeMin,
+        Self::SizeMax,
+        Self::MpMin,
+        Self::MpMax,
+        Self::WidthMin,
+        Self::WidthMax,
+        Self::HeightMin,
+        Self::HeightMax,
+        Self::LongSideMin,
+        Self::LongSideMax,
+        Self::ShortSideMin,
+        Self::ShortSideMax,
+        Self::RatioMin,
+        Self::RatioMax,
+        Self::ProportionWidthMin,
+        Self::ProportionWidthMax,
+        Self::ProportionHeightMin,
+        Self::ProportionHeightMax,
+    ];
+
+    fn is_high(self) -> bool {
+        matches!(
+            self,
+            Self::SizeMax
+                | Self::MpMax
+                | Self::WidthMax
+                | Self::HeightMax
+                | Self::LongSideMax
+                | Self::ShortSideMax
+                | Self::RatioMax
+                | Self::ProportionWidthMax
+                | Self::ProportionHeightMax
+        )
+    }
+
+    fn has_infinity(self) -> bool {
+        matches!(
+            self,
+            Self::SizeMax
+                | Self::MpMax
+                | Self::WidthMax
+                | Self::HeightMax
+                | Self::LongSideMax
+                | Self::ShortSideMax
+                | Self::RatioMax
+        )
+    }
+
+    fn bounds(self) -> (f32, f32) {
+        match self {
+            Self::SizeMin | Self::SizeMax => (0.0, SIZE_MAX_MB),
+            Self::MpMin | Self::MpMax => (0.0, MEGAPIXELS_MAX),
+            Self::WidthMin
+            | Self::WidthMax
+            | Self::HeightMin
+            | Self::HeightMax
+            | Self::LongSideMin
+            | Self::LongSideMax
+            | Self::ShortSideMin
+            | Self::ShortSideMax => (0.0, PIXELS_MAX),
+            Self::RatioMin | Self::RatioMax => (0.0, RATIO_MAX),
+            Self::ProportionWidthMin
+            | Self::ProportionWidthMax
+            | Self::ProportionHeightMin
+            | Self::ProportionHeightMax => (PROPORTION_MIN, PROPORTION_MAX),
+        }
+    }
+
+    fn step(self) -> f32 {
+        match self {
+            Self::RatioMin | Self::RatioMax => 0.01,
+            Self::ProportionWidthMin
+            | Self::ProportionWidthMax
+            | Self::ProportionHeightMin
+            | Self::ProportionHeightMax => PROPORTION_STEP,
+            _ => 1.0,
+        }
+    }
+
+    fn value(self, filters: &FilterState) -> f32 {
+        match self {
+            Self::SizeMin => filters.size_min_mb,
+            Self::SizeMax => filters.size_max_mb,
+            Self::MpMin => filters.megapixels_min,
+            Self::MpMax => filters.megapixels_max,
+            Self::WidthMin => filters.width_min,
+            Self::WidthMax => filters.width_max,
+            Self::HeightMin => filters.height_min,
+            Self::HeightMax => filters.height_max,
+            Self::LongSideMin => filters.resolution_min,
+            Self::LongSideMax => filters.resolution_max,
+            Self::ShortSideMin => filters.short_side_min,
+            Self::ShortSideMax => filters.short_side_max,
+            Self::RatioMin => filters.ratio_min,
+            Self::RatioMax => filters.ratio_max,
+            Self::ProportionWidthMin => filters.proportion_width_range().0,
+            Self::ProportionWidthMax => filters.proportion_width_range().1,
+            Self::ProportionHeightMin => filters.proportion_height_range().0,
+            Self::ProportionHeightMax => filters.proportion_height_range().1,
+        }
+    }
+
+    fn display(self, filters: &FilterState) -> String {
+        let value = self.value(filters);
+        let (_, max) = self.bounds();
+        if self.has_infinity() && value >= max - 0.0001 {
+            return "∞".to_string();
+        }
+        match self {
+            Self::SizeMin | Self::SizeMax | Self::WidthMin | Self::WidthMax
+            | Self::HeightMin | Self::HeightMax | Self::LongSideMin | Self::LongSideMax
+            | Self::ShortSideMin | Self::ShortSideMax => format!("{}", value.round() as i64),
+            Self::MpMin | Self::MpMax => format_number(f64::from(value), 1),
+            Self::RatioMin | Self::RatioMax => format_number(f64::from(value), 2),
+            Self::ProportionWidthMin
+            | Self::ProportionWidthMax
+            | Self::ProportionHeightMin
+            | Self::ProportionHeightMax => format_proportion(value),
+        }
+    }
+
+    fn set(self, filters: &mut FilterState, value: f32) {
+        let (min, max) = self.bounds();
+        let value = if value.is_finite() {
+            value.clamp(min, max)
+        } else {
+            min
+        };
+        match self {
+            Self::SizeMin => {
+                filters.size_min_mb = value.round().min(filters.size_max_mb);
+            }
+            Self::SizeMax => {
+                filters.size_max_mb = value.round().max(filters.size_min_mb);
+            }
+            Self::MpMin => {
+                let value = (value * 10.0).round() / 10.0;
+                filters.megapixels_min = value.min(filters.megapixels_max);
+            }
+            Self::MpMax => {
+                let value = (value * 10.0).round() / 10.0;
+                filters.megapixels_max = value.max(filters.megapixels_min);
+            }
+            Self::WidthMin => filters.width_min = value.round().min(filters.width_max),
+            Self::WidthMax => filters.width_max = value.round().max(filters.width_min),
+            Self::HeightMin => filters.height_min = value.round().min(filters.height_max),
+            Self::HeightMax => filters.height_max = value.round().max(filters.height_min),
+            Self::LongSideMin => filters.resolution_min = value.round().min(filters.resolution_max),
+            Self::LongSideMax => filters.resolution_max = value.round().max(filters.resolution_min),
+            Self::ShortSideMin => {
+                filters.short_side_min = value.round().min(filters.short_side_max)
+            }
+            Self::ShortSideMax => {
+                filters.short_side_max = value.round().max(filters.short_side_min)
+            }
+            Self::RatioMin => {
+                let value = (value * 100.0).round() / 100.0;
+                filters.ratio_min = value.min(filters.ratio_max);
+            }
+            Self::RatioMax => {
+                let value = (value * 100.0).round() / 100.0;
+                filters.ratio_max = value.max(filters.ratio_min);
+            }
+            Self::ProportionWidthMin => {
+                let value = snap_proportion(value);
+                let high = filters.proportion_width_range().1;
+                filters.proportion_width = value.min(high);
+                filters.proportion_width_high = Some(high);
+                collapse_proportion(&mut filters.proportion_height, &mut filters.proportion_height_high);
+            }
+            Self::ProportionWidthMax => {
+                let value = snap_proportion(value);
+                let low = filters.proportion_width_range().0;
+                filters.proportion_width = low;
+                filters.proportion_width_high = Some(value.max(low));
+                collapse_proportion(&mut filters.proportion_height, &mut filters.proportion_height_high);
+            }
+            Self::ProportionHeightMin => {
+                let value = snap_proportion(value);
+                let high = filters.proportion_height_range().1;
+                filters.proportion_height = value.min(high);
+                filters.proportion_height_high = Some(high);
+                collapse_proportion(&mut filters.proportion_width, &mut filters.proportion_width_high);
+            }
+            Self::ProportionHeightMax => {
+                let value = snap_proportion(value);
+                let low = filters.proportion_height_range().0;
+                filters.proportion_height = low;
+                filters.proportion_height_high = Some(value.max(low));
+                collapse_proportion(&mut filters.proportion_width, &mut filters.proportion_width_high);
+            }
+        }
+    }
+}
+
+fn snap_proportion(value: f32) -> f32 {
+    ((value.clamp(PROPORTION_MIN, PROPORTION_MAX)) * 2.0).round() / 2.0
+}
+
+fn collapse_proportion(low: &mut f32, high: &mut Option<f32>) {
+    let current_high = high.unwrap_or(*low).max(*low);
+    let single = if (current_high - *low).abs() < f32::EPSILON {
+        *low
+    } else {
+        snap_proportion((*low + current_high) * 0.5)
+    };
+    *low = single;
+    *high = Some(single);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterAxis {
+    Width,
+    Height,
+    LongSide,
+    ShortSide,
+}
 
 static REFRESH_ICON: Icon = Icon {
     name: "wepics-refresh",
@@ -61,12 +312,17 @@ static REFRESH_ICON: Icon = Icon {
 };
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AlbumRef {
     hash: String,
     #[serde(default)]
     alias: Option<String>,
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     path: Option<String>,
+    #[serde(default)]
+    rating_level: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -156,15 +412,6 @@ struct TagInfo {
     name: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RatingInfo {
-    id: i64,
-    code: String,
-    name: String,
-    level: i64,
-}
-
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MediaMenuInfo {
@@ -194,6 +441,7 @@ enum MediaMenuNav {
 enum MediaMenuAction {
     OpenWith,
     ToggleHidden,
+    ExcludeAlbum,
     RatingToggle,
     RatingNone,
     Rating { id: i64, level: i64 },
@@ -229,6 +477,51 @@ struct MediaPage {
     deleted_count: i64,
     #[serde(default, rename = "checkedAt")]
     checked_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlbumLookupInfo {
+    hash: String,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+impl AlbumLookupInfo {
+    fn display_label(&self) -> String {
+        album_display_label(
+            self.title.as_deref(),
+            &self.name,
+            self.alias.as_deref(),
+            &self.hash,
+        )
+    }
+}
+
+fn album_display_label(
+    title: Option<&str>,
+    name: &str,
+    alias: Option<&str>,
+    hash: &str,
+) -> String {
+    title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let name = name.trim();
+            (!name.is_empty()).then_some(name)
+        })
+        .or_else(|| {
+            alias
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or(hash)
+        .to_string()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -295,6 +588,16 @@ struct RefreshedMedia {
     items: Vec<MediaItem>,
     total: i64,
     checked_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MediaQuerySpec {
+    sort: String,
+    media_type: Option<String>,
+    filter: Option<String>,
+    exclude: Option<String>,
+    nested: bool,
+    show_hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,7 +749,10 @@ struct TabState {
     fit_mode: FitMode,
     target_size: f32,
     sort_idx: usize,
+    sort_descending: bool,
+    sort_seed: Option<i64>,
     nested: bool,
+    filters: FilterState,
     scroll_x: f32,
     scroll_y: f32,
     breadcrumbs: Vec<Breadcrumb>,
@@ -456,6 +762,7 @@ struct TabState {
     album_syncing: bool,
     album_direct_media: i64,
     album_nested_media: i64,
+    album_rating_level: Option<i64>,
     media_loaded: bool,
     media_error: Option<String>,
     items: Vec<MediaItem>,
@@ -484,10 +791,10 @@ impl TabState {
         } else {
             FitMode::FillWindow
         };
-        let sort_idx = SORT_OPTIONS
-            .iter()
-            .position(|(_, query)| *query == session.sort)
-            .unwrap_or(0);
+        let (sort_idx, sort_descending, mut sort_seed) = parse_sort_session(&session.sort);
+        if SORT_OPTIONS[sort_idx].key == "random" && sort_seed.is_none() {
+            sort_seed = Some(new_random_seed());
+        }
         Self {
             id,
             album: session.album,
@@ -501,7 +808,10 @@ impl TabState {
             fit_mode,
             target_size: session.target_size.clamp(CARD_MIN_SIZE, CARD_MAX_SIZE),
             sort_idx,
+            sort_descending,
+            sort_seed,
             nested: session.nested,
+            filters: session.filters.normalized(),
             scroll_x: session.scroll_x.max(0.0),
             scroll_y: session.scroll_y.max(0.0),
             breadcrumbs: session
@@ -515,6 +825,7 @@ impl TabState {
             album_syncing: false,
             album_direct_media: 0,
             album_nested_media: 0,
+            album_rating_level: None,
             media_loaded: false,
             media_error: None,
             items: Vec::new(),
@@ -547,8 +858,9 @@ impl TabState {
             }
             .to_string(),
             target_size: self.target_size,
-            sort: SORT_OPTIONS[self.sort_idx].1.to_string(),
+            sort: sort_query_string(self.sort_idx, self.sort_descending, self.sort_seed),
             nested: self.nested,
+            filters: self.filters.clone(),
             scroll_x: self.scroll_x,
             scroll_y: self.scroll_y,
             breadcrumbs: self
@@ -796,19 +1108,95 @@ impl AppShared {
     }
 }
 
-const SORT_OPTIONS: &[(&str, &str)] = &[
-    ("Newest", "-date"),
-    ("Oldest", "date"),
-    ("Largest", "-size"),
-    ("Smallest", "size"),
-    ("Name A-Z", "name"),
-    ("Name Z-A", "-name"),
+#[derive(Clone, Copy)]
+struct SortOption {
+    label: &'static str,
+    key: &'static str,
+    /// Direction used when the field is first chosen, matching Vue's `reverse` metadata.
+    default_descending: bool,
+}
+
+const SORT_OPTIONS: &[SortOption] = &[
+    SortOption { label: "Name", key: "name", default_descending: false },
+    SortOption { label: "Date", key: "date", default_descending: true },
+    SortOption { label: "Random", key: "random", default_descending: false },
+    SortOption { label: "Size", key: "size", default_descending: true },
+    SortOption { label: "Height", key: "height", default_descending: true },
+    SortOption { label: "Width", key: "width", default_descending: true },
+    SortOption { label: "Ratio", key: "ratio", default_descending: true },
+    SortOption { label: "Squareness", key: "square", default_descending: false },
+    SortOption { label: "Reacts", key: "reacts", default_descending: true },
+    SortOption { label: "Duration", key: "duration", default_descending: true },
+    SortOption { label: "Bitrate", key: "bitrate", default_descending: true },
+    SortOption { label: "Framerate", key: "framerate", default_descending: true },
 ];
+
+fn parse_sort_session(raw: &str) -> (usize, bool, Option<i64>) {
+    let raw = raw.trim();
+    let (descending, rest) = match raw.strip_prefix('-') {
+        Some(rest) if !rest.is_empty() => (true, rest),
+        _ => (false, raw),
+    };
+    let (name, special) = match rest.split_once(':') {
+        Some((name, special)) => (name, Some(special)),
+        None => (rest, None),
+    };
+    let index = SORT_OPTIONS
+        .iter()
+        .position(|option| option.key.eq_ignore_ascii_case(name.trim()))
+        .unwrap_or(1);
+    let option = &SORT_OPTIONS[index];
+    if option.key == "random" {
+        let seed = special.and_then(|value| value.trim().parse::<i64>().ok());
+        (index, false, seed)
+    } else {
+        (index, descending, None)
+    }
+}
+
+fn sort_query_string(index: usize, descending: bool, seed: Option<i64>) -> String {
+    let option = &SORT_OPTIONS[index.min(SORT_OPTIONS.len() - 1)];
+    if option.key == "random" {
+        format!("random:{}", seed.unwrap_or(1))
+    } else if descending {
+        format!("-{}", option.key)
+    } else {
+        option.key.to_string()
+    }
+}
+
+fn new_random_seed() -> i64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    100_000 + (nanos % 900_000) as i64
+}
 
 fn smooth_interactive(el: El) -> El {
     let curve = || Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT);
     el.hover_motion(curve(), curve())
         .press_motion(curve(), curve())
+}
+
+fn menu_surface_bg(dark: bool) -> rune::Color {
+    if dark {
+        oklcha(0.10, 0.004, 265.0, 0.78)
+    } else {
+        oklcha(0.98, 0.002, 265.0, 0.84)
+    }
+}
+
+fn menu_surface_border() -> rune::Color {
+    oklcha(0.5, 0.0, 0.0, 0.16)
+}
+
+fn menu_transition(el: El) -> El {
+    el.transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+        .transition_motion(
+            Curve::tween(0.16, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
 }
 
 fn subtle_hover_fill(dark: bool) -> rune::Color {
@@ -860,6 +1248,7 @@ struct AlbumNode {
     path_name: String,
     title: Option<String>,
     path: Option<String>,
+    rating_level: Option<i64>,
     ancestors: Option<Vec<AlbumNode>>,
     children: Option<Vec<AlbumNode>>,
     stats: AlbumStatsNode,
@@ -896,6 +1285,7 @@ struct FetchedAlbum {
     syncing: bool,
     direct_media: i64,
     nested_media: i64,
+    rating_level: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -904,14 +1294,17 @@ enum Job {
         tab_id: u64,
         album: String,
     },
+    AlbumResolve {
+        tab_id: u64,
+        seq: u64,
+        query: String,
+    },
     Page {
         tab_id: u64,
         epoch: u64,
         album: String,
         page: u32,
-        sort: &'static str,
-        nested: bool,
-        show_hidden: bool,
+        query: MediaQuerySpec,
     },
     Thumb {
         tab_id: u64,
@@ -1000,20 +1393,17 @@ enum Job {
         epoch: u64,
         album: String,
         offset: String,
-        sort: &'static str,
-        nested: bool,
-        show_hidden: bool,
+        query: MediaQuerySpec,
     },
     RefreshAll {
         tab_id: u64,
         epoch: u64,
         album: String,
         pages: u32,
-        sort: &'static str,
-        nested: bool,
-        show_hidden: bool,
+        query: MediaQuerySpec,
         reason: RefreshReason,
     },
+    Ratings,
 }
 
 #[derive(Clone, Debug)]
@@ -1347,6 +1737,7 @@ fn build_fetched_album(
         }),
         direct_media: root.stats.direct.medias_count,
         nested_media: root.stats.nested.medias_count,
+        rating_level: root.rating_level,
     }
 }
 
@@ -2201,6 +2592,7 @@ struct AppState {
     album_syncing: bool,
     album_direct_media: i64,
     album_nested_media: i64,
+    album_rating_level: Option<i64>,
     media_loaded: bool,
     media_error: Option<String>,
     last_sync_poll: f64,
@@ -2228,10 +2620,26 @@ struct AppState {
     status: String,
     target_size: f32,
     card_size_edit: TextEdit,
+    card_size_hover: bool,
     layout_target: f32,
     sort_idx: usize,
+    sort_descending: bool,
+    sort_seed: Option<i64>,
     nested: bool,
+    filters: FilterState,
+    ratings: Vec<RatingInfo>,
+    ratings_loaded: bool,
+    ratings_in_flight: bool,
     sort_open: bool,
+    filter_open: bool,
+    filter_resolution_open: bool,
+    filter_ratio_open: bool,
+    filter_edits: [TextEdit; FILTER_EDIT_COUNT],
+    filter_hover_number: Option<FilterNumberField>,
+    filter_album_input: TextEdit,
+    filter_album_error: Option<String>,
+    filter_album_lookup_seq: u64,
+    blur_revealed: Option<String>,
     settings_open: bool,
     show_debug: bool,
     show_hidden: bool,
@@ -2359,6 +2767,7 @@ impl AppState {
             album_syncing: active.album_syncing,
             album_direct_media: active.album_direct_media,
             album_nested_media: active.album_nested_media,
+            album_rating_level: active.album_rating_level,
             media_loaded: active.media_loaded,
             media_error: active.media_error.clone(),
             last_sync_poll: -100.0,
@@ -2386,10 +2795,26 @@ impl AppState {
             status: "Starting…".to_string(),
             target_size: active.target_size,
             card_size_edit,
+            card_size_hover: false,
             layout_target: 0.0,
             sort_idx: active.sort_idx,
+            sort_descending: active.sort_descending,
+            sort_seed: active.sort_seed,
             nested: active.nested,
+            filters: active.filters.clone(),
+            ratings: Vec::new(),
+            ratings_loaded: false,
+            ratings_in_flight: false,
             sort_open: false,
+            filter_open: false,
+            filter_resolution_open: false,
+            filter_ratio_open: false,
+            filter_edits: std::array::from_fn(|_| TextEdit::new("")),
+            filter_hover_number: None,
+            filter_album_input: TextEdit::new(""),
+            filter_album_error: None,
+            filter_album_lookup_seq: 0,
+            blur_revealed: None,
             settings_open: false,
             show_debug,
             show_hidden,
@@ -2432,27 +2857,65 @@ impl AppState {
         }
     }
 
+    fn media_query_spec(&self) -> MediaQuerySpec {
+        MediaQuerySpec {
+            sort: sort_query_string(self.sort_idx, self.sort_descending, self.sort_seed),
+            media_type: self.filters.media_type_param(),
+            filter: self.filters.filter_param(&self.ratings),
+            exclude: self
+                .nested
+                .then(|| self.filters.exclude_param())
+                .flatten(),
+            nested: self.nested,
+            show_hidden: self.show_hidden,
+        }
+    }
+
+    fn effective_rating_level(&self, item: &MediaItem) -> Option<i64> {
+        item.rating_level
+            .or_else(|| item.album.as_ref().and_then(|album| album.rating_level))
+            .or(self.album_rating_level)
+    }
+
+    fn effective_rating_policy(&self, item: &MediaItem) -> RatingPolicy {
+        self.filters
+            .policy_for_level(&self.ratings, self.effective_rating_level(item))
+    }
+
+    fn apply_filter_change(&mut self, tx: &mut Tx) {
+        self.filters = self.filters.clone().normalized();
+        self.sync_filter_edits();
+        self.save_active_tab_meta();
+        self.sync_window_session();
+        self.reset_media(tx);
+    }
+
     fn request_page(&mut self, page: u32) {
         if self.page_in_flight {
             return;
         }
         self.page_in_flight = true;
-        self.status = format!("Loading page {page}…");
+        self.status = format!("Loading page {page}:");
+        let query = self.media_query_spec();
         if let Some(tx) = &self.job_tx {
             let _ = tx.send(Job::Page {
                 tab_id: self.active_tab_id,
                 epoch: self.media_epoch,
                 album: self.album.clone(),
                 page,
-                sort: SORT_OPTIONS[self.sort_idx].1,
-                nested: self.nested,
-                show_hidden: self.show_hidden,
+                query,
             });
         }
     }
 
-    fn apply_page(&mut self, album: &str, sort: &str, requested_page: u32, page: MediaPage) {
-        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort {
+    fn apply_page(
+        &mut self,
+        album: &str,
+        query: &MediaQuerySpec,
+        requested_page: u32,
+        page: MediaPage,
+    ) {
+        if self.album != album || self.media_query_spec() != *query {
             return;
         }
         self.page_in_flight = false;
@@ -2522,9 +2985,7 @@ impl AppState {
                 epoch: self.media_epoch,
                 album: self.album.clone(),
                 pages,
-                sort: SORT_OPTIONS[self.sort_idx].1,
-                nested: self.nested,
-                show_hidden: self.show_hidden,
+                query: self.media_query_spec(),
                 reason,
             });
             tx.instant();
@@ -2534,14 +2995,13 @@ impl AppState {
     fn apply_refreshed_media(
         &mut self,
         album: &str,
-        sort: &str,
-        nested: bool,
+        query: &MediaQuerySpec,
         pages: u32,
         _reason: RefreshReason,
         refreshed: RefreshedMedia,
         tx: &mut Tx,
     ) {
-        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort || self.nested != nested {
+        if self.album != album || self.media_query_spec() != *query {
             return;
         }
         self.refresh_in_flight = false;
@@ -2573,8 +3033,8 @@ impl AppState {
         tx.instant();
     }
 
-    fn fail_refresh(&mut self, album: &str, sort: &str, nested: bool, _reason: RefreshReason) {
-        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort || self.nested != nested {
+    fn fail_refresh(&mut self, album: &str, query: &MediaQuerySpec, _reason: RefreshReason) {
+        if self.album != album || self.media_query_spec() != *query {
             return;
         }
         self.refresh_in_flight = false;
@@ -2601,9 +3061,7 @@ impl AppState {
                 epoch: self.media_epoch,
                 album: self.album.clone(),
                 offset,
-                sort: SORT_OPTIONS[self.sort_idx].1,
-                nested: self.nested,
-                show_hidden: self.show_hidden,
+                query: self.media_query_spec(),
             });
         }
     }
@@ -2611,14 +3069,13 @@ impl AppState {
     fn apply_media_changes(
         &mut self,
         album: &str,
-        sort: &str,
-        nested: bool,
+        query: &MediaQuerySpec,
         offset: &str,
         new_count: i64,
         deleted_count: i64,
         tx: &mut Tx,
     ) {
-        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort || self.nested != nested {
+        if self.album != album || self.media_query_spec() != *query {
             return;
         }
         self.changes_check_in_flight = false;
@@ -2644,8 +3101,8 @@ impl AppState {
         }
     }
 
-    fn fail_changes_check(&mut self, album: &str, sort: &str, nested: bool, tx: &mut Tx) {
-        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort || self.nested != nested {
+    fn fail_changes_check(&mut self, album: &str, query: &MediaQuerySpec, tx: &mut Tx) {
+        if self.album != album || self.media_query_spec() != *query {
             return;
         }
         self.changes_check_in_flight = false;
@@ -2845,8 +3302,14 @@ impl AppState {
             .or_else(|| self.index_active.first())
     }
 
-    fn set_failed_page(&mut self, album: &str, sort: &str, requested_page: u32, err: &str) {
-        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort {
+    fn set_failed_page(
+        &mut self,
+        album: &str,
+        query: &MediaQuerySpec,
+        requested_page: u32,
+        err: &str,
+    ) {
+        if self.album != album || self.media_query_spec() != *query {
             return;
         }
         self.page_in_flight = false;
@@ -2907,6 +3370,7 @@ impl AppState {
         self.titlebar_scrolled = false;
         self.titlebar_hidden = false;
         self.sort_open = false;
+        self.blur_revealed = None;
         self.media_menu = None;
         self.hovered_media_date = None;
         self.pending_scroll_restore = None;
@@ -2948,6 +3412,29 @@ impl AppState {
         ))
     }
 
+    fn apply_ratings(&mut self, ratings: Vec<RatingInfo>, tx: &mut Tx) {
+        let old_query = self.media_query_spec();
+        self.ratings = ratings;
+        self.ratings_loaded = true;
+        self.ratings_in_flight = false;
+        let new_query = self.media_query_spec();
+        if self.started
+            && old_query != new_query
+            && (self.media_loaded || self.page_in_flight || !self.items.is_empty())
+        {
+            self.reset_media(tx);
+        } else {
+            self.sync_filter_edits();
+            tx.instant();
+        }
+    }
+
+    fn fail_ratings(&mut self, tx: &mut Tx) {
+        self.ratings_loaded = true;
+        self.ratings_in_flight = false;
+        tx.instant();
+    }
+
     fn apply_album_info(&mut self, album: &str, meta: FetchedAlbum) -> bool {
         if self.album != album {
             return false;
@@ -2960,6 +3447,7 @@ impl AppState {
             syncing,
             direct_media,
             nested_media,
+            rating_level,
         } = meta;
         let old_direct = self.album_direct_media;
         let old_nested = self.album_nested_media;
@@ -2974,6 +3462,7 @@ impl AppState {
         self.album_syncing = syncing;
         self.album_direct_media = direct_media;
         self.album_nested_media = nested_media;
+        self.album_rating_level = rating_level;
         self.breadcrumb_menu = None;
         self.breadcrumb_zone_hover = false;
         self.breadcrumb_bar_hover = false;
@@ -2988,6 +3477,7 @@ impl AppState {
             tab.album_syncing = self.album_syncing;
             tab.album_direct_media = self.album_direct_media;
             tab.album_nested_media = self.album_nested_media;
+            tab.album_rating_level = self.album_rating_level;
         }
         let stats_changed = old_direct != direct_media || old_nested != nested_media;
         let sync_finished = was_syncing && !syncing;
@@ -3018,12 +3508,18 @@ impl AppState {
         self.album_syncing = false;
         self.album_direct_media = 0;
         self.album_nested_media = 0;
+        self.album_rating_level = None;
         self.last_sync_poll = -100.0;
         self.breadcrumb_menu = None;
         self.breadcrumb_zone_hover = false;
         self.breadcrumb_bar_hover = false;
         self.breadcrumb_reveal_until = None;
         self.breadcrumb_scrolled_hidden = false;
+        self.filter_open = false;
+        self.filter_resolution_open = false;
+        self.filter_ratio_open = false;
+        self.filter_hover_number = None;
+        self.filter_album_error = None;
         self.status = format!("Loading album `{}`…", self.album);
         tracing::info!(target: "core", album = %self.album, "album selected");
         self.reset_media(tx);
@@ -3100,12 +3596,322 @@ impl AppState {
             return;
         }
         self.sort_idx = idx;
+        self.sort_descending = SORT_OPTIONS[idx].default_descending;
+        if SORT_OPTIONS[idx].key == "random" && self.sort_seed.is_none() {
+            self.sort_seed = Some(new_random_seed());
+        } else if SORT_OPTIONS[idx].key != "random" {
+            self.sort_seed = None;
+        }
         self.sort_open = false;
-        self.status = format!("Sort: {}", SORT_OPTIONS[idx].0);
-        tracing::info!(target: "core", sort = SORT_OPTIONS[idx].1, "sort changed");
+        let query = sort_query_string(self.sort_idx, self.sort_descending, self.sort_seed);
+        self.status = format!("Sort: {}", SORT_OPTIONS[idx].label);
+        tracing::info!(target: "core", sort = %query, "sort changed");
         self.reset_media(tx);
         self.save_active_tab();
         self.sync_window_session();
+    }
+
+    fn toggle_sort_reverse(&mut self, tx: &mut Tx) {
+        if SORT_OPTIONS[self.sort_idx].key == "random" {
+            return;
+        }
+        self.sort_descending = !self.sort_descending;
+        let query = sort_query_string(self.sort_idx, self.sort_descending, self.sort_seed);
+        self.status = format!("Sort: {} ({})", SORT_OPTIONS[self.sort_idx].label, if self.sort_descending { "descending" } else { "ascending" });
+        tracing::info!(target: "core", sort = %query, "sort direction changed");
+        self.reset_media(tx);
+        self.save_active_tab();
+        self.sync_window_session();
+    }
+
+    fn filter_number_display(&self, field: FilterNumberField) -> String {
+        field.display(&self.filters)
+    }
+
+    fn write_filter_edit(&mut self, field: FilterNumberField, force: bool) {
+        let index = field as usize;
+        if index >= self.filter_edits.len() {
+            return;
+        }
+        if !force && self.filter_edits[index].focused {
+            return;
+        }
+        let text = self.filter_number_display(field);
+        if self.filter_edits[index].text != text {
+            self.filter_edits[index].text = text;
+            let len = self.filter_edits[index].text.len();
+            self.filter_edits[index].set_caret(len);
+        }
+    }
+
+    fn sync_filter_edits(&mut self) {
+        for field in FilterNumberField::ALL {
+            self.write_filter_edit(field, false);
+        }
+    }
+
+    fn filter_edit_mut(&mut self, field: FilterNumberField) -> &mut TextEdit {
+        &mut self.filter_edits[field as usize]
+    }
+
+    fn set_filter_number(&mut self, field: FilterNumberField, value: f32) {
+        field.set(&mut self.filters, value);
+    }
+
+    fn step_filter_number(&mut self, field: FilterNumberField, delta: f32, tx: &mut Tx) {
+        let (min, max) = field.bounds();
+        let current = field.value(&self.filters);
+        let next = if field.is_high() && current >= max && delta > 0.0 {
+            max
+        } else {
+            (current + delta * field.step()).clamp(min, max)
+        };
+        let before = field.value(&self.filters);
+        self.set_filter_number(field, next);
+        self.write_filter_edit(field, true);
+        if (before - field.value(&self.filters)).abs() > 0.0001 {
+            self.apply_filter_change(tx);
+        } else {
+            self.sync_filter_edits();
+            tx.instant();
+        }
+    }
+
+    fn commit_filter_edit(&mut self, field: FilterNumberField, tx: &mut Tx) {
+        let text = self.filter_edits[field as usize].text.trim().to_string();
+        let (_, max) = field.bounds();
+        let parsed = if text.is_empty()
+            || text.eq_ignore_ascii_case("inf")
+            || text == "∞"
+            || text == "/"
+        {
+            Some(max)
+        } else {
+            text.parse::<f32>().ok().filter(|value| value.is_finite())
+        };
+        let before = field.value(&self.filters);
+        if let Some(value) = parsed {
+            self.set_filter_number(field, value);
+        }
+        let after = field.value(&self.filters);
+        if (before - after).abs() > 0.0001 {
+            self.apply_filter_change(tx);
+        } else {
+            self.sync_filter_edits();
+            tx.instant();
+        }
+    }
+
+    fn reset_filters(&mut self, tx: &mut Tx) {
+        let mut exclusions = std::mem::take(&mut self.filters.album_exclusions);
+        for exclusion in &mut exclusions {
+            exclusion.enabled = false;
+        }
+        self.filters = FilterState::default();
+        self.filters.album_exclusions = exclusions;
+        self.filter_resolution_open = false;
+        self.filter_ratio_open = false;
+        self.filter_hover_number = None;
+        self.filter_album_error = None;
+        if self.show_hidden {
+            self.show_hidden = false;
+            self.shared.set_show_hidden(false);
+            self.status = "Hidden media: hidden".to_string();
+        }
+        self.apply_filter_change(tx);
+    }
+
+    fn submit_filter_album_input(&mut self, tx: &mut Tx) {
+        let query = self.filter_album_input.text.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.filter_album_error = None;
+        self.filter_album_lookup_seq = self.filter_album_lookup_seq.wrapping_add(1).max(1);
+        let seq = self.filter_album_lookup_seq;
+        let tab_id = self.active_tab_id;
+        if let Some(tx_jobs) = &self.job_tx {
+            let _ = tx_jobs.send(Job::AlbumResolve { tab_id, seq, query });
+        }
+        tx.instant();
+    }
+
+    fn apply_filter_album_lookup(
+        &mut self,
+        tab_id: u64,
+        seq: u64,
+        result: Result<AlbumLookupInfo, String>,
+        tx: &mut Tx,
+    ) {
+        if self.active_tab_id != tab_id || self.filter_album_lookup_seq != seq {
+            return;
+        }
+        match result {
+            Ok(info) => {
+                let label = info.display_label();
+                self.filters.add_album_exclusion(&info.hash, &label);
+                self.filter_album_input.text.clear();
+                self.filter_album_input.set_caret(0);
+                self.filter_album_error = None;
+                self.status = format!("Excluded album: {label}");
+                self.apply_filter_change(tx);
+            }
+            Err(err) => {
+                let err = err.trim();
+                self.filter_album_error = Some(if err.to_ascii_lowercase().contains("not found")
+                    || err.contains("404")
+                {
+                    "Album not found".to_string()
+                } else {
+                    format!("Album lookup failed: {err}")
+                });
+                tx.instant();
+            }
+        }
+    }
+
+    fn toggle_filter_album_exclusion(&mut self, key: &str, tx: &mut Tx) {
+        self.filters.toggle_album_exclusion(key);
+        self.apply_filter_change(tx);
+    }
+
+    fn remove_filter_album_exclusion(&mut self, key: &str, tx: &mut Tx) {
+        let was_enabled = self
+            .filters
+            .album_exclusions
+            .iter()
+            .any(|exclusion| exclusion.key == key && exclusion.enabled);
+        self.filters.remove_album_exclusion(key);
+        if was_enabled {
+            self.apply_filter_change(tx);
+        } else {
+            self.save_active_tab_meta();
+            self.sync_window_session();
+            tx.instant();
+        }
+    }
+
+    fn toggle_filter_type(&mut self, code: &str, tx: &mut Tx) {
+        self.filters.toggle_type(code);
+        self.apply_filter_change(tx);
+    }
+
+    fn context_filter_type(&mut self, code: &str, tx: &mut Tx) {
+        self.filters.context_toggle_type(code);
+        self.apply_filter_change(tx);
+    }
+
+    fn set_rating_policy(&mut self, code: &str, policy: RatingPolicy, tx: &mut Tx) {
+        self.filters.set_rating_policy(code, policy);
+        self.apply_filter_change(tx);
+    }
+
+    fn set_unrated_policy(&mut self, policy: RatingPolicy, tx: &mut Tx) {
+        self.filters.unrated_rating = policy;
+        self.apply_filter_change(tx);
+    }
+
+    fn set_resolution_preset(&mut self, value: &str, tx: &mut Tx) {
+        if resolution_preset(value).is_none() {
+            return;
+        }
+        if let Some(preset) = resolution_preset(value) {
+            self.filters.resolution_preset = preset.value.to_string();
+        }
+        self.filter_resolution_open = false;
+        self.apply_filter_change(tx);
+    }
+
+    fn set_resolution_strict(&mut self, strict: bool, tx: &mut Tx) {
+        self.filters.resolution_strict = strict;
+        self.apply_filter_change(tx);
+    }
+
+    fn set_resolution_orientation(&mut self, orientation: &str, tx: &mut Tx) {
+        self.filters.resolution_orientation = orientation.to_string();
+        self.apply_filter_change(tx);
+    }
+
+    fn set_ratio_preset(&mut self, value: &str, tx: &mut Tx) {
+        if ratio_preset(value).is_none() {
+            return;
+        }
+        self.filters.ratio_preset = value.to_string();
+        self.filter_ratio_open = false;
+        self.apply_filter_change(tx);
+    }
+
+    fn set_filter_axis(&mut self, axis: FilterAxis, is_low: bool, value: f32) {
+        let value = if value.is_finite() {
+            value.clamp(0.0, PIXELS_MAX).round()
+        } else {
+            0.0
+        };
+        match axis {
+            FilterAxis::Width => {
+                if is_low {
+                    self.filters.width_min = value.min(self.filters.width_max);
+                } else {
+                    self.filters.width_max = value.max(self.filters.width_min);
+                }
+            }
+            FilterAxis::Height => {
+                if is_low {
+                    self.filters.height_min = value.min(self.filters.height_max);
+                } else {
+                    self.filters.height_max = value.max(self.filters.height_min);
+                }
+            }
+            FilterAxis::LongSide => {
+                if is_low {
+                    self.filters.resolution_min = value.min(self.filters.resolution_max);
+                } else {
+                    self.filters.resolution_max = value.max(self.filters.resolution_min);
+                }
+            }
+            FilterAxis::ShortSide => {
+                if is_low {
+                    self.filters.short_side_min = value.min(self.filters.short_side_max);
+                } else {
+                    self.filters.short_side_max = value.max(self.filters.short_side_min);
+                }
+            }
+        }
+    }
+
+    fn set_filter_size(&mut self, is_low: bool, value: f32) {
+        let value = if value.is_finite() { value.clamp(0.0, SIZE_MAX_MB).round() } else { 0.0 };
+        if is_low {
+            self.filters.size_min_mb = value.min(self.filters.size_max_mb);
+        } else {
+            self.filters.size_max_mb = value.max(self.filters.size_min_mb);
+        }
+    }
+
+    fn set_filter_megapixels(&mut self, is_low: bool, value: f32) {
+        let value = if value.is_finite() {
+            ((value.clamp(0.0, MEGAPIXELS_MAX)) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        if is_low {
+            self.filters.megapixels_min = value.min(self.filters.megapixels_max);
+        } else {
+            self.filters.megapixels_max = value.max(self.filters.megapixels_min);
+        }
+    }
+
+    fn set_filter_ratio(&mut self, is_low: bool, value: f32) {
+        let value = if value.is_finite() {
+            ((value.clamp(0.0, RATIO_MAX)) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        if is_low {
+            self.filters.ratio_min = value.min(self.filters.ratio_max);
+        } else {
+            self.filters.ratio_max = value.max(self.filters.ratio_min);
+        }
     }
 
     fn toggle_nested(&mut self, tx: &mut Tx) {
@@ -3141,6 +3947,7 @@ impl AppState {
         tab.album_syncing = false;
         tab.album_direct_media = 0;
         tab.album_nested_media = 0;
+        tab.album_rating_level = None;
         tab.media_loaded = false;
         tab.media_error = None;
         tab.items.clear();
@@ -3213,11 +4020,15 @@ impl AppState {
             tab.fit_mode = self.fit_mode;
             tab.target_size = self.target_size;
             tab.sort_idx = self.sort_idx;
+            tab.sort_descending = self.sort_descending;
+            tab.sort_seed = self.sort_seed;
             tab.nested = self.nested;
+            tab.filters = self.filters.clone();
             tab.scroll_x = self.scroll_x.get().max(0.0);
             tab.scroll_y = self.scroll_y.get().max(0.0);
             tab.breadcrumbs = self.breadcrumbs.clone();
             tab.album_path = self.album_path.clone();
+            tab.album_rating_level = self.album_rating_level;
             tab.media_offset = self.media_offset.clone();
             tab.pending_new_count = self.pending_new_count;
             tab.pending_deleted_count = self.pending_deleted_count;
@@ -3236,6 +4047,7 @@ impl AppState {
             tab.album_syncing = self.album_syncing;
             tab.album_direct_media = self.album_direct_media;
             tab.album_nested_media = self.album_nested_media;
+            tab.album_rating_level = self.album_rating_level;
             tab.media_loaded = self.media_loaded;
             tab.media_error = self.media_error.clone();
         }
@@ -3265,8 +4077,9 @@ impl AppState {
             }
             .to_string(),
             target_size: self.target_size,
-            sort: SORT_OPTIONS[self.sort_idx].1.to_string(),
+            sort: sort_query_string(self.sort_idx, self.sort_descending, self.sort_seed),
             nested: self.nested,
+            filters: self.filters.clone(),
             scroll_x: self.scroll_x.get().max(0.0),
             scroll_y: self.scroll_y.get().max(0.0),
             breadcrumbs: self
@@ -3355,7 +4168,10 @@ impl AppState {
         self.target_size = tab.target_size;
         self.sync_card_size_edit();
         self.sort_idx = tab.sort_idx;
+        self.sort_descending = tab.sort_descending;
+        self.sort_seed = tab.sort_seed;
         self.nested = tab.nested;
+        self.filters = tab.filters.clone();
         self.breadcrumbs = tab.breadcrumbs;
         self.album_path = tab.album_path;
         self.breadcrumb_menu = None;
@@ -3369,6 +4185,7 @@ impl AppState {
         self.album_syncing = tab.album_syncing;
         self.album_direct_media = tab.album_direct_media;
         self.album_nested_media = tab.album_nested_media;
+        self.album_rating_level = tab.album_rating_level;
         self.media_loaded = tab.media_loaded;
         self.media_error = tab.media_error;
         self.last_sync_poll = -100.0;
@@ -3403,8 +4220,17 @@ impl AppState {
         self.pending_scroll_restore = (tab.scroll_x > 0.5 || tab.scroll_y > 0.5)
             .then_some((tab.scroll_x.max(0.0), tab.scroll_y.max(0.0)));
         self.sort_open = false;
+        self.filter_open = false;
+        self.filter_resolution_open = false;
+        self.filter_ratio_open = false;
+        self.filter_hover_number = None;
+        self.filter_album_input = TextEdit::new("");
+        self.filter_album_error = None;
+        self.blur_revealed = None;
+        self.card_size_hover = false;
         self.settings_open = false;
         self.show_debug = self.shared.show_debug();
+        self.sync_filter_edits();
         self.show_hidden = self.shared.show_hidden();
         self.media_menu = None;
         self.hovered_media_date = None;
@@ -3617,7 +4443,7 @@ impl AppState {
 
     fn close_media_menu(&mut self, tx: &mut Tx) {
         if self.media_menu.take().is_some() {
-            tx.instant();
+            tx.animated();
         }
     }
 
@@ -3630,6 +4456,20 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|menu| menu.item.hidden);
                 self.set_media_hidden(hidden, tx);
+            }
+            MediaMenuAction::ExcludeAlbum => {
+                let Some(album) = self
+                    .media_menu
+                    .as_ref()
+                    .and_then(|menu| menu.item.album.clone())
+                else {
+                    return;
+                };
+                let label = album_display_label(None, &album.name, album.alias.as_deref(), &album.hash);
+                self.media_menu = None;
+                self.filters.add_album_exclusion(&album.hash, &label);
+                self.status = format!("Excluded album: {label}");
+                self.apply_filter_change(tx);
             }
             MediaMenuAction::RatingToggle => {
                 if let Some(menu) = self.media_menu.as_mut() {
@@ -3939,6 +4779,9 @@ impl AppState {
             nav: MediaMenuNav::Input,
         });
         self.sort_open = false;
+        self.filter_open = false;
+        self.filter_resolution_open = false;
+        self.filter_ratio_open = false;
         self.settings_open = false;
         self.breadcrumb_menu = None;
         if let Some(tx_jobs) = &self.job_tx {
@@ -3952,7 +4795,7 @@ impl AppState {
             });
         }
         tx.focus_when_shown("media-tag-input", false);
-        tx.instant();
+        tx.animated();
     }
 
     fn apply_media_menu_result(
@@ -4088,12 +4931,19 @@ impl AppState {
         match result {
             Ok(updated) => {
                 let mut found = false;
+                let mut rating_hidden = false;
                 for item in &mut self.items {
                     if item.key(&self.album) == item_key {
                         item.hidden = updated.hidden;
                         item.rating_level = updated.rating_level;
                         item.sign = updated.sign.clone();
                         item.exp = updated.exp;
+                        let effective = item
+                            .rating_level
+                            .or_else(|| item.album.as_ref().and_then(|album| album.rating_level))
+                            .or(self.album_rating_level);
+                        rating_hidden = self.filters.policy_for_level(&self.ratings, effective)
+                            == RatingPolicy::Hide;
                         found = true;
                         break;
                     }
@@ -4106,7 +4956,7 @@ impl AppState {
                     menu.item.sign = updated.sign.clone();
                     menu.item.exp = updated.exp;
                 }
-                let should_remove = updated.hidden && !self.show_hidden;
+                let should_remove = (updated.hidden && !self.show_hidden) || rating_hidden;
                 if found && should_remove {
                     if let Some(pos) = self
                         .items
@@ -5234,9 +6084,7 @@ fn spawn_workers(
                         epoch,
                         album,
                         page,
-                        sort,
-                        nested,
-                        show_hidden,
+                        query,
                     } => {
                         let fetched = load_media_page(
                             &backend,
@@ -5244,9 +6092,7 @@ fn spawn_workers(
                             &album,
                             page,
                             PAGE_LIMIT.to_string().as_str(),
-                            sort,
-                            nested,
-                            show_hidden,
+                            &query,
                             None,
                             None,
                         );
@@ -5273,14 +6119,10 @@ fn spawn_workers(
                                 }
                                 let album = album.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id
-                                        || s.nested != nested
-                                        || s.show_hidden != show_hidden
-                                        || s.media_epoch != epoch
-                                    {
+                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
                                         return;
                                     }
-                                    s.apply_page(&album, sort, page, resp);
+                                    s.apply_page(&album, &query, page, resp);
                                     tx.instant();
                                 });
                             }
@@ -5304,14 +6146,10 @@ fn spawn_workers(
                                 }
                                 let msg = err.clone();
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id
-                                        || s.nested != nested
-                                        || s.show_hidden != show_hidden
-                                        || s.media_epoch != epoch
-                                    {
+                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
                                         return;
                                     }
-                                    s.set_failed_page(&album, sort, page, &msg);
+                                    s.set_failed_page(&album, &query, page, &msg);
                                     tx.instant();
                                 });
                             }
@@ -5762,6 +6600,40 @@ fn spawn_workers(
                             }
                         }
                     }
+                    Job::AlbumResolve { tab_id, seq, query } => {
+                        let result = fetch_album_lookup(&backend, agent.as_ref(), &query);
+                        if let Err(err) = &result {
+                            tracing::debug!(
+                                target: "core",
+                                query = %query,
+                                error = %err,
+                                "album lookup failed"
+                            );
+                        }
+                        handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                            s.apply_filter_album_lookup(tab_id, seq, result, tx);
+                        });
+                    }
+                    Job::Ratings => {
+                        let fetched = fetch_ratings(&backend, agent.as_ref());
+                        match fetched {
+                            Ok(ratings) => {
+                                handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    s.apply_ratings(ratings, tx);
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "core",
+                                    error = %err,
+                                    "age ratings load failed"
+                                );
+                                handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                    s.fail_ratings(tx);
+                                });
+                            }
+                        }
+                    }
                     Job::IndexStatus => {
                         let fetched = fetch_index_status(&backend, agent.as_ref());
                         match fetched {
@@ -5813,9 +6685,7 @@ fn spawn_workers(
                         epoch,
                         album,
                         offset,
-                        sort,
-                        nested,
-                        show_hidden,
+                        query,
                     } => {
                         let limit = "1".to_string();
                         let fetched = load_media_page(
@@ -5824,9 +6694,7 @@ fn spawn_workers(
                             &album,
                             1,
                             &limit,
-                            sort,
-                            nested,
-                            show_hidden,
+                            &query,
                             None,
                             Some(offset.as_str()),
                         );
@@ -5835,16 +6703,12 @@ fn spawn_workers(
                                 let new_count = page.new_count;
                                 let deleted_count = page.deleted_count;
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id
-                                        || s.media_epoch != epoch
-                                        || s.show_hidden != show_hidden
-                                    {
+                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
                                         return;
                                     }
                                     s.apply_media_changes(
                                         &album,
-                                        sort,
-                                        nested,
+                                        &query,
                                         &offset,
                                         new_count,
                                         deleted_count,
@@ -5860,13 +6724,10 @@ fn spawn_workers(
                                     "media changes check failed"
                                 );
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id
-                                        || s.media_epoch != epoch
-                                        || s.show_hidden != show_hidden
-                                    {
+                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
                                         return;
                                     }
-                                    s.fail_changes_check(&album, sort, nested, tx);
+                                    s.fail_changes_check(&album, &query, tx);
                                 });
                             }
                         }
@@ -5876,9 +6737,7 @@ fn spawn_workers(
                         epoch,
                         album,
                         pages,
-                        sort,
-                        nested,
-                        show_hidden,
+                        query,
                         reason,
                     } => {
                         let mut items = Vec::new();
@@ -5893,9 +6752,7 @@ fn spawn_workers(
                                 &album,
                                 page,
                                 &limit,
-                                sort,
-                                nested,
-                                show_hidden,
+                                &query,
                                 None,
                                 None,
                             ) {
@@ -5924,11 +6781,10 @@ fn spawn_workers(
                                 handle.update(move |s: &mut AppState, _tx: &mut Tx| {
                                     if s.active_tab_id != tab_id
                                         || s.media_epoch != epoch
-                                        || s.show_hidden != show_hidden
                                     {
                                         return;
                                     }
-                                    s.fail_refresh(&album, sort, nested, reason);
+                                    s.fail_refresh(&album, &query, reason);
                                 });
                             }
                             None => {
@@ -5940,12 +6796,11 @@ fn spawn_workers(
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
                                     if s.active_tab_id != tab_id
                                         || s.media_epoch != epoch
-                                        || s.show_hidden != show_hidden
                                     {
                                         return;
                                     }
                                     s.apply_refreshed_media(
-                                        &album, sort, nested, pages, reason, refreshed, tx,
+                                        &album, &query, pages, reason, refreshed, tx,
                                     );
                                 });
                             }
@@ -6361,9 +7216,7 @@ fn load_media_page(
     album: &str,
     page: u32,
     limit: &str,
-    sort: &str,
-    nested: bool,
-    show_hidden: bool,
+    query: &MediaQuerySpec,
     created_after: Option<&str>,
     offset: Option<&str>,
 ) -> Result<MediaPage, String> {
@@ -6375,11 +7228,14 @@ fn load_media_page(
                 params: wepics_protocol::MediaParams {
                     page: Some(page),
                     limit: Some(limit.to_string()),
-                    sort: (!sort.is_empty()).then(|| sort.to_string()),
-                    nest: Some(if nested { "1" } else { "0" }.to_string()),
+                    sort: (!query.sort.is_empty()).then(|| query.sort.clone()),
+                    media_type: query.media_type.clone(),
+                    filter: query.filter.clone(),
+                    exclude: query.exclude.clone(),
+                    nest: Some(if query.nested { "1" } else { "0" }.to_string()),
                     created_after: created_after.map(str::to_string),
                     offset: offset.map(str::to_string),
-                    show_hidden: show_hidden.then(|| "1".to_string()),
+                    show_hidden: query.show_hidden.then(|| "1".to_string()),
                     ..wepics_protocol::MediaParams::default()
                 },
             },
@@ -6387,14 +7243,26 @@ fn load_media_page(
         Backend::Remote { base, .. } => {
             let mut url = format!(
                 "{base}/api/v1/album/{album}/media?nest={}&page={page}&limit={limit}",
-                if nested { 1 } else { 0 }
+                if query.nested { 1 } else { 0 }
             );
-            if show_hidden {
+            if query.show_hidden {
                 url.push_str("&show_hidden=1");
             }
-            if !sort.is_empty() {
+            if !query.sort.is_empty() {
                 url.push_str("&sort=");
-                url.push_str(sort);
+                url.push_str(&percent_encode(&query.sort));
+            }
+            if let Some(media_type) = query.media_type.as_deref() {
+                url.push_str("&type=");
+                url.push_str(&percent_encode(media_type));
+            }
+            if let Some(filter) = query.filter.as_deref() {
+                url.push_str("&filter=");
+                url.push_str(&percent_encode(filter));
+            }
+            if let Some(exclude) = query.exclude.as_deref() {
+                url.push_str("&exclude=");
+                url.push_str(&percent_encode(exclude));
             }
             if let Some(cursor) = created_after {
                 url.push_str("&created_after=");
@@ -6413,6 +7281,46 @@ fn load_media_page(
             let mut text = String::new();
             std::io::Read::read_to_string(&mut body, &mut text).map_err(|err| err.to_string())?;
             serde_json::from_str(&text).map_err(|err| err.to_string())
+        }
+    }
+}
+
+fn fetch_album_lookup(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+    query: &str,
+) -> Result<AlbumLookupInfo, String> {
+    match backend {
+        Backend::Local { endpoint } => ipc_call::<AlbumLookupInfo>(
+            endpoint,
+            wepics_protocol::Method::AlbumResolve {
+                query: query.to_string(),
+            },
+        ),
+        Backend::Remote { base, .. } => {
+            let agent = agent.expect("remote HTTP agent");
+            fetch_json_url(
+                agent,
+                &format!(
+                    "{base}/api/v1/albums/resolve?query={}",
+                    percent_encode(query)
+                ),
+            )
+        }
+    }
+}
+
+fn fetch_ratings(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+) -> Result<Vec<RatingInfo>, String> {
+    match backend {
+        Backend::Local { endpoint } => {
+            ipc_call::<Vec<RatingInfo>>(endpoint, wepics_protocol::Method::Ratings)
+        }
+        Backend::Remote { base, .. } => {
+            let agent = agent.expect("remote HTTP agent");
+            fetch_json_url(agent, &format!("{base}/api/v1/setups/ratings"))
         }
     }
 }
@@ -6526,6 +7434,26 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
             });
         }
         tx.set_title(s.window_title());
+        changed = true;
+    }
+    if s.started && !s.ratings_loaded {
+        if !s.ratings_in_flight {
+            s.ratings_in_flight = true;
+            if let Some(tx_jobs) = &s.job_tx
+                && tx_jobs.send(Job::Ratings).is_err()
+            {
+                s.ratings_in_flight = false;
+            }
+        }
+    } else if s.started
+        && s.ratings_loaded
+        && !s.media_loaded
+        && !s.page_in_flight
+        && s.media_error.is_none()
+        && s.items.is_empty()
+        && s.next_page == 1
+        && s.media_offset.is_none()
+    {
         s.request_page(1);
         changed = true;
     }
@@ -6935,7 +7863,22 @@ fn overlay_meta_width(parts: &[String], size: f32, gap: f32) -> f32 {
     text_width + gap * (parts.len().saturating_sub(1)) as f32
 }
 
-fn overlay_meta_lines(parts: &[String], size: f32, gap: f32, max_w: f32) -> usize {
+fn overlay_measured_width(value: &str, size: f32, weight: f32) -> f32 {
+    rune::text::measure(value, &[], TextStyle::new(size, weight), None).0
+}
+
+fn overlay_meta_measured_width(parts: &[String], size: f32, weight: f32, gap: f32) -> f32 {
+    if parts.is_empty() {
+        return 0.0;
+    }
+    let text_width: f32 = parts
+        .iter()
+        .map(|part| overlay_measured_width(part, size, weight))
+        .sum();
+    text_width + gap * (parts.len().saturating_sub(1)) as f32
+}
+
+fn overlay_meta_lines(parts: &[String], size: f32, weight: f32, gap: f32, max_w: f32) -> usize {
     if parts.is_empty() {
         return 0;
     }
@@ -6943,7 +7886,7 @@ fn overlay_meta_lines(parts: &[String], size: f32, gap: f32, max_w: f32) -> usiz
     let mut lines = 1usize;
     let mut line_w = 0.0_f32;
     for part in parts {
-        let part_w = approx_text_width(part, size);
+        let part_w = overlay_measured_width(part, size, weight);
         if line_w > 0.0 && line_w + gap + part_w > max_w {
             lines += 1;
             line_w = part_w;
@@ -6952,6 +7895,33 @@ fn overlay_meta_lines(parts: &[String], size: f32, gap: f32, max_w: f32) -> usiz
         }
     }
     lines
+}
+
+fn overlay_meta_min_width(
+    parts: &[String],
+    size: f32,
+    weight: f32,
+    gap: f32,
+    max_lines: usize,
+) -> f32 {
+    if parts.is_empty() {
+        return 0.0;
+    }
+    let mut lo = parts
+        .iter()
+        .map(|part| overlay_measured_width(part, size, weight))
+        .fold(0.0_f32, f32::max)
+        .max(1.0);
+    let mut hi = overlay_meta_measured_width(parts, size, weight, gap).max(lo);
+    for _ in 0..18 {
+        let mid = (lo + hi) * 0.5;
+        if overlay_meta_lines(parts, size, weight, gap, mid) <= max_lines {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
 }
 
 fn build_tags_line(tags: &[String], max_w: f32, font_size: f32) -> Option<String> {
@@ -7123,29 +8093,52 @@ fn hard_negative_overlay(
     if item.hidden {
         badge_parts.push("HIDDEN".to_string());
     }
-    if let Some(level) = item.rating_level {
-        badge_parts.push(rating_code(level).to_string());
+    if let Some(level) = s.effective_rating_level(item) {
+        let code = s
+            .ratings
+            .iter()
+            .find(|rating| rating.level == level)
+            .map(|rating| rating.code.clone())
+            .unwrap_or_else(|| rating_code(level).to_string());
+        badge_parts.push(code);
     }
 
     let avail = (w - 20.0).max(24.0);
-    let title_natural = approx_text_width(&title, title_size);
+    let meta_weight = 430.0;
+    let title_natural = overlay_measured_width(&title, title_size, 600.0);
     let mut title_width = title_natural.min(avail);
     let mut meta_width = avail;
     let mut meta_top_right = true;
     if !meta_parts.is_empty() {
-        let mut available = (avail - title_width - meta_gap).max(40.0);
-        let mut lines = overlay_meta_lines(&meta_parts, meta_size, meta_gap, available);
-        if lines > 1 && title_natural > avail * 0.5 {
-            title_width = (avail * 0.5).min(title_natural);
-            available = (avail - title_width - meta_gap).max(40.0);
-            lines = overlay_meta_lines(&meta_parts, meta_size, meta_gap, available);
-        }
-        if lines > 2 && h >= 86.0 {
+        let meta_single =
+            overlay_meta_measured_width(&meta_parts, meta_size, meta_weight, meta_gap);
+        let half_title = (avail * 0.5).min(title_natural);
+        let half_available = (avail - half_title - meta_gap).max(40.0);
+        let half_lines = overlay_meta_lines(
+            &meta_parts,
+            meta_size,
+            meta_weight,
+            meta_gap,
+            half_available,
+        );
+        if half_lines > 2 && h >= 86.0 && title_natural > avail * 0.5 {
             meta_top_right = false;
             title_width = title_natural.min(avail);
             meta_width = avail;
+        } else if title_natural + meta_gap + meta_single <= avail {
+            title_width = title_natural;
+            meta_width = meta_single.max(1.0);
         } else {
-            meta_width = available;
+            let min_meta_width = overlay_meta_min_width(
+                &meta_parts,
+                meta_size,
+                meta_weight,
+                meta_gap,
+                2,
+            );
+            let max_title_width = (avail - meta_gap - min_meta_width).max(0.0);
+            title_width = title_natural.min(max_title_width);
+            meta_width = (avail - title_width - meta_gap).max(40.0).min(avail);
         }
     }
 
@@ -7232,10 +8225,80 @@ fn hard_negative_overlay(
         .color(title_fill)
         .text_shadow(0.0, 1.0, 4.0, title_shadow)
         .text_shadow(0.0, 0.0, 10.0, title_shadow);
+    let header_width = if meta_top_right && !meta_parts.is_empty() {
+        (avail - meta_width - meta_gap).max(title_width)
+    } else {
+        avail
+    };
+    let album_link = item.album.as_ref().map(|album| {
+        let album_key = album
+            .alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| album.hash.clone());
+        let album_name = album.name.trim();
+        let album_name = if album_name.is_empty() {
+            album_key.clone()
+        } else {
+            album_name.to_string()
+        };
+        let nav_key = album_key.clone();
+        let tab_key = album_key.clone();
+        let window_key = album_key.clone();
+        let link = smooth_interactive(
+            row()
+                .key(format!("media-album-link-{item_key}"))
+                .hit()
+                .role("button")
+                .label(format!("Open album {album_name}"))
+                .focusable(true)
+                .h(14.0)
+                .w_fit()
+                .self_start()
+                .max_w((header_width - 4.0).max(8.0))
+                .px(2.0)
+                .items_center()
+                .radius(4.0)
+                .fill(oklcha(0.5, 0.0, 0.0, 0.0))
+                .hover_fill(oklcha(0.5, 0.0, 0.0, 0.20))
+                .press_fill(oklcha(0.5, 0.0, 0.0, 0.30))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.switch_album(&nav_key, tx);
+                })
+                .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_album_new_tab(&tab_key, tx);
+                })
+                .on_press_with(rune::Mods::SHIFT, move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_album_new_window(&window_key, tx);
+                }),
+        );
+        link.child(
+            text(album_name)
+                .max_w((header_width - 8.0).max(8.0))
+                .truncate()
+                .font(TextStyle::new(9.0, 500.0))
+                .color(title_fill)
+                .text_shadow(0.0, 1.0, 3.0, title_shadow)
+                .text_shadow(0.0, 0.0, 8.0, title_shadow),
+        )
+    });
     let header = if meta_top_right {
-        col().absolute(10.0, 9.0).w(title_width).child(title_el)
+        let mut header = col()
+            .absolute(10.0, 9.0)
+            .w(header_width)
+            .gap(1.0)
+            .child(title_el);
+        if let Some(album_link) = album_link {
+            header = header.child(album_link);
+        }
+        header
     } else {
         let mut header = col().absolute(10.0, 9.0).w(avail).gap(2.0).child(title_el);
+        if let Some(album_link) = album_link {
+            header = header.child(album_link);
+        }
         if let Some(meta_block) = meta_block.clone() {
             header = header.child(meta_block);
         }
@@ -7318,6 +8381,8 @@ fn build_card(s: &AppState, idx: usize, x: f32, y: f32, w: f32, h: f32, key: &st
     };
     let item_key = item.key(&s.album);
     let card_key = item_key.clone();
+    let blur_policy = s.effective_rating_policy(item) == RatingPolicy::Blur;
+    let revealed = s.blur_revealed.as_deref() == Some(item_key.as_str());
     let mut card = el()
         .key(key)
         .absolute(x, y)
@@ -7325,20 +8390,42 @@ fn build_card(s: &AppState, idx: usize, x: f32, y: f32, w: f32, h: f32, key: &st
         .radius(10.0)
         .clip_rounded(10.0)
         .fill(oklch(0.24, 0.01, (idx as f32 * 37.0) % 360.0))
+        .click_slop(24.0)
         .hover_group_pointer()
         .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_media(idx, tx))
         .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
             s.open_media_menu(idx, MenuAnchor::Point(press.x, press.y), tx);
         });
+    if blur_policy {
+        let press_key = item_key.clone();
+        card = card.on_pressing_change(move |s: &mut AppState, pressing, tx: &mut Tx| {
+            let next = if pressing {
+                Some(press_key.clone())
+            } else if s.blur_revealed.as_deref() == Some(press_key.as_str()) {
+                None
+            } else {
+                s.blur_revealed.clone()
+            };
+            if s.blur_revealed != next {
+                s.blur_revealed = next;
+                tx.instant();
+            }
+        });
+    }
     let spec = s.thumb_spec_for(w, h);
     let thumb_key = format!("{item_key}@{spec}");
+    let mut media = el()
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .radius(10.0)
+        .clip_rounded(10.0);
     if let Some(img) = s.images.get(&thumb_key)
         && img.is_ready()
     {
-        card = card.pixels_fit(img.pixels(), SurfaceFit::Fit);
+        media = media.pixels_fit(img.pixels(), SurfaceFit::Fit);
     }
     if let Some(player) = s.videos.get(&item_key) {
-        card = card.child(
+        media = media.child(
             el().absolute(0.0, 0.0)
                 .size(w, h)
                 .radius(10.0)
@@ -7346,6 +8433,13 @@ fn build_card(s: &AppState, idx: usize, x: f32, y: f32, w: f32, h: f32, key: &st
                 .video(player, SurfaceFit::Fit),
         );
     }
+    if blur_policy {
+        let sigma = if revealed { 0.0 } else { 20.0 };
+        media = media
+            .blur(sigma)
+            .blur_motion(Curve::tween(0.16, Easing::EASE_OUT));
+    }
+    card = card.child(media);
     card = card.child(hard_negative_overlay(
         s, item, idx, &card_key, &thumb_key, w, h,
     ));
@@ -7552,8 +8646,14 @@ fn titlebar_controls_width(s: &AppState) -> f32 {
         width += approx_text_width("Nested", 11.5) + 8.0 * 2.0 + 6.0 + 28.0;
         count += 1;
     }
-    let sort_label = SORT_OPTIONS[s.sort_idx].0;
+    let sort_label = SORT_OPTIONS[s.sort_idx].label;
     width += approx_text_width(&format!("Sort: {sort_label} ▾"), 12.0) + 11.0 * 2.0 + 4.0;
+    count += 1;
+    let filter_count = s.filters.active_count() + usize::from(s.show_hidden);
+    width += approx_text_width("Filter", 12.0) + 11.0 * 2.0 + 4.0;
+    if filter_count > 0 {
+        width += 5.0 + 18.0;
+    }
     count += 1;
     width += approx_text_width("View", 12.0) + 11.0 * 2.0 + 4.0;
     count += 1;
@@ -7662,7 +8762,7 @@ fn titlebar(
     let nested_switch = album_has_subalbums(s)
         .then(|| nested_switch_el(s, dark, accent, "nested-toggle", "Nested"));
 
-    let sort_label = SORT_OPTIONS[s.sort_idx].0;
+    let sort_label = SORT_OPTIONS[s.sort_idx].label;
     let sort_btn = smooth_interactive(
         row()
             .key("sort-button")
@@ -7698,7 +8798,11 @@ fn titlebar(
                 }
                 s.sort_open = !s.sort_open;
                 s.settings_open = false;
+                s.filter_open = false;
+                s.filter_resolution_open = false;
+                s.filter_ratio_open = false;
                 s.breadcrumb_menu = None;
+                tx.animated();
             })
             .child(
                 text(format!("Sort: {sort_label} ▾"))
@@ -7710,6 +8814,97 @@ fn titlebar(
                     }),
             ),
     );
+    let filter_count = s.filters.active_count() + usize::from(s.show_hidden);
+    let filter_badge = (filter_count > 0).then(|| {
+        let label = if filter_count > 99 {
+            "99+".to_string()
+        } else {
+            filter_count.to_string()
+        };
+        row()
+            .key("filter-count-badge")
+            .h(18.0)
+            .min_w(18.0)
+            .px(4.0)
+            .center()
+            .radius(9.0)
+            .fill(active_fill)
+            .border(
+                1.0,
+                if s.filter_open {
+                    oklcha(0.98, 0.0, 0.0, 0.70)
+                } else {
+                    oklcha(0.5, 0.0, 0.0, 0.0)
+                },
+            )
+            .child(
+                text(label)
+                    .font(TextStyle::new(10.0, 700.0))
+                    .color(oklch(0.98, 0.0, 0.0)),
+            )
+    });
+    let mut filter_btn_row = row()
+        .key("filter-button")
+        .no_window_drag()
+        .role("button")
+        .label("Filter media")
+        .focusable(true)
+        .hit()
+        .h(30.0)
+        .px(11.0)
+        .gap(5.0)
+        .center()
+        .radius(8.0)
+        .fill(if s.filter_open {
+            active_fill
+        } else {
+            control_fill
+        })
+        .hover_fill(if s.filter_open {
+            active_fill.brightness(1.08)
+        } else {
+            control_hover_fill(dark)
+        })
+        .press_fill(if s.filter_open {
+            active_fill.brightness(0.92)
+        } else {
+            control_press_fill(dark)
+        })
+        .border(1.0, if filter_count > 0 && !s.filter_open {
+            accent
+        } else {
+            control_border
+        })
+        .hover_border(control_hover_border(dark))
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            if s.settings_open {
+                s.commit_card_size_input(tx);
+            }
+            s.filter_open = !s.filter_open;
+            if !s.filter_open {
+                s.filter_resolution_open = false;
+                s.filter_ratio_open = false;
+                s.filter_hover_number = None;
+                s.filter_album_error = None;
+            }
+            s.settings_open = false;
+            s.sort_open = false;
+            s.breadcrumb_menu = None;
+            tx.animated();
+        })
+        .child(
+            text("Filter")
+                .font(TextStyle::new(12.0, 550.0))
+                .color(if s.filter_open {
+                    oklch(0.98, 0.0, 0.0)
+                } else {
+                    fg
+                }),
+        );
+    if let Some(badge) = filter_badge {
+        filter_btn_row = filter_btn_row.child(badge);
+    }
+    let filter_btn = smooth_interactive(filter_btn_row);
     let view_btn = smooth_interactive(
         row()
             .key("view-button")
@@ -7746,9 +8941,15 @@ fn titlebar(
                 s.settings_open = !s.settings_open;
                 if s.settings_open {
                     s.sync_card_size_edit();
+                } else {
+                    s.card_size_hover = false;
                 }
                 s.sort_open = false;
+                s.filter_open = false;
+                s.filter_resolution_open = false;
+                s.filter_ratio_open = false;
                 s.breadcrumb_menu = None;
+                tx.animated();
             })
             .child(
                 text("View")
@@ -8054,7 +9255,7 @@ fn titlebar(
     if let Some(nested_switch) = nested_switch {
         controls = controls.child(nested_switch);
     }
-    controls = controls.child(sort_btn).child(view_btn);
+    controls = controls.child(sort_btn).child(filter_btn).child(view_btn);
     tb = tb.child(controls);
 
     tb = tb.fill(oklcha(0.0, 0.0, 0.0, 0.0));
@@ -8433,10 +9634,14 @@ fn card_size_value_control(s: &AppState, dark: bool) -> El {
                 true
             },
         )
-        .on_submit(|s: &mut AppState, tx: &mut Tx| s.commit_card_size_input(tx))
+        .on_submit(|s: &mut AppState, tx: &mut Tx| {
+            s.commit_card_size_input(tx);
+            tx.instant();
+        })
         .on_focus_change(|s: &mut AppState, focused: bool, tx: &mut Tx| {
             if !focused {
                 s.commit_card_size_input(tx);
+                tx.instant();
             }
         });
     row()
@@ -8469,12 +9674,8 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
     } else {
         oklch(0.16, 0.005, 265.0)
     };
-    let panel_bg = if dark {
-        oklcha(0.10, 0.004, 265.0, 0.58)
-    } else {
-        oklcha(0.98, 0.002, 265.0, 0.66)
-    };
-    let panel_border = oklcha(0.5, 0.0, 0.0, 0.16);
+    let panel_bg = menu_surface_bg(dark);
+    let panel_border = menu_surface_border();
     let mut kit = rune_kit::Kit::neutral(dark);
     kit.c.bg_accent = accent;
     kit.c.text_accent = accent;
@@ -8492,6 +9693,29 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
         })
         .build(&kit)
         .w_full();
+    let card_size_show_control = s.card_size_hover || s.card_size_edit.focused;
+    let mut card_size_value_slot = row()
+        .key("card-size-value-slot")
+        .w(100.0)
+        .h(24.0)
+        .items_center()
+        .justify_end();
+    if card_size_show_control {
+        card_size_value_slot = card_size_value_slot.child(card_size_value_control(s, dark));
+    } else {
+        card_size_value_slot = card_size_value_slot.child(
+            text(format!("{:.0} px", s.target_size))
+                .font(TextStyle::new(11.5, 600.0))
+                .color(fg),
+        );
+    }
+    card_size_value_slot =
+        card_size_value_slot.on_hover_change(|s: &mut AppState, inside: bool, tx: &mut Tx| {
+            if s.card_size_hover != inside {
+                s.card_size_hover = inside;
+                tx.instant();
+            }
+        });
     let card_size_header = row()
         .w_full()
         .items_center()
@@ -8501,7 +9725,7 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .font(TextStyle::new(11.5, 550.0))
                 .color(fg),
         )
-        .child(card_size_value_control(s, dark));
+        .child(card_size_value_slot);
     let debug_switch = smooth_interactive(
         row()
             .key("debug-toggle")
@@ -8549,58 +9773,15 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
         .justify_between()
         .child(text("Debug").font(TextStyle::new(11.5, 550.0)).color(fg))
         .child(debug_switch);
-    let hidden_switch = smooth_interactive(
-        row()
-            .key("hidden-toggle")
-            .role("switch")
-            .label("Show hidden media")
-            .checked(s.show_hidden)
-            .focusable(true)
-            .hit()
-            .size(38.0, 22.0)
-            .radius(11.0)
-            .fill(if s.show_hidden {
-                accent
-            } else if dark {
-                oklcha(0.5, 0.0, 0.0, 0.28)
-            } else {
-                oklcha(0.3, 0.0, 0.0, 0.20)
-            })
-            .hover_fill(if s.show_hidden {
-                accent.brightness(1.08)
-            } else if dark {
-                oklcha(0.5, 0.0, 0.0, 0.40)
-            } else {
-                oklcha(0.3, 0.0, 0.0, 0.30)
-            })
-            .press_fill(if s.show_hidden {
-                accent.brightness(0.92)
-            } else if dark {
-                oklcha(0.5, 0.0, 0.0, 0.50)
-            } else {
-                oklcha(0.3, 0.0, 0.0, 0.38)
-            })
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.toggle_show_hidden(tx))
-            .child(
-                el().absolute(if s.show_hidden { 18.0 } else { 2.0 }, 2.0)
-                    .size(18.0, 18.0)
-                    .radius(9.0)
-                    .fill(oklch(1.0, 0.0, 0.0)),
-            ),
-    );
-    let hidden_row = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(
-            text("Show hidden")
-                .font(TextStyle::new(11.5, 550.0))
-                .color(fg),
-        )
-        .child(hidden_switch);
     col()
         .key("settings-panel")
+        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+        .transition_motion(
+            Curve::tween(0.16, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
         .anchored_fit("view-button", Side::Bottom, Align::End, 8.0)
+        .on_background_press(|_s: &mut AppState, _tx: &mut Tx| {})
         .w(292.0)
         .padding(14.0)
         .gap(10.0)
@@ -8641,52 +9822,1016 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .color(fg),
         )
         .child(backdrop_toggle(s, dark, accent))
-        .child(hidden_row)
         .child(debug_row)
 }
 
-fn sort_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
+fn filter_kit(dark: bool, accent: rune::Color) -> rune_kit::Kit {
+    let mut kit = rune_kit::Kit::neutral(dark);
+    kit.c.bg_accent = accent;
+    kit.c.text_accent = accent;
+    kit.c.icon_accent = accent;
+    kit.c.border_focus = accent;
+    kit
+}
+
+fn filter_section_label(title: &str, fg: rune::Color) -> El {
+    row()
+        .w_full()
+        .justify_center()
+        .h(18.0)
+        .child(
+            text(title)
+                .font(TextStyle::new(11.5, 650.0))
+                .color(fg),
+        )
+}
+
+fn filter_divider() -> El {
+    el().w_full().h(1.0).fill(oklcha(0.5, 0.0, 0.0, 0.12))
+}
+
+fn filter_switch(
+    key: String,
+    label: String,
+    checked: bool,
+    dark: bool,
+    accent: rune::Color,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    smooth_interactive(
+        row()
+            .key(key)
+            .role("switch")
+            .label(label)
+            .checked(checked)
+            .focusable(true)
+            .hit()
+            .w(36.0)
+            .h(20.0)
+            .radius(10.0)
+            .fill(if checked {
+                accent
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.28)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.20)
+            })
+            .hover_fill(if checked {
+                accent.brightness(1.08)
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.40)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.30)
+            })
+            .press_fill(if checked {
+                accent.brightness(0.92)
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.50)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.38)
+            })
+            .on_press(on_press)
+            .child(
+                el().absolute(if checked { 18.0 } else { 2.0 }, 2.0)
+                    .size(16.0, 16.0)
+                    .radius(8.0)
+                    .fill(oklch(1.0, 0.0, 0.0)),
+            ),
+    )
+}
+
+fn filter_step_button(
+    dark: bool,
+    fg: rune::Color,
+    field: FilterNumberField,
+    symbol: &'static str,
+    label: &'static str,
+    delta: f32,
+) -> El {
+    smooth_interactive(
+        row()
+            .key(format!("filter-step-{:?}-{symbol}", field))
+            .no_window_drag()
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .hit()
+            .size(22.0, 22.0)
+            .center()
+            .fill(oklcha(0.5, 0.0, 0.0, 0.0))
+            .hover_fill(subtle_hover_fill(dark))
+            .press_fill(subtle_press_fill(dark))
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.step_filter_number(field, delta, tx);
+            })
+            .child(text(symbol).font(TextStyle::new(13.0, 650.0)).color(fg)),
+    )
+}
+
+fn filter_number_control(
+    s: &AppState,
+    dark: bool,
+    fg: rune::Color,
+    field: FilterNumberField,
+    value_label: &'static str,
+) -> El {
+    let edit = &s.filter_edits[field as usize];
+    let input = text_input(edit, TextStyle::new(11.0, 600.0))
+        .key(format!("filter-number-{:?}", field))
+        .label(value_label)
+        .single_line()
+        .max_len(6)
+        .w(38.0)
+        .h(22.0)
+        .px(2.0)
+        .align(Align::Center)
+        .align_y(Align::Center)
+        .color(fg)
+        .fill(oklcha(0.5, 0.0, 0.0, 0.0))
+        .on_edit(move |s: &mut AppState| s.filter_edit_mut(field))
+        .on_input_key(|_s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| match &ev.key {
+            Key::Text(text) if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) => !text
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ch == '.' || ch == '∞'),
+            _ => false,
+        })
+        .on_submit(move |s: &mut AppState, tx: &mut Tx| s.commit_filter_edit(field, tx))
+        .on_focus_change(move |s: &mut AppState, focused: bool, tx: &mut Tx| {
+            if !focused {
+                s.commit_filter_edit(field, tx);
+            }
+        });
+    row()
+        .h(24.0)
+        .items_center()
+        .gap(4.0)
+        .child(
+            row()
+                .key(format!("filter-number-box-{:?}", field))
+                .h(24.0)
+                .items_center()
+                .radius(6.0)
+                .border(1.0, oklcha(0.5, 0.0, 0.0, 0.18))
+                .clip_rounded(6.0)
+                .child(filter_step_button(
+                    dark,
+                    fg,
+                    field,
+                    "-",
+                    "Decrease value",
+                    -1.0,
+                ))
+                .child(input)
+                .child(filter_step_button(
+                    dark,
+                    fg,
+                    field,
+                    "+",
+                    "Increase value",
+                    1.0,
+                )),
+        )
+}
+
+fn filter_range_value_slot(
+    s: &AppState,
+    dark: bool,
+    fg: rune::Color,
+    muted: rune::Color,
+    field: FilterNumberField,
+    value_text: String,
+    is_low: bool,
+) -> El {
+    let focused = s.filter_edits[field as usize].focused;
+    let show_input = s.filter_hover_number == Some(field) || focused;
+    let mut slot = row()
+        .key(format!("filter-value-slot-{:?}", field))
+        .w(128.0)
+        .h(26.0)
+        .items_center();
+    slot = if is_low {
+        slot.justify_start()
+    } else {
+        slot.justify_end()
+    };
+    if show_input {
+        slot = slot.child(filter_number_control(
+            s,
+            dark,
+            fg,
+            field,
+            if is_low {
+                "Minimum value"
+            } else {
+                "Maximum value"
+            },
+        ));
+    } else {
+        slot = slot.child(
+            text(value_text)
+                .font(TextStyle::new(if is_low { 10.5 } else { 11.0 }, if is_low { 500.0 } else { 600.0 }))
+                .color(if is_low { muted } else { fg }),
+        );
+    }
+    slot.on_hover_change(move |s: &mut AppState, inside: bool, tx: &mut Tx| {
+        let changed = if inside {
+            if s.filter_hover_number != Some(field) {
+                s.filter_hover_number = Some(field);
+                true
+            } else {
+                false
+            }
+        } else if s.filter_hover_number == Some(field) {
+            s.filter_hover_number = None;
+            true
+        } else {
+            false
+        };
+        if changed {
+            tx.instant();
+        }
+    })
+}
+
+fn filter_range_slider(
+    s: &AppState,
+    dark: bool,
+    accent: rune::Color,
+    fg: rune::Color,
+    muted: rune::Color,
+    key: &'static str,
+    low_label_text: &'static str,
+    high_label_text: &'static str,
+    low: f32,
+    high: f32,
+    max: f32,
+    log_min: f32,
+    curve: f32,
+    number_fields: Option<(FilterNumberField, FilterNumberField)>,
+) -> El {
+    let low_pos = log_position(low, max, log_min, curve);
+    let high_pos = log_position(high, max, log_min, curve);
+    let kit = filter_kit(dark, accent);
+    let low_text = if key.contains("ratio") {
+        format_ratio_label(low)
+    } else if key.contains("size") {
+        format_size_label(low)
+    } else if key.contains("megapixels") {
+        format_megapixels_label(low)
+    } else {
+        format_pixels_label(low)
+    };
+    let high_text = if high >= max - 0.0001 {
+        "∞".to_string()
+    } else if key.contains("ratio") {
+        format_ratio_label(high)
+    } else if key.contains("size") {
+        format_size_label(high)
+    } else if key.contains("megapixels") {
+        format_megapixels_label(high)
+    } else {
+        format_pixels_label(high)
+    };
+    let slider = rune_kit::RangeSlider::new(key, low_pos, high_pos)
+        .range(0.0..=1000.0)
+        .step(1.0)
+        .min_gap(0.0)
+        .hide_label()
+        .label(key)
+        .low_label(low_label_text)
+        .high_label(high_label_text)
+        .low_value_text(low_text.clone())
+        .high_value_text(high_text.clone())
+        .fill()
+        .control_size(rune_kit::ControlSize::Small)
+        .on_change_tx(move |s: &mut AppState, handle, position, done, tx| {
+            let is_low = matches!(handle, rune_kit::RangeHandle::Low);
+            match key {
+                "filter-size-slider" => s.set_filter_size(
+                    is_low,
+                    log_value(position, is_low, SIZE_MAX_MB, 1.0, 1.0),
+                ),
+                "filter-megapixels-slider" => s.set_filter_megapixels(
+                    is_low,
+                    log_value(position, is_low, MEGAPIXELS_MAX, 0.01, 1.2),
+                ),
+                "filter-width-slider" => s.set_filter_axis(
+                    FilterAxis::Width,
+                    is_low,
+                    log_value(position, is_low, PIXELS_MAX, 1.0, 1.0),
+                ),
+                "filter-height-slider" => s.set_filter_axis(
+                    FilterAxis::Height,
+                    is_low,
+                    log_value(position, is_low, PIXELS_MAX, 1.0, 1.0),
+                ),
+                "filter-longside-slider" => s.set_filter_axis(
+                    FilterAxis::LongSide,
+                    is_low,
+                    log_value(position, is_low, PIXELS_MAX, 1.0, 1.0),
+                ),
+                "filter-shortside-slider" => s.set_filter_axis(
+                    FilterAxis::ShortSide,
+                    is_low,
+                    log_value(position, is_low, PIXELS_MAX, 1.0, 1.0),
+                ),
+                "filter-ratio-slider" => s.set_filter_ratio(
+                    is_low,
+                    log_value(position, is_low, RATIO_MAX, 0.01, 1.0),
+                ),
+                _ => {}
+            }
+            if done {
+                s.apply_filter_change(tx);
+            } else {
+                s.sync_filter_edits();
+                tx.instant();
+            }
+        })
+        .build(&kit);
+    let low_slot = if let Some((low_field, _)) = number_fields {
+        filter_range_value_slot(s, dark, fg, muted, low_field, low_text, true)
+    } else {
+        row()
+            .h(26.0)
+            .items_center()
+            .justify_start()
+            .child(
+                text(low_text)
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(muted),
+            )
+    };
+    let high_slot = if let Some((_, high_field)) = number_fields {
+        filter_range_value_slot(s, dark, fg, muted, high_field, high_text, false)
+    } else {
+        row()
+            .h(26.0)
+            .items_center()
+            .justify_end()
+            .child(
+                text(high_text)
+                    .font(TextStyle::new(10.5, 550.0))
+                    .color(fg),
+            )
+    };
+    col()
+        .w_full()
+        .gap(1.0)
+        .child(slider)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(low_slot)
+                .child(high_slot),
+        )
+}
+
+fn filter_proportion_slider(
+    s: &AppState,
+    dark: bool,
+    accent: rune::Color,
+    fg: rune::Color,
+    muted: rune::Color,
+    numerator: bool,
+) -> El {
+    let (low, high) = if numerator {
+        s.filters.proportion_width_range()
+    } else {
+        s.filters.proportion_height_range()
+    };
+    let slider_key = if numerator {
+        "filter-proportion-numerator"
+    } else {
+        "filter-proportion-denominator"
+    };
+    let kit = filter_kit(dark, accent);
+    let slider = rune_kit::RangeSlider::new(slider_key, low, high)
+        .range(PROPORTION_MIN..=PROPORTION_MAX)
+        .step(PROPORTION_STEP)
+        .min_gap(0.0)
+        .hide_label()
+        .label(if numerator {
+            "Proportion numerator"
+        } else {
+            "Proportion denominator"
+        })
+        .low_label(if numerator {
+            "Minimum numerator"
+        } else {
+            "Minimum denominator"
+        })
+        .high_label(if numerator {
+            "Maximum numerator"
+        } else {
+            "Maximum denominator"
+        })
+        .low_value_text(format_proportion(low))
+        .high_value_text(format_proportion(high))
+        .fill()
+        .control_size(rune_kit::ControlSize::Small)
+        .on_change_tx(move |s: &mut AppState, handle, value, done, tx| {
+            let value = snap_proportion(value);
+            let is_low = matches!(handle, rune_kit::RangeHandle::Low);
+            if numerator {
+                if is_low {
+                    let high = s.filters.proportion_width_range().1;
+                    s.filters.proportion_width = value.min(high);
+                    s.filters.proportion_width_high = Some(high);
+                } else {
+                    let low = s.filters.proportion_width_range().0;
+                    s.filters.proportion_width = low;
+                    s.filters.proportion_width_high = Some(value.max(low));
+                }
+                collapse_proportion(
+                    &mut s.filters.proportion_height,
+                    &mut s.filters.proportion_height_high,
+                );
+            } else {
+                if is_low {
+                    let high = s.filters.proportion_height_range().1;
+                    s.filters.proportion_height = value.min(high);
+                    s.filters.proportion_height_high = Some(high);
+                } else {
+                    let low = s.filters.proportion_height_range().0;
+                    s.filters.proportion_height = low;
+                    s.filters.proportion_height_high = Some(value.max(low));
+                }
+                collapse_proportion(
+                    &mut s.filters.proportion_width,
+                    &mut s.filters.proportion_width_high,
+                );
+            }
+            if done {
+                s.apply_filter_change(tx);
+            } else {
+                s.sync_filter_edits();
+                tx.instant();
+            }
+        })
+        .build(&kit);
+    let low_field = if numerator {
+        FilterNumberField::ProportionWidthMin
+    } else {
+        FilterNumberField::ProportionHeightMin
+    };
+    let high_field = if numerator {
+        FilterNumberField::ProportionWidthMax
+    } else {
+        FilterNumberField::ProportionHeightMax
+    };
+    col()
+        .w_full()
+        .gap(1.0)
+        .child(
+            row().w_full().px(2.0).child(
+                text(if numerator { "Numerator" } else { "Denominator" })
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(muted),
+            ),
+        )
+        .child(slider)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(filter_range_value_slot(
+                    s,
+                    dark,
+                    fg,
+                    muted,
+                    low_field,
+                    format_proportion(low),
+                    true,
+                ))
+                .child(filter_range_value_slot(
+                    s,
+                    dark,
+                    fg,
+                    muted,
+                    high_field,
+                    format_proportion(high),
+                    false,
+                )),
+        )
+}
+
+fn filter_rating_policy_button(
+    dark: bool,
+    accent: rune::Color,
+    fg: rune::Color,
+    muted: rune::Color,
+    key: String,
+    label: &'static str,
+    aria_label: &'static str,
+    selected: bool,
+    accent_selected: bool,
+) -> El {
+    let gray_fill = if dark {
+        oklcha(0.8, 0.0, 0.0, 0.22)
+    } else {
+        oklcha(0.3, 0.0, 0.0, 0.16)
+    };
+    let gray_hover = if dark {
+        oklcha(0.8, 0.0, 0.0, 0.30)
+    } else {
+        oklcha(0.3, 0.0, 0.0, 0.24)
+    };
+    let gray_press = if dark {
+        oklcha(0.8, 0.0, 0.0, 0.36)
+    } else {
+        oklcha(0.3, 0.0, 0.0, 0.30)
+    };
+    let fill = if selected {
+        if accent_selected {
+            accent
+        } else {
+            gray_fill
+        }
+    } else {
+        oklcha(0.5, 0.0, 0.0, 0.0)
+    };
+    let hover_fill = if selected {
+        if accent_selected {
+            accent.brightness(1.08)
+        } else {
+            gray_hover
+        }
+    } else {
+        subtle_hover_fill(dark)
+    };
+    let press_fill = if selected {
+        if accent_selected {
+            accent.brightness(0.92)
+        } else {
+            gray_press
+        }
+    } else {
+        subtle_press_fill(dark)
+    };
+    smooth_interactive(
+        row()
+            .key(key)
+            .role("radio")
+            .label(aria_label)
+            .checked(selected)
+            .focusable(true)
+            .hit()
+            .h(22.0)
+            .px(6.0)
+            .center()
+            .radius(6.0)
+            .fill(fill)
+            .hover_fill(hover_fill)
+            .press_fill(press_fill)
+            .child(
+                text(label)
+                    .font(TextStyle::new(10.0, 600.0))
+                    .color(if selected {
+                        if accent_selected {
+                            oklch(0.98, 0.0, 0.0)
+                        } else {
+                            fg
+                        }
+                    } else {
+                        muted
+                    }),
+            ),
+    )
+}
+
+fn filter_rating_row(
+    _s: &AppState,
+    dark: bool,
+    accent: rune::Color,
+    fg: rune::Color,
+    muted: rune::Color,
+    code: &str,
+    display: &str,
+    current: RatingPolicy,
+    effective: RatingPolicy,
+) -> El {
+    let track = if dark {
+        oklcha(0.04, 0.0, 0.0, 0.45)
+    } else {
+        oklcha(0.1, 0.0, 0.0, 0.08)
+    };
+    let code_owned = code.to_string();
+    let mut segment = row()
+        .key(format!("filter-rating-{code}"))
+        .h(24.0)
+        .padding(2.0)
+        .gap(1.0)
+        .radius(7.0)
+        .fill(track);
+    let mut options = Vec::with_capacity(4);
+    if current != RatingPolicy::Default {
+        options.push((RatingPolicy::Default, "Default", "Default age-rating policy"));
+    }
+    options.extend([
+        (RatingPolicy::Show, "Show", "Show media"),
+        (RatingPolicy::Blur, "Blur", "Blur media until held"),
+        (RatingPolicy::Hide, "Hide", "Hide media from server requests"),
+    ]);
+    for (policy, label, aria) in options {
+        let selected = if current == RatingPolicy::Default {
+            policy != RatingPolicy::Default && policy == effective
+        } else {
+            policy == current
+        };
+        let accent_selected = selected && current != RatingPolicy::Default;
+        let mut button = filter_rating_policy_button(
+            dark,
+            accent,
+            fg,
+            muted,
+            format!("filter-rating-{code}-{:?}", policy),
+            label,
+            aria,
+            selected,
+            accent_selected,
+        );
+        if code_owned.is_empty() {
+            button = button.on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.set_unrated_policy(policy, tx);
+            });
+        } else {
+            let code_click = code_owned.clone();
+            button = button.on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.set_rating_policy(&code_click, policy, tx);
+            });
+        }
+        segment = segment.child(button);
+    }
+    row()
+        .w_full()
+        .h(28.0)
+        .items_center()
+        .justify_between()
+        .child(text(display).font(TextStyle::new(11.0, 600.0)).color(fg))
+        .child(segment)
+}
+
+fn filter_choice_trigger(
+    _s: &AppState,
+    dark: bool,
+    _fg: rune::Color,
+    muted: rune::Color,
+    key: &'static str,
+    label: &'static str,
+    open: bool,
+    child: El,
+) -> El {
+    smooth_interactive(
+        row()
+            .key(key)
+            .no_window_drag()
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .hit()
+            .w_full()
+            .h(32.0)
+            .px(9.0)
+            .items_center()
+            .justify_between()
+            .radius(8.0)
+            .fill(if open {
+                subtle_hover_fill(dark)
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.14)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.08)
+            })
+            .hover_fill(subtle_hover_fill(dark))
+            .press_fill(subtle_press_fill(dark))
+            .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
+            .child(child)
+            .child(
+                text(if open { "▴" } else { "▾" })
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(muted),
+            ),
+    )
+}
+
+fn filter_resolution_option_content(
+    preset: &'static filters::ResolutionPreset,
+    fg: rune::Color,
+    muted: rune::Color,
+) -> El {
+    let mut main = row().items_center().gap(5.0).min_w(0.0);
+    let name_max_w = if preset.width > 0 && preset.height > 0 {
+        130.0
+    } else {
+        230.0
+    };
+    main = main.child(
+        text(preset.name)
+            .max_w(name_max_w)
+            .truncate()
+            .font(TextStyle::new(11.0, 550.0))
+            .color(fg),
+    );
+    if let Some(badge) = preset.badge {
+        main = main.child(
+            row()
+                .px(5.0)
+                .h(16.0)
+                .items_center()
+                .radius(5.0)
+                .fill(oklcha(0.5, 0.0, 0.0, 0.16))
+                .child(
+                    text(badge)
+                        .font(TextStyle::new(9.5, 600.0))
+                        .color(muted),
+                ),
+        );
+    }
+    let mut content = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(6.0)
+        .child(main);
+    if preset.width > 0 && preset.height > 0 {
+        content = content.child(
+            text(format!("{} x {}", preset.width, preset.height))
+                .font(TextStyle::new(10.0, 500.0))
+                .color(muted),
+        );
+    }
+    content
+}
+
+fn filter_ratio_badge(badge: &filters::RatioBadge, fg: rune::Color, muted: rune::Color) -> El {
+    let mut mark = row().items_center().gap(2.0);
+    if let Some(prefix) = badge.prefix {
+        mark = mark.child(
+            text(prefix)
+                .font(TextStyle::new(10.5, 600.0))
+                .color(muted),
+        );
+    }
+    mark = mark.child(
+        row()
+            .gap(1.0)
+            .px(4.0)
+            .h(18.0)
+            .items_center()
+            .radius(6.0)
+            .fill(oklcha(0.5, 0.0, 0.0, 0.12))
+            .child(
+                text(badge.numerator)
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(fg),
+            )
+            .child(
+                text(":")
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(muted),
+            )
+            .child(
+                text(badge.denominator)
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(fg),
+            ),
+    );
+    if let Some(suffix) = badge.suffix {
+        mark = mark.child(
+            text(suffix)
+                .font(TextStyle::new(10.5, 600.0))
+                .color(muted),
+        );
+    }
+    mark
+}
+
+fn filter_exclusion_capsule(
+    exclusion: &filters::AlbumExclusion,
+    dark: bool,
+    accent: rune::Color,
+    fg: rune::Color,
+) -> El {
+    let enabled = exclusion.enabled;
+    let key = exclusion.key.clone();
+    let label = if exclusion.label.trim().is_empty() {
+        exclusion.key.clone()
+    } else {
+        exclusion.label.clone()
+    };
+    let label_clone = label.clone();
+    let mut capsule = smooth_interactive(
+        row()
+            .key(format!("filter-exclusion-{}", exclusion.key))
+            .role("button")
+            .label(if enabled {
+                format!("Exclude album {label}: currently excluded, click to skip")
+            } else {
+                format!("Skip album {label}: currently skipped, click to exclude")
+            })
+            .focusable(true)
+            .hit()
+            .h(24.0)
+            .px(8.0)
+            .center()
+            .radius(6.0)
+            .fill(if enabled {
+                accent
+            } else {
+                oklcha(0.5, 0.0, 0.0, 0.0)
+            })
+            .hover_fill(if enabled {
+                accent.brightness(1.08)
+            } else {
+                subtle_hover_fill(dark)
+            })
+            .press_fill(if enabled {
+                accent.brightness(0.92)
+            } else {
+                subtle_press_fill(dark)
+            })
+            .border(
+                1.0,
+                if enabled {
+                    accent
+                } else {
+                    oklcha(0.5, 0.0, 0.0, 0.22)
+                },
+            )
+            .hover_group_pointer()
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.toggle_filter_album_exclusion(&key, tx);
+            })
+            .child(
+                text(label_clone)
+                    .font(TextStyle::new(10.5, if enabled { 650.0 } else { 550.0 }))
+                    .color(if enabled {
+                        oklch(0.98, 0.0, 0.0)
+                    } else {
+                        fg
+                    }),
+            ),
+    );
+    if !enabled {
+        let remove_key = exclusion.key.clone();
+        capsule = capsule.child(
+            smooth_interactive(
+                row()
+                    .key(format!("filter-exclusion-remove-{}", exclusion.key))
+                    .role("button")
+                    .label(format!("Remove {label} from exclusion history"))
+                    .focusable(true)
+                    .hit()
+                    .pin(None, Some(3.0), Some(1.0), None)
+                    .size(18.0, 18.0)
+                    .center()
+                    .radius(6.0)
+                    .backdrop_blur(10.0)
+                    .fill(if dark {
+                        oklcha(0.8, 0.0, 0.0, 0.20)
+                    } else {
+                        oklcha(0.1, 0.0, 0.0, 0.14)
+                    })
+                    .hover_fill(if dark {
+                        oklcha(0.8, 0.0, 0.0, 0.32)
+                    } else {
+                        oklcha(0.1, 0.0, 0.0, 0.24)
+                    })
+                    .press_fill(if dark {
+                        oklcha(0.8, 0.0, 0.0, 0.42)
+                    } else {
+                        oklcha(0.1, 0.0, 0.0, 0.34)
+                    })
+                    .border(
+                        1.0,
+                        if dark {
+                            oklcha(0.8, 0.0, 0.0, 0.18)
+                        } else {
+                            oklcha(0.1, 0.0, 0.0, 0.12)
+                        },
+                    )
+                    .group_opacity(0.0, 1.0)
+                    .group_motion(
+                        Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT),
+                        Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT),
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.remove_filter_album_exclusion(&remove_key, tx)
+                    })
+                    .child(
+                        rune::icon(&rune_kit::glyphs::CLOSE, 11.0)
+                            .color(fg)
+                            .a11y_hidden(),
+                    ),
+            ),
+        );
+    }
+    capsule
+}
+
+fn filter_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
+
     let fg = if dark {
         oklch(0.96, 0.003, 265.0)
     } else {
         oklch(0.16, 0.005, 265.0)
     };
-    let panel_bg = if dark {
-        oklcha(0.10, 0.004, 265.0, 0.58)
+    let muted = if dark {
+        oklch(0.72, 0.008, 265.0)
     } else {
-        oklcha(0.98, 0.002, 265.0, 0.66)
+        oklch(0.44, 0.008, 265.0)
     };
-    let panel_border = oklcha(0.5, 0.0, 0.0, 0.16);
-    let mut panel = col()
-        .key("sort-panel")
-        .anchored_fit("sort-button", Side::Bottom, Align::End, 8.0)
-        .w(180.0)
-        .padding(6.0)
-        .gap(2.0)
-        .radius(12.0)
-        .backdrop_blur(18.0)
-        .fill(panel_bg)
-        .border(1.0, panel_border)
-        .shadow(12.0, 30.0, oklcha(0.0, 0.0, 0.0, 0.35));
-    for (idx, (label, _query)) in SORT_OPTIONS.iter().enumerate() {
-        let selected = idx == s.sort_idx;
-        panel = panel.child(smooth_interactive(
+    let red = if dark {
+        oklch(0.70, 0.19, 25.0)
+    } else {
+        oklch(0.52, 0.19, 25.0)
+    };
+    let panel_bg = menu_surface_bg(dark);
+    let panel_border = menu_surface_border();
+    let transparent = oklcha(0.5, 0.0, 0.0, 0.0);
+    let control_width = 280.0;
+    let mut content = col().w(control_width).gap(10.0);
+    let reset_enabled = s.filters.active_count() > 0 || s.show_hidden;
+    let reset_button = smooth_interactive(
+        row()
+            .key("filter-reset")
+            .role("button")
+            .label("Reset filters")
+            .focusable(reset_enabled)
+            .disabled(!reset_enabled)
+            .hit()
+            .h(24.0)
+            .px(9.0)
+            .center()
+            .radius(6.0)
+            .fill(if dark {
+                oklcha(0.5, 0.0, 0.0, 0.15)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.09)
+            })
+            .hover_fill(if reset_enabled {
+                subtle_hover_fill(dark)
+            } else {
+                oklcha(0.5, 0.0, 0.0, 0.0)
+            })
+            .press_fill(if reset_enabled {
+                subtle_press_fill(dark)
+            } else {
+                oklcha(0.5, 0.0, 0.0, 0.0)
+            })
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                if s.filters.active_count() > 0 || s.show_hidden {
+                    s.reset_filters(tx);
+                }
+            })
+            .child(
+                text("Reset")
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(if reset_enabled { fg } else { muted }),
+            ),
+    );
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text("Filters")
+                    .font(TextStyle::new(13.0, 650.0))
+                    .color(fg),
+            )
+            .child(reset_button),
+    );
+
+    // 1. Media type
+    content = content.child(filter_section_label("Type", fg));
+    let mut type_row = row().w_full().gap(2.0);
+    for (code, label) in filters::MEDIA_TYPES {
+        let selected = s.filters.type_selected(code);
+        let code_owned = code.to_string();
+        type_row = type_row.child(smooth_interactive(
             row()
-                .key(format!("sort-{idx}"))
-                .role("button")
-                .label(format!("Sort by {label}"))
+                .key(format!("filter-type-{code}"))
+                .role("checkbox")
+                .label(*label)
+                .checked(selected)
                 .focusable(true)
                 .hit()
-                .h(30.0)
-                .w_full()
-                .px(10.0)
-                .center_y()
-                .gap(8.0)
-                .radius(7.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(28.0)
+                .px(1.0)
+                .center()
+                .radius(8.0)
                 .fill(if selected {
                     accent
+                } else if dark {
+                    oklcha(0.5, 0.0, 0.0, 0.15)
                 } else {
-                    oklcha(0.5, 0.0, 0.0, 0.0)
+                    oklcha(0.3, 0.0, 0.0, 0.09)
                 })
                 .hover_fill(if selected {
                     accent.brightness(1.08)
@@ -8698,31 +10843,817 @@ fn sort_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 } else {
                     subtle_press_fill(dark)
                 })
-                .hover_group()
-                .on_press(move |s: &mut AppState, tx: &mut Tx| s.switch_sort(idx, tx))
-                .child(
-                    rune::icon(
-                        if selected {
-                            &rune_kit::glyphs::CHECK_SMALL
-                        } else {
-                            &rune_kit::glyphs::DASH
-                        },
-                        10.0,
-                    )
-                    .color(if selected {
-                        oklch(0.98, 0.0, 0.0)
+                .border(
+                    1.0,
+                    if selected {
+                        accent
                     } else {
-                        oklcha(0.5, 0.0, 0.0, 0.0)
-                    })
-                    .a11y_hidden(),
+                        oklcha(0.5, 0.0, 0.0, 0.16)
+                    },
                 )
+                .on_press({
+                    let code_owned = code_owned.clone();
+                    move |s: &mut AppState, tx: &mut Tx| s.toggle_filter_type(&code_owned, tx)
+                })
+                .on_secondary_press(move |s: &mut AppState, _press, tx: &mut Tx| {
+                    s.context_filter_type(&code_owned, tx)
+                })
                 .child(
                     text(*label)
-                        .font(TextStyle::new(12.0, 550.0))
-                        .color(if selected { oklch(0.98, 0.0, 0.0) } else { fg }),
+                        .font(TextStyle::new(9.5, 600.0))
+                        .color(if selected {
+                            oklch(0.98, 0.0, 0.0)
+                        } else {
+                            fg
+                        }),
                 ),
         ));
     }
+    content = content.child(type_row);
+    content = content.child(
+        row()
+            .w_full()
+            .h(24.0)
+            .items_center()
+            .justify_between()
+            .child(
+                text("Show hidden")
+                    .font(TextStyle::new(11.0, 550.0))
+                    .color(fg),
+            )
+            .child(filter_switch(
+                "hidden-toggle".to_string(),
+                "Show hidden media".to_string(),
+                s.show_hidden,
+                dark,
+                accent,
+                |s: &mut AppState, tx: &mut Tx| s.toggle_show_hidden(tx),
+            )),
+    );
+
+    // Excluded albums
+    content = content.child(filter_section_label("Exclude albums", fg));
+    let album_input = text_input(&s.filter_album_input, TextStyle::new(11.0, 500.0))
+        .key("filter-album-input")
+        .label("Exclude album by alias, hash, name or title")
+        .single_line()
+        .max_len(128)
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .align_y(Align::Center)
+        .radius(8.0)
+        .color(fg)
+        .caret(accent, accent.brightness(1.4))
+        .placeholder("Alias, hash, name or title", muted)
+        .fill(transparent)
+        .hover_fill(subtle_hover_fill(dark))
+        .border(1.0, oklcha(0.5, 0.0, 0.0, 0.20))
+        .hover_border(accent)
+        .on_edit(|s: &mut AppState| &mut s.filter_album_input)
+        .on_input_change(|s: &mut AppState, tx: &mut Tx| {
+            if s.filter_album_error.take().is_some() {
+                tx.instant();
+            }
+        })
+        .on_submit(|s: &mut AppState, tx: &mut Tx| s.submit_filter_album_input(tx));
+    content = content.child(album_input);
+    if let Some(err) = &s.filter_album_error {
+        content = content.child(
+            text(err.clone())
+                .max_w(control_width)
+                .wrap()
+                .font(TextStyle::new(10.5, 500.0))
+                .color(red),
+        );
+    }
+    if !s.nested && s.filters.exclude_param().is_some() {
+        content = content.child(
+            text("Excluded albums apply when Nested media is enabled.")
+                .font(TextStyle::new(9.5, 500.0))
+                .color(muted),
+        );
+    }
+    if !s.filters.album_exclusions.is_empty() {
+        let mut capsules = row().w_full().gap(4.0).flex_wrap();
+        for exclusion in &s.filters.album_exclusions {
+            capsules = capsules.child(filter_exclusion_capsule(
+                exclusion, dark, accent, fg,
+            ));
+        }
+        content = content.child(capsules);
+    }
+
+    // 2. Age ratings
+    content = content.child(filter_section_label("Age ratings", fg));
+    let mut ratings_col = col().w_full().gap(2.0);
+    if s.ratings.is_empty() {
+        ratings_col = ratings_col.child(
+            row().w_full().justify_center().h(24.0).child(
+                text(if s.ratings_loaded {
+                    "No age ratings configured"
+                } else {
+                    "Loading age ratings..."
+                })
+                .font(TextStyle::new(10.5, 500.0))
+                .color(muted),
+            ),
+        );
+    } else {
+        for rating in &s.ratings {
+            let policy = s
+                .filters
+                .ratings
+                .get(&rating.code)
+                .copied()
+                .unwrap_or_default();
+            let effective = policy.resolve(Some(&rating.preset));
+            ratings_col = ratings_col.child(filter_rating_row(
+                s,
+                dark,
+                accent,
+                fg,
+                muted,
+                &rating.code,
+                &rating.code,
+                policy,
+                effective,
+            ));
+        }
+    }
+    let unrated_policy = s.filters.unrated_rating;
+    ratings_col = ratings_col.child(filter_rating_row(
+        s,
+        dark,
+        accent,
+        fg,
+        muted,
+        "",
+        "Unrated",
+        unrated_policy,
+        unrated_policy.resolve(None),
+    ));
+    content = content.child(ratings_col);
+
+    // 3. File size
+    content = content.child(filter_section_label("File size", fg));
+    content = content.child(filter_range_slider(
+        s,
+        dark,
+        accent,
+        fg,
+        muted,
+        "filter-size-slider",
+        "Minimum file size",
+        "Maximum file size",
+        s.filters.size_min_mb,
+        s.filters.size_max_mb,
+        SIZE_MAX_MB,
+        1.0,
+        1.0,
+        Some((FilterNumberField::SizeMin, FilterNumberField::SizeMax)),
+    ));
+
+    // 4. Megapixels
+    content = content.child(filter_section_label("Megapixels", fg));
+    content = content.child(filter_range_slider(
+        s,
+        dark,
+        accent,
+        fg,
+        muted,
+        "filter-megapixels-slider",
+        "Minimum megapixels",
+        "Maximum megapixels",
+        s.filters.megapixels_min,
+        s.filters.megapixels_max,
+        MEGAPIXELS_MAX,
+        0.01,
+        1.2,
+        Some((FilterNumberField::MpMin, FilterNumberField::MpMax)),
+    ));
+
+    // 5. Resolution
+    content = content.child(filter_section_label("Resolution", fg));
+    let selected_resolution =
+        resolution_preset(&s.filters.resolution_preset).unwrap_or(&RESOLUTION_PRESETS[0]);
+    let resolution_trigger_child =
+        filter_resolution_option_content(selected_resolution, fg, muted);
+    content = content.child(
+        filter_choice_trigger(
+            s,
+            dark,
+            fg,
+            muted,
+            "filter-resolution-select",
+            "Resolution preset",
+            s.filter_resolution_open,
+            resolution_trigger_child,
+        )
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.filter_resolution_open = !s.filter_resolution_open;
+            if s.filter_resolution_open {
+                s.filter_ratio_open = false;
+            }
+            tx.animated();
+        }),
+    );
+    let fixed_resolution = selected_resolution.width > 0 && selected_resolution.height > 0;
+    if fixed_resolution {
+        let mut orientation_row = row().w_full().gap(4.0);
+        for (value, label) in [("sides", "Any"), ("wide", "Wide"), ("tall", "Tall")] {
+            let selected = s.filters.resolution_orientation == value;
+            orientation_row = orientation_row.child(smooth_interactive(
+                row()
+                    .key(format!("filter-resolution-orientation-{value}"))
+                    .role("radio")
+                    .label(format!("Resolution orientation: {label}"))
+                    .checked(selected)
+                    .focusable(true)
+                    .hit()
+                    .grow(1.0)
+                    .h(26.0)
+                    .center()
+                    .radius(7.0)
+                    .fill(if selected {
+                        accent
+                    } else if dark {
+                        oklcha(0.5, 0.0, 0.0, 0.14)
+                    } else {
+                        oklcha(0.3, 0.0, 0.0, 0.08)
+                    })
+                    .hover_fill(if selected {
+                        accent.brightness(1.08)
+                    } else {
+                        subtle_hover_fill(dark)
+                    })
+                    .press_fill(if selected {
+                        accent.brightness(0.92)
+                    } else {
+                        subtle_press_fill(dark)
+                    })
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.set_resolution_orientation(value, tx);
+                    })
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(10.5, 600.0))
+                            .color(if selected {
+                                oklch(0.98, 0.0, 0.0)
+                            } else {
+                                fg
+                            }),
+                    ),
+            ));
+        }
+        content = content.child(orientation_row);
+    }
+    if s.filters.resolution_preset == "custom-sides" {
+        content = content.child(
+            text("Width")
+                .font(TextStyle::new(10.0, 500.0))
+                .color(muted),
+        );
+        content = content.child(filter_range_slider(
+            s,
+            dark,
+            accent,
+            fg,
+            muted,
+            "filter-width-slider",
+            "Minimum width",
+            "Maximum width",
+            s.filters.width_min,
+            s.filters.width_max,
+            PIXELS_MAX,
+            1.0,
+            1.0,
+        Some((FilterNumberField::WidthMin, FilterNumberField::WidthMax)),
+        ));
+        content = content.child(
+            text("Height")
+                .font(TextStyle::new(10.0, 500.0))
+                .color(muted),
+        );
+        content = content.child(filter_range_slider(
+            s,
+            dark,
+            accent,
+            fg,
+            muted,
+            "filter-height-slider",
+            "Minimum height",
+            "Maximum height",
+            s.filters.height_min,
+            s.filters.height_max,
+            PIXELS_MAX,
+            1.0,
+            1.0,
+        Some((FilterNumberField::HeightMin, FilterNumberField::HeightMax)),
+        ));
+    } else if s.filters.resolution_preset == "custom-axes" {
+        content = content.child(
+            text("Long side")
+                .font(TextStyle::new(10.0, 500.0))
+                .color(muted),
+        );
+        content = content.child(filter_range_slider(
+            s,
+            dark,
+            accent,
+            fg,
+            muted,
+            "filter-longside-slider",
+            "Minimum long side",
+            "Maximum long side",
+            s.filters.resolution_min,
+            s.filters.resolution_max,
+            PIXELS_MAX,
+            1.0,
+            1.0,
+        Some((FilterNumberField::LongSideMin, FilterNumberField::LongSideMax)),
+        ));
+        content = content.child(
+            text("Short side")
+                .font(TextStyle::new(10.0, 500.0))
+                .color(muted),
+        );
+        content = content.child(filter_range_slider(
+            s,
+            dark,
+            accent,
+            fg,
+            muted,
+            "filter-shortside-slider",
+            "Minimum short side",
+            "Maximum short side",
+            s.filters.short_side_min,
+            s.filters.short_side_max,
+            PIXELS_MAX,
+            1.0,
+            1.0,
+        Some((FilterNumberField::ShortSideMin, FilterNumberField::ShortSideMax)),
+        ));
+    }
+
+    // 6. Ratio
+    content = content.child(filter_section_label("Ratio", fg));
+    let selected_ratio = ratio_preset(&s.filters.ratio_preset).unwrap_or(&RATIO_PRESETS[0]);
+    let mut ratio_trigger_content = row().items_center().gap(6.0).child(
+        text(selected_ratio.name)
+            .max_w(160.0)
+            .truncate()
+            .font(TextStyle::new(11.0, 550.0))
+            .color(fg),
+    );
+    if let Some(badge) = selected_ratio.badge.as_ref() {
+        ratio_trigger_content = ratio_trigger_content.child(filter_ratio_badge(badge, fg, muted));
+    }
+    content = content.child(
+        filter_choice_trigger(
+            s,
+            dark,
+            fg,
+            muted,
+            "filter-ratio-select",
+            "Ratio preset",
+            s.filter_ratio_open,
+            ratio_trigger_content,
+        )
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.filter_ratio_open = !s.filter_ratio_open;
+            if s.filter_ratio_open {
+                s.filter_resolution_open = false;
+            }
+            tx.animated();
+        }),
+    );
+    if s.filters.ratio_preset == "custom" {
+        content = content.child(filter_range_slider(
+            s,
+            dark,
+            accent,
+            fg,
+            muted,
+            "filter-ratio-slider",
+            "Minimum ratio",
+            "Maximum ratio",
+            s.filters.ratio_min,
+            s.filters.ratio_max,
+            RATIO_MAX,
+            0.01,
+            1.0,
+        Some((FilterNumberField::RatioMin, FilterNumberField::RatioMax)),
+        ));
+    } else if s.filters.ratio_preset == "proportions" {
+        content = content.child(filter_proportion_slider(
+            s, dark, accent, fg, muted, true,
+        ));
+        content = content.child(filter_proportion_slider(
+            s, dark, accent, fg, muted, false,
+        ));
+    }
+
+    let max_height = (s.viewport_h.get() - 20.0).max(220.0);
+    let mut panel = col()
+        .key("filter-panel")
+        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+        .transition_motion(
+            Curve::tween(0.16, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
+        .anchored_fit("filter-button", Side::Bottom, Align::End, 8.0)
+        .on_background_press(|_s: &mut AppState, _tx: &mut Tx| {})
+        .w(300.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(14.0)
+        .backdrop_blur(18.0)
+        .fill(panel_bg)
+        .border(1.0, panel_border)
+        .shadow(12.0, 30.0, oklcha(0.0, 0.0, 0.0, 0.35))
+        .child(
+            col()
+                .key("filter-panel-scroll")
+                .w_full()
+                .max_h(max_height)
+                .shrink()
+                .min_h(0.0)
+                .padding(10.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content),
+        );
+
+    if s.filter_resolution_open {
+        let mut options = col()
+            .key("filter-resolution-dropdown")
+            .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::tween(0.16, Easing::EASE_OUT),
+                Curve::tween(0.12, Easing::EASE_OUT),
+            )
+            .on_background_press(|_s: &mut AppState, _tx: &mut Tx| {})
+            .w(280.0)
+            .gap(1.0)
+            .padding(4.0)
+            .radius(10.0)
+            .backdrop_blur(18.0)
+            .fill(menu_surface_bg(dark))
+            .border(1.0, panel_border)
+            .shadow(10.0, 24.0, oklcha(0.0, 0.0, 0.0, 0.30));
+        let mut list = col().w_full().gap(1.0);
+        for preset in RESOLUTION_PRESETS {
+            let selected = s
+                .filters
+                .resolution_preset
+                .eq_ignore_ascii_case(preset.value);
+            let value = preset.value.to_string();
+            list = list.child(smooth_interactive(
+                row()
+                    .key(format!("filter-resolution-option-{}", preset.value))
+                    .role("option")
+                    .label(format!("Resolution: {}", preset.name))
+                    .checked(selected)
+                    .focusable(true)
+                    .hit()
+                    .h(30.0)
+                    .w_full()
+                    .px(7.0)
+                    .items_center()
+                    .radius(6.0)
+                    .fill(if selected { accent } else { transparent })
+                    .hover_fill(if selected {
+                        accent.brightness(1.08)
+                    } else {
+                        subtle_hover_fill(dark)
+                    })
+                    .press_fill(if selected {
+                        accent.brightness(0.92)
+                    } else {
+                        subtle_press_fill(dark)
+                    })
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.set_resolution_preset(&value, tx);
+                    })
+                    .child(filter_resolution_option_content(
+                        preset,
+                        if selected { oklch(0.98, 0.0, 0.0) } else { fg },
+                        if selected {
+                            oklcha(1.0, 0.0, 0.0, 0.80)
+                        } else {
+                            muted
+                        },
+                    )),
+            ));
+        }
+        options = options.child(
+            col()
+                .key("filter-resolution-options-scroll")
+                .w_full()
+                .max_h(320.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        );
+        if fixed_resolution {
+            options = options.child(filter_divider());
+            options = options.child(
+                row()
+                    .w_full()
+                    .h(30.0)
+                    .px(6.0)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("Strict match")
+                            .font(TextStyle::new(11.0, 550.0))
+                            .color(fg),
+                    )
+                    .child(filter_switch(
+                        "filter-resolution-strict".to_string(),
+                        "Strict match".to_string(),
+                        s.filters.resolution_strict,
+                        dark,
+                        accent,
+                        |s: &mut AppState, tx: &mut Tx| {
+                            let strict = !s.filters.resolution_strict;
+                            s.set_resolution_strict(strict, tx);
+                        },
+                    )),
+            );
+        }
+        panel = panel.child(options.anchored_fit(
+            "filter-resolution-select",
+            Side::Bottom,
+            Align::Start,
+            4.0,
+        ));
+    }
+
+    if s.filter_ratio_open {
+        let mut list = col()
+            .key("filter-ratio-dropdown")
+            .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::tween(0.16, Easing::EASE_OUT),
+                Curve::tween(0.12, Easing::EASE_OUT),
+            )
+            .on_background_press(|_s: &mut AppState, _tx: &mut Tx| {})
+            .w(280.0)
+            .gap(1.0)
+            .padding(4.0)
+            .radius(10.0)
+            .backdrop_blur(18.0)
+            .fill(menu_surface_bg(dark))
+            .border(1.0, panel_border)
+            .shadow(10.0, 24.0, oklcha(0.0, 0.0, 0.0, 0.30));
+        let mut rows = col().w_full().gap(1.0);
+        for preset in RATIO_PRESETS {
+            let selected = s.filters.ratio_preset == preset.value;
+            let value = preset.value.to_string();
+            let mut label_row = row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(preset.name)
+                        .max_w(160.0)
+                        .truncate()
+                        .font(TextStyle::new(11.0, 550.0))
+                        .color(if selected {
+                            oklch(0.98, 0.0, 0.0)
+                        } else {
+                            fg
+                        }),
+                );
+            if let Some(badge) = preset.badge.as_ref() {
+                label_row = label_row.child(filter_ratio_badge(
+                    badge,
+                    if selected { oklch(0.98, 0.0, 0.0) } else { fg },
+                    if selected {
+                        oklcha(1.0, 0.0, 0.0, 0.80)
+                    } else {
+                        muted
+                    },
+                ));
+            }
+            rows = rows.child(smooth_interactive(
+                row()
+                    .key(format!("filter-ratio-option-{}", preset.value))
+                    .role("option")
+                    .label(format!("Ratio: {}", preset.name))
+                    .checked(selected)
+                    .focusable(true)
+                    .hit()
+                    .h(30.0)
+                    .w_full()
+                    .px(7.0)
+                    .items_center()
+                    .radius(6.0)
+                    .fill(if selected { accent } else { transparent })
+                    .hover_fill(if selected {
+                        accent.brightness(1.08)
+                    } else {
+                        subtle_hover_fill(dark)
+                    })
+                    .press_fill(if selected {
+                        accent.brightness(0.92)
+                    } else {
+                        subtle_press_fill(dark)
+                    })
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.set_ratio_preset(&value, tx);
+                    })
+                    .child(label_row),
+            ));
+        }
+        list = list.child(
+            col()
+                .key("filter-ratio-options-scroll")
+                .w_full()
+                .max_h(360.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(rows),
+        );
+        panel = panel.child(list.anchored_fit(
+            "filter-ratio-select",
+            Side::Bottom,
+            Align::Start,
+            4.0,
+        ));
+    }
+    panel
+}
+
+fn sort_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let muted = if dark {
+        oklch(0.72, 0.008, 265.0)
+    } else {
+        oklch(0.44, 0.008, 265.0)
+    };
+    let panel_bg = menu_surface_bg(dark);
+    let panel_border = menu_surface_border();
+    let transparent = oklcha(0.5, 0.0, 0.0, 0.0);
+    let mut panel = col()
+        .key("sort-panel")
+        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+        .transition_motion(
+            Curve::tween(0.16, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
+        .anchored_fit("sort-button", Side::Bottom, Align::End, 8.0)
+        .on_background_press(|_s: &mut AppState, _tx: &mut Tx| {})
+        .w(236.0)
+        .padding(6.0)
+        .gap(4.0)
+        .radius(12.0)
+        .backdrop_blur(18.0)
+        .fill(panel_bg)
+        .border(1.0, panel_border)
+        .shadow(12.0, 30.0, oklcha(0.0, 0.0, 0.0, 0.35));
+    let mut grid = col().w_full().gap(2.0);
+    for row_start in (0..SORT_OPTIONS.len()).step_by(2) {
+        let mut grid_row = row().w_full().gap(2.0);
+        let last = (row_start + 2).min(SORT_OPTIONS.len());
+        for idx in row_start..last {
+            let option = SORT_OPTIONS[idx];
+            let label = option.label;
+            let selected = idx == s.sort_idx;
+            grid_row = grid_row.child(smooth_interactive(
+                row()
+                    .key(format!("sort-{idx}"))
+                    .role("button")
+                    .label(format!("Sort by {label}"))
+                    .focusable(true)
+                    .hit()
+                    .h(30.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(7.0)
+                    .center_y()
+                    .gap(5.0)
+                    .radius(7.0)
+                    .fill(if selected { accent } else { transparent })
+                    .hover_fill(if selected {
+                        accent.brightness(1.08)
+                    } else {
+                        subtle_hover_fill(dark)
+                    })
+                    .press_fill(if selected {
+                        accent.brightness(0.92)
+                    } else {
+                        subtle_press_fill(dark)
+                    })
+                    .hover_group()
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| s.switch_sort(idx, tx))
+                    .child(
+                        rune::icon(
+                            if selected {
+                                &rune_kit::glyphs::CHECK_SMALL
+                            } else {
+                                &rune_kit::glyphs::DASH
+                            },
+                            10.0,
+                        )
+                        .color(if selected {
+                            oklch(0.98, 0.0, 0.0)
+                        } else {
+                            transparent
+                        })
+                        .a11y_hidden(),
+                    )
+                    .child(
+                        text(label)
+                            .max_w(78.0)
+                            .truncate()
+                            .font(TextStyle::new(11.5, 550.0))
+                            .color(if selected { oklch(0.98, 0.0, 0.0) } else { fg }),
+                    ),
+            ));
+        }
+        if last - row_start == 1 {
+            grid_row = grid_row.child(el().grow(1.0).min_w(0.0));
+        }
+        grid = grid.child(grid_row);
+    }
+    panel = panel.child(grid);
+    panel = panel.child(el().w_full().h(1.0).fill(oklcha(0.5, 0.0, 0.0, 0.14)));
+    let random = SORT_OPTIONS[s.sort_idx].key == "random";
+    let reversed = !random && s.sort_descending != SORT_OPTIONS[s.sort_idx].default_descending;
+    let reverse_hover = if random {
+        transparent
+    } else if reversed {
+        accent.brightness(1.08)
+    } else {
+        subtle_hover_fill(dark)
+    };
+    let reverse_press = if random {
+        transparent
+    } else if reversed {
+        accent.brightness(0.92)
+    } else {
+        subtle_press_fill(dark)
+    };
+    panel = panel.child(smooth_interactive(
+        row()
+            .key("sort-reverse")
+            .role("button")
+            .label("Reverse sort direction")
+            .focusable(!random)
+            .hit()
+            .h(28.0)
+            .w_full()
+            .px(9.0)
+            .items_center()
+            .justify_between()
+            .radius(7.0)
+            .fill(if reversed { accent } else { transparent })
+            .hover_fill(reverse_hover)
+            .press_fill(reverse_press)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if random {
+                    return;
+                }
+                s.toggle_sort_reverse(tx);
+            })
+            .child(
+                text("Reverse")
+                    .font(TextStyle::new(11.5, 550.0))
+                    .color(if reversed {
+                        oklch(0.98, 0.0, 0.0)
+                    } else if random {
+                        muted
+                    } else {
+                        fg
+                    }),
+            )
+            .child(
+                text(if random {
+                    "N/A"
+                } else if reversed {
+                    "active"
+                } else {
+                    "off"
+                })
+                .font(TextStyle::new(10.5, 500.0))
+                .color(if reversed {
+                    oklch(0.98, 0.0, 0.0)
+                } else {
+                    muted
+                }),
+            ),
+    ));
     panel
 }
 fn tag_is_attached(attached: &[String], name: &str) -> bool {
@@ -8786,8 +11717,11 @@ fn media_menu_actions(menu: &MediaContextMenu) -> Vec<MediaMenuAction> {
     let mut actions = vec![
         MediaMenuAction::OpenWith,
         MediaMenuAction::ToggleHidden,
-        MediaMenuAction::RatingToggle,
     ];
+    if menu.item.album.is_some() {
+        actions.push(MediaMenuAction::ExcludeAlbum);
+    }
+    actions.push(MediaMenuAction::RatingToggle);
     if menu.rating_open {
         actions.push(MediaMenuAction::RatingNone);
         for rating in &menu.ratings {
@@ -8937,7 +11871,13 @@ fn context_action_button(
     if let Some(hint) = hint {
         content = content
             .child(el().grow(1.0))
-            .child(text(hint).font(TextStyle::new(10.0, 500.0)).color(muted));
+            .child(
+                text(hint)
+                    .max_w(170.0)
+                    .truncate()
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(muted),
+            );
     }
     smooth_interactive(
         row()
@@ -9010,12 +11950,8 @@ fn media_context_menu(s: &AppState, dark: bool, accent: rune::Color) -> Option<E
     } else {
         oklch(0.52, 0.19, 25.0)
     };
-    let panel_bg = if dark {
-        oklcha(0.10, 0.004, 265.0, 0.78)
-    } else {
-        oklcha(0.98, 0.002, 265.0, 0.84)
-    };
-    let panel_border = oklcha(0.5, 0.0, 0.0, 0.16);
+    let panel_bg = menu_surface_bg(dark);
+    let panel_border = menu_surface_border();
     let transparent = oklcha(0.5, 0.0, 0.0, 0.0);
     let divider = || el().w_full().h(1.0).fill(oklcha(0.5, 0.0, 0.0, 0.14));
     let actions = media_menu_actions(menu);
@@ -9054,7 +11990,7 @@ fn media_context_menu(s: &AppState, dark: bool, accent: rune::Color) -> Option<E
             {
                 menu.nav = MediaMenuNav::Input;
             }
-            tx.instant();
+            tx.animated();
         })
         .on_focus_change(|s: &mut AppState, focused: bool, tx: &mut Tx| {
             if s.media_tag_focused != focused {
@@ -9065,7 +12001,7 @@ fn media_context_menu(s: &AppState, dark: bool, accent: rune::Color) -> Option<E
                 {
                     menu.nav = MediaMenuNav::Input;
                 }
-                tx.instant();
+                tx.animated();
             }
         })
         .on_submit(|s: &mut AppState, tx: &mut Tx| s.submit_media_tag_input(tx));
@@ -9113,11 +12049,8 @@ fn media_context_menu(s: &AppState, dark: bool, accent: rune::Color) -> Option<E
                 .gap(1.0)
                 .padding(3.0)
                 .radius(8.0)
-                .fill(if dark {
-                    oklcha(0.06, 0.004, 265.0, 0.92)
-                } else {
-                    oklcha(1.0, 0.0, 0.0, 0.94)
-                })
+                .backdrop_blur(18.0)
+                .fill(menu_surface_bg(dark))
                 .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
                 .shadow(10.0, 24.0, oklcha(0.0, 0.0, 0.0, 0.30));
             for (index, name) in suggestions.iter().enumerate() {
@@ -9242,6 +12175,24 @@ fn media_context_menu(s: &AppState, dark: bool, accent: rune::Color) -> Option<E
         },
     ));
 
+    if let Some(album) = menu.item.album.as_ref() {
+        let album_label = album_display_label(None, &album.name, album.alias.as_deref(), &album.hash);
+        content = content.child(context_action_button(
+            "media-action-exclude-album",
+            "Exclude album",
+            Some(album_label),
+            true,
+            is_selected(action_pos(MediaMenuAction::ExcludeAlbum)),
+            accent,
+            dark,
+            fg,
+            muted,
+            |s: &mut AppState, tx: &mut Tx| {
+                s.media_menu_activate_action(MediaMenuAction::ExcludeAlbum, tx)
+            },
+        ));
+    }
+
     let current_rating = menu.item.rating_level.and_then(|level| {
         menu.ratings
             .iter()
@@ -9344,6 +12295,11 @@ fn media_context_menu(s: &AppState, dark: bool, accent: rune::Color) -> Option<E
     let max_height = (s.viewport_h.get() - 96.0).clamp(220.0, 540.0);
     let mut panel = col()
         .key("media-context-menu")
+        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+        .transition_motion(
+            Curve::tween(0.16, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
         .w(336.0)
         .shrink()
         .min_h(0.0)
@@ -9366,12 +12322,14 @@ fn media_context_menu(s: &AppState, dark: bool, accent: rune::Color) -> Option<E
                 .child(content),
         );
     if let Some(dropdown) = dropdown_el {
-        panel = panel.child(dropdown.key("media-tag-dropdown").anchored(
-            "media-tag-input",
-            Side::Bottom,
-            Align::Start,
-            4.0,
-        ));
+        panel = panel.child(
+            menu_transition(dropdown.key("media-tag-dropdown").anchored(
+                "media-tag-input",
+                Side::Bottom,
+                Align::Start,
+                4.0,
+            )),
+        );
     }
     panel = match &menu.anchor {
         MenuAnchor::Point(x, y) => {
@@ -9526,11 +12484,14 @@ fn breadcrumb_bar(s: &AppState, dark: bool, floating: bool) -> El {
                             Some(index)
                         };
                         s.sort_open = false;
+                        s.filter_open = false;
+                        s.filter_resolution_open = false;
+                        s.filter_ratio_open = false;
                         s.settings_open = false;
                         if let Some(until) = s.breadcrumb_reveal_until.as_mut() {
                             *until = Instant::now() + Duration::from_secs(3);
                         }
-                        tx.instant();
+                        tx.animated();
                     })
                     .child(
                         rune::icon(&rune_kit::glyphs::CHEVRON_RIGHT, 10.0)
@@ -9555,11 +12516,7 @@ fn breadcrumb_menu(s: &AppState, dark: bool) -> Option<El> {
     } else {
         oklch(0.16, 0.005, 265.0)
     };
-    let panel_bg = if dark {
-        oklcha(0.10, 0.004, 265.0, 0.62)
-    } else {
-        oklcha(0.98, 0.002, 265.0, 0.70)
-    };
+    let panel_bg = menu_surface_bg(dark);
     let mut list = col().w_full().gap(1.0);
     for (child_index, child) in crumb.children.iter().enumerate() {
         let key = child
@@ -9613,6 +12570,11 @@ fn breadcrumb_menu(s: &AppState, dark: bool) -> Option<El> {
     Some(
         col()
             .key("breadcrumb-menu")
+            .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::tween(0.16, Easing::EASE_OUT),
+                Curve::tween(0.12, Easing::EASE_OUT),
+            )
             .anchored_fit(
                 format!("breadcrumb-chevron-{index}"),
                 Side::Bottom,
@@ -9987,11 +12949,7 @@ fn index_details_panel(s: &AppState, dark: bool, accent: rune::Color) -> Option<
     } else {
         oklch(0.52, 0.19, 25.0)
     };
-    let panel_bg = if dark {
-        oklcha(0.10, 0.004, 265.0, 0.72)
-    } else {
-        oklcha(0.98, 0.002, 265.0, 0.78)
-    };
+    let panel_bg = menu_surface_bg(dark);
     let mut content = col().w_full().gap(7.0);
     let phase_label = if !active && job.phase == "done" {
         "Indexed"
@@ -10120,6 +13078,11 @@ fn index_details_panel(s: &AppState, dark: bool, accent: rune::Color) -> Option<
     Some(
         col()
             .key("index-details-panel")
+            .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::tween(0.16, Easing::EASE_OUT),
+                Curve::tween(0.12, Easing::EASE_OUT),
+            )
             .anchored("index-refresh-fab", Side::Left, Align::End, 8.0)
             .w(272.0)
             .padding(12.0)
@@ -10400,6 +13363,18 @@ fn empty_state(s: &AppState, dark: bool, accent: rune::Color) -> El {
             )
             .child(
                 text("The album is being indexed. Media will appear automatically.")
+                    .font(TextStyle::new(12.0, 450.0))
+                    .color(muted),
+            );
+    } else if s.filters.active_count() > 0 || s.show_hidden {
+        content = content
+            .child(
+                text("No media matches filters")
+                    .font(TextStyle::new(15.0, 650.0))
+                    .color(fg),
+            )
+            .child(
+                text("Adjust the filters in the Filter panel to show more media.")
                     .font(TextStyle::new(12.0, 450.0))
                     .color(muted),
             );
@@ -10741,6 +13716,9 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         s.titlebar_hidden = true;
                         s.settings_open = false;
                         s.sort_open = false;
+                        s.filter_open = false;
+                        s.filter_resolution_open = false;
+                        s.filter_ratio_open = false;
                         s.breadcrumb_menu = None;
                         tx.animated();
                     }
@@ -10776,6 +13754,9 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         s.titlebar_hidden = true;
                         s.settings_open = false;
                         s.sort_open = false;
+                        s.filter_open = false;
+                        s.filter_resolution_open = false;
+                        s.filter_ratio_open = false;
                         s.breadcrumb_menu = None;
                         tx.animated();
                     }
@@ -10878,6 +13859,9 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if s.sort_open {
         root = root.child(sort_panel(s, dark, accent));
     }
+    if s.filter_open {
+        root = root.child(filter_panel(s, dark, accent));
+    }
     if let Some(menu) = breadcrumb_menu(s, dark) {
         root = root.child(menu);
     }
@@ -10895,9 +13879,21 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match &ev.key {
-        Key::Escape if s.settings_open || s.sort_open || s.breadcrumb_menu.is_some() => {
-            s.settings_open = false;
-            s.sort_open = false;
+        Key::Escape
+            if s.settings_open
+                || s.sort_open
+                || s.filter_open
+                || s.breadcrumb_menu.is_some() =>
+        {
+            if s.filter_resolution_open || s.filter_ratio_open {
+                s.filter_resolution_open = false;
+                s.filter_ratio_open = false;
+            } else {
+                s.settings_open = false;
+                s.card_size_hover = false;
+                s.sort_open = false;
+                s.filter_open = false;
+            }
             s.breadcrumb_menu = None;
             tx.instant();
             true
@@ -10961,6 +13957,7 @@ fn fresh_tab_session(album: &str) -> TabSession {
         target_size,
         sort: "-date".to_string(),
         nested: false,
+        filters: FilterState::default(),
         scroll_x: 0.0,
         scroll_y: 0.0,
         breadcrumbs: Vec::new(),
@@ -11020,6 +14017,7 @@ fn normalize_loaded_windows(
             if tab.sort.trim().is_empty() {
                 tab.sort = "-date".to_string();
             }
+            tab.filters = tab.filters.clone().normalized();
             if !tab.target_size.is_finite() || tab.target_size <= 0.0 {
                 tab.target_size = DEFAULT_TARGET;
             } else {
@@ -11434,6 +14432,40 @@ mod tests {
             &video_item("mp4", "h264", 1000, 358, 1_000, Some(5.0), Some(1.0)),
             &estimate(0)
         ));
+    }
+
+    #[test]
+    fn legacy_sort_strings_map_to_extended_sort_keys() {
+        let (idx, desc, seed) = parse_sort_session("-date");
+        assert_eq!(SORT_OPTIONS[idx].key, "date");
+        assert!(desc);
+        assert_eq!(seed, None);
+        assert_eq!(sort_query_string(idx, desc, seed), "-date");
+
+        let (idx, desc, seed) = parse_sort_session("date");
+        assert_eq!(SORT_OPTIONS[idx].key, "date");
+        assert!(!desc);
+        assert_eq!(sort_query_string(idx, desc, seed), "date");
+
+        let (idx, desc, seed) = parse_sort_session("name");
+        assert_eq!(SORT_OPTIONS[idx].key, "name");
+        assert!(!desc);
+        assert_eq!(sort_query_string(idx, desc, seed), "name");
+
+        let (idx, desc, seed) = parse_sort_session("-square");
+        assert_eq!(SORT_OPTIONS[idx].key, "square");
+        assert!(desc);
+        assert_eq!(sort_query_string(idx, desc, seed), "-square");
+
+        let (idx, desc, seed) = parse_sort_session("random:4242");
+        assert_eq!(SORT_OPTIONS[idx].key, "random");
+        assert!(!desc);
+        assert_eq!(seed, Some(4242));
+        assert_eq!(sort_query_string(idx, desc, seed), "random:4242");
+
+        let (idx, desc, _seed) = parse_sort_session("random");
+        assert_eq!(SORT_OPTIONS[idx].key, "random");
+        assert_eq!(sort_query_string(idx, desc, Some(7)), "random:7");
     }
 
     #[test]
