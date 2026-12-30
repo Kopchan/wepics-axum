@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::filters::FilterState;
+use crate::NavigationHistory;
 
 pub(crate) const SESSION_VERSION: u32 = 1;
 
@@ -76,6 +77,8 @@ pub(crate) struct TabSession {
     pub nested: bool,
     #[serde(default)]
     pub filters: FilterState,
+    #[serde(default)]
+    pub history: NavigationHistory,
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub breadcrumbs: Vec<BreadcrumbSession>,
@@ -93,6 +96,7 @@ impl Default for TabSession {
             sort: default_sort(),
             nested: false,
             filters: FilterState::default(),
+            history: NavigationHistory::default(),
             scroll_x: 0.0,
             scroll_y: 0.0,
             breadcrumbs: Vec::new(),
@@ -286,6 +290,10 @@ mod tests {
                         }],
                         ..FilterState::default()
                     },
+                    history: crate::NavigationHistory {
+                        back: vec!["good".into()],
+                        forward: vec!["blue".into()],
+                    },
                     scroll_y: 120.0,
                     ..TabSession::default()
                 },
@@ -321,6 +329,13 @@ mod tests {
                 label: "Album".into(),
                 enabled: false,
             }]
+        );
+        assert_eq!(
+            parsed.windows[0].tabs[0].history,
+            crate::NavigationHistory {
+                back: vec!["good".into()],
+                forward: vec!["blue".into()],
+            }
         );
     }
 

@@ -90,16 +90,22 @@ file (written atomically and flushed on close/quit):
 
 - every window restores its placement, backdrop, tabs and active tab;
 - each tab restores its album, display name, view mode/orientation/size mode,
-  card size, sort order, nested-media visibility, filters, breadcrumbs and
-  scroll position;
+  card size, sort order, nested-media visibility, filters, navigation history,
+  breadcrumbs and scroll position;
 - middle-clicking a breadcrumb album or subalbum link opens it in a new tab
-  with the active tab's view, sort, nested-media, filter and other settings
-  copied; opening a new window copies the same per-tab state;
-- the titlebar has no `+` button; tabs are created from breadcrumb/subalbum
-  actions (middle click or breadcrumb menu);
-- tabs are draggable between windows, close with `×` or a middle click, and a
-  single tab's title can be dragged into another window when multiple windows
-  are open;
+  with the active tab's view, sort, nested-media, filter, navigation history
+  and other settings copied; the opened album is appended to the copied history
+  (so Back returns to the previous album). Opening a new window copies the same
+  per-tab state;
+- the `+` button sits after the titlebar navigation buttons when one tab is
+  open and after the last tab when several tabs are open. Left click opens the
+  root `Library` album with defaults, right click opens a defaults tab like
+  `Ctrl+T`, and middle click duplicates the current tab like `Ctrl+D`;
+- tabs are draggable between windows, close with a button/middle click/Ctrl+W,
+  duplicate with `Ctrl+D`, and a single tab's title can be dragged into another
+  window when multiple windows are open;
+- `Ctrl+Shift+T` restores the most recently closed tab or window; closing a
+  window uses `Ctrl+Shift+W`;
 - dropping a tab onto the source window's content creates a new window.
 
 ## Titlebar, breadcrumbs and controls
@@ -120,6 +126,13 @@ file (written atomically and flushed on close/quit):
   fit centered without touching the right-side controls (`Sort`/`View`), the
   tab strip is left-aligned instead and its width is capped at the right
   controls, shrinking/clipping tabs if needed.
+- The left side of the titlebar has icon-only navigation buttons (transparent
+  until hovered): Back (disabled at the start of history), Forward (shown only
+  when there is forward history), Reload, and — when breadcrumbs are not shown
+  in the titlebar — Home plus Up to the parent album (when one exists). The same
+  navigation is available with mouse Back/Forward buttons, dedicated browser
+  Back/Forward keys, and `Alt+Left`/`Alt+Right`. Reload (`Ctrl+R`) restarts at
+  page 1 and refetches album metadata.
 - Breadcrumb albums and chevron-menu entries navigate normally, open in a new
   tab on middle click, and open in a new window with `Shift` + left click.
 - The `Nested` switch sits to the left of `Sort` and is off by default. Sort,

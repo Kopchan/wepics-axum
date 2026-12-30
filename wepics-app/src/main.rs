@@ -23,11 +23,11 @@ use session::{
 
 use rune::{
     Align, App, AppHandle, AppSpec, ClipboardContent, Curve, Cx, Easing, El, GrowthSpec, Icon,
-    Image, ImageCache, Key, KeyEvent, LineCap, Player, ScrollSpec, Shape, Side, SurfaceFit,
+    Image, ImageCache, Key, KeyEvent, LineCap, Player, PointerButton, ScrollSpec, Shape, Side, SurfaceFit,
     TextEdit, TextStyle, Titlebar, Transition, Tx, VirtualFill, Waker, WindowBackdrop,
     WindowOptions, WindowSpec, col, el, oklch, oklcha, row, text, text_input,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use wepics_protocol::{RatingInfo, TranscodeEstimateInfo};
 
 use filters::{
@@ -61,6 +61,10 @@ const TOKEN_EXP_CHECK_SECS: f64 = 5.0;
 const MAX_CLIPBOARD_FILE_BYTES: i64 = 50 * 1024 * 1024;
 const MEDIA_TAG_LIMIT: u32 = 200;
 const RECENT_TAG_LIMIT: usize = 5;
+const HISTORY_LIMIT: usize = 64;
+const CLOSED_STACK_LIMIT: usize = 24;
+const TITLEBAR_ICON_BUTTON: f32 = 28.0;
+const TITLEBAR_ICON_GAP: f32 = 2.0;
 pub const FILTER_EDIT_COUNT: usize = 18;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,6 +313,30 @@ static REFRESH_ICON: Icon = Icon {
     name: "wepics-refresh",
     view: 16.0,
     body: r#"<path d="M13.25 8A5.25 5.25 0 1 1 11.71 4.18" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M12.1 2.4V5.6H8.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static BACK_ICON: Icon = Icon {
+    name: "wepics-back",
+    view: 16.0,
+    body: r#"<path d="M13 8H3M7 4L3 8L7 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static FORWARD_ICON: Icon = Icon {
+    name: "wepics-forward",
+    view: 16.0,
+    body: r#"<path d="M3 8H13M9 4L13 8L9 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static UP_ICON: Icon = Icon {
+    name: "wepics-up",
+    view: 16.0,
+    body: r#"<path d="M8 13V3M4 7L8 3L12 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static HOME_ICON: Icon = Icon {
+    name: "wepics-home",
+    view: 16.0,
+    body: r#"<path d="M2.5 7.5L8 2.7L13.5 7.5M4 6.8V13.2H12V6.8M6.6 13.2V9.6H9.4V13.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -739,6 +767,55 @@ impl Breadcrumb {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct NavigationHistory {
+    #[serde(default)]
+    pub back: Vec<String>,
+    #[serde(default)]
+    pub forward: Vec<String>,
+}
+
+impl NavigationHistory {
+    fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    fn push(&mut self, current: &str, next: &str) {
+        let current = current.trim();
+        let next = next.trim();
+        if current.is_empty() || next.is_empty() || current == next {
+            return;
+        }
+        if self.back.len() >= HISTORY_LIMIT {
+            self.back.remove(0);
+        }
+        self.back.push(current.to_string());
+        self.forward.clear();
+    }
+
+    fn back(&mut self, current: &str) -> Option<String> {
+        let target = self.back.pop()?;
+        if self.forward.len() >= HISTORY_LIMIT {
+            self.forward.remove(0);
+        }
+        self.forward.push(current.to_string());
+        Some(target)
+    }
+
+    fn forward(&mut self, current: &str) -> Option<String> {
+        let target = self.forward.pop()?;
+        if self.back.len() >= HISTORY_LIMIT {
+            self.back.remove(0);
+        }
+        self.back.push(current.to_string());
+        Some(target)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TabState {
     id: u64,
@@ -753,6 +830,7 @@ struct TabState {
     sort_seed: Option<i64>,
     nested: bool,
     filters: FilterState,
+    history: NavigationHistory,
     scroll_x: f32,
     scroll_y: f32,
     breadcrumbs: Vec<Breadcrumb>,
@@ -812,6 +890,7 @@ impl TabState {
             sort_seed,
             nested: session.nested,
             filters: session.filters.normalized(),
+            history: session.history,
             scroll_x: session.scroll_x.max(0.0),
             scroll_y: session.scroll_y.max(0.0),
             breadcrumbs: session
@@ -861,6 +940,7 @@ impl TabState {
             sort: sort_query_string(self.sort_idx, self.sort_descending, self.sort_seed),
             nested: self.nested,
             filters: self.filters.clone(),
+            history: self.history.clone(),
             scroll_x: self.scroll_x,
             scroll_y: self.scroll_y,
             breadcrumbs: self
@@ -879,11 +959,18 @@ struct TabDragPayload {
     tab: TabSession,
 }
 
+#[derive(Clone)]
+enum ClosedEntry {
+    Tab(TabSession),
+    Window(WindowSession),
+}
+
 struct WindowRegistry {
     windows: HashMap<String, WindowSession>,
     order: Vec<String>,
     active_window: Option<String>,
     pending_tab_removals: Vec<(String, u64)>,
+    closed: Vec<ClosedEntry>,
     dirty: bool,
     last_save: Option<Instant>,
 }
@@ -914,6 +1001,7 @@ impl AppShared {
             order: Vec::new(),
             active_window,
             pending_tab_removals: Vec::new(),
+            closed: Vec::new(),
             dirty: false,
             last_save: None,
         };
@@ -1018,7 +1106,7 @@ impl AppShared {
     /// Remove a closed window from the live registry. When it was the last
     /// open window, keep its snapshot so closing the final window still
     /// persists the session for the next launch.
-    fn close_window(&self, key: &str, snapshot: WindowSession) {
+    fn close_window(&self, key: &str, snapshot: WindowSession, record_closed: bool) {
         let mut registry = self.lock();
         let is_last =
             registry.order.len() <= 1 && registry.order.first().map(String::as_str) == Some(key);
@@ -1030,6 +1118,12 @@ impl AppShared {
             registry.dirty = true;
             return;
         }
+        if record_closed {
+            if registry.closed.len() >= CLOSED_STACK_LIMIT {
+                registry.closed.remove(0);
+            }
+            registry.closed.push(ClosedEntry::Window(snapshot));
+        }
         registry.windows.remove(key);
         registry.order.retain(|item| item != key);
         if registry.active_window.as_deref() == Some(key) {
@@ -1039,6 +1133,18 @@ impl AppShared {
             .pending_tab_removals
             .retain(|(window, _)| window != key);
         registry.dirty = true;
+    }
+
+    fn push_closed_tab(&self, tab: TabSession) {
+        let mut registry = self.lock();
+        if registry.closed.len() >= CLOSED_STACK_LIMIT {
+            registry.closed.remove(0);
+        }
+        registry.closed.push(ClosedEntry::Tab(tab));
+    }
+
+    fn pop_closed(&self) -> Option<ClosedEntry> {
+        self.lock().closed.pop()
     }
 
     fn request_tab_removal(&self, source_window: String, tab_id: u64) {
@@ -2627,6 +2733,8 @@ struct AppState {
     sort_seed: Option<i64>,
     nested: bool,
     filters: FilterState,
+    history: NavigationHistory,
+    skip_closed_window_record: bool,
     ratings: Vec<RatingInfo>,
     ratings_loaded: bool,
     ratings_in_flight: bool,
@@ -2802,6 +2910,8 @@ impl AppState {
             sort_seed: active.sort_seed,
             nested: active.nested,
             filters: active.filters.clone(),
+            history: active.history.clone(),
+            skip_closed_window_record: false,
             ratings: Vec::new(),
             ratings_loaded: false,
             ratings_in_flight: false,
@@ -3495,9 +3605,21 @@ impl AppState {
     }
 
     fn switch_album(&mut self, raw: &str, tx: &mut Tx) {
+        self.switch_album_internal(raw, true, tx);
+    }
+
+    fn switch_album_internal(&mut self, raw: &str, record_history: bool, tx: &mut Tx) {
         let album = raw.trim().trim_matches('/').to_string();
         if album.is_empty() {
             return;
+        }
+        if album == self.album {
+            self.breadcrumb_menu = None;
+            tx.instant();
+            return;
+        }
+        if record_history {
+            self.history.push(&self.album, &album);
         }
         self.album = album;
         self.album_display = self.album.clone();
@@ -3525,6 +3647,166 @@ impl AppState {
         self.reset_media(tx);
         self.save_active_tab();
         self.sync_window_session();
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.history.can_back()
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.history.can_forward()
+    }
+
+    fn parent_album_key(&self) -> Option<String> {
+        if self.breadcrumbs.len() < 2 {
+            return None;
+        }
+        Some(self.breadcrumbs[self.breadcrumbs.len() - 2].key().to_string())
+    }
+
+    fn navigate_history_back(&mut self, tx: &mut Tx) -> bool {
+        let current = self.album.clone();
+        let Some(target) = self.history.back(&current) else {
+            return false;
+        };
+        self.breadcrumb_menu = None;
+        self.switch_album_internal(&target, false, tx);
+        true
+    }
+
+    fn navigate_history_forward(&mut self, tx: &mut Tx) -> bool {
+        let current = self.album.clone();
+        let Some(target) = self.history.forward(&current) else {
+            return false;
+        };
+        self.breadcrumb_menu = None;
+        self.switch_album_internal(&target, false, tx);
+        true
+    }
+
+    fn reload_album(&mut self, tx: &mut Tx) {
+        self.breadcrumb_menu = None;
+        self.settings_open = false;
+        self.sort_open = false;
+        self.filter_open = false;
+        self.filter_resolution_open = false;
+        self.filter_ratio_open = false;
+        self.filter_hover_number = None;
+        self.media_menu = None;
+        self.last_sync_poll = -100.0;
+        self.save_active_tab_meta();
+        self.sync_window_session();
+        self.reset_media(tx);
+    }
+
+    fn open_new_tab_with_album(&mut self, raw_album: &str, tx: &mut Tx) {
+        self.save_active_tab();
+        let album = raw_album.trim().trim_matches('/');
+        let album = if album.is_empty() {
+            "root".to_string()
+        } else {
+            album.to_string()
+        };
+        let session = fresh_tab_session(&album);
+        let tab = TabState::from_session(session, self.shared.new_tab_id());
+        self.tabs.push(tab);
+        let index = self.tabs.len() - 1;
+        self.breadcrumb_menu = None;
+        self.load_tab_runtime(index, Some(tx));
+        self.save_active_tab_meta();
+        self.sync_window_session();
+        tracing::info!(
+            target: "core",
+            window = %self.window_key,
+            album = %self.album,
+            tabs = self.tabs.len(),
+            "new tab opened"
+        );
+        tx.instant();
+    }
+
+    fn new_default_tab(&mut self, tx: &mut Tx) {
+        let initial = self.http.initial_album.trim().trim_matches('/').to_string();
+        self.open_new_tab_with_album(&initial, tx);
+    }
+
+    fn new_root_tab(&mut self, tx: &mut Tx) {
+        self.open_new_tab_with_album("root", tx);
+    }
+
+    fn duplicate_current_tab(&mut self, tx: &mut Tx) {
+        self.save_active_tab();
+        let session = self.active_tab_session();
+        let tab = TabState::from_session(session, self.shared.new_tab_id());
+        let index = (self.active_tab + 1).min(self.tabs.len());
+        self.tabs.insert(index, tab);
+        self.breadcrumb_menu = None;
+        self.load_tab_runtime(index, Some(tx));
+        self.save_active_tab_meta();
+        self.sync_window_session();
+        tracing::info!(
+            target: "core",
+            window = %self.window_key,
+            album = %self.album,
+            tabs = self.tabs.len(),
+            "tab duplicated"
+        );
+        tx.instant();
+    }
+
+    fn close_current_window(&mut self, tx: &mut Tx) {
+        self.save_active_tab();
+        self.sync_window_session();
+        tx.close_window();
+    }
+
+    fn restore_closed_item(&mut self, tx: &mut Tx) {
+        let Some(item) = self.shared.pop_closed() else {
+            return;
+        };
+        match item {
+            ClosedEntry::Tab(session) => {
+                self.save_active_tab();
+                let album = session.album.trim().trim_matches('/').to_string();
+                if album.is_empty() {
+                    tx.instant();
+                    return;
+                }
+                let mut tab = TabState::from_session(session, self.shared.new_tab_id());
+                tab.album = album.clone();
+                if tab.album_display.trim().is_empty() {
+                    tab.album_display = album;
+                }
+                self.tabs.push(tab);
+                let index = self.tabs.len() - 1;
+                self.breadcrumb_menu = None;
+                self.load_tab_runtime(index, Some(tx));
+                self.save_active_tab_meta();
+                self.sync_window_session();
+                tracing::info!(
+                    target: "core",
+                    window = %self.window_key,
+                    album = %self.album,
+                    tabs = self.tabs.len(),
+                    "closed tab restored"
+                );
+                tx.instant();
+            }
+            ClosedEntry::Window(mut window) => {
+                let key_in_use = self.shared.lock().windows.contains_key(&window.key);
+                if key_in_use {
+                    window.key = self.shared.allocate_window_key();
+                }
+                tracing::info!(
+                    target: "core",
+                    from = %self.window_key,
+                    restored = %window.key,
+                    "closed window restored"
+                );
+                open_window_session(self.shared.clone(), window, None, true);
+                tx.instant();
+            }
+        }
     }
 
     fn sync_card_size_edit(&mut self) {
@@ -3933,13 +4215,14 @@ impl AppState {
             return;
         }
         self.save_active_tab();
+        let current_album = self.album.clone();
         let Some(active) = self.tabs.get(self.active_tab) else {
             return;
         };
         let mut tab = active.clone();
         tab.id = self.shared.new_tab_id();
         tab.album = album_key.clone();
-        tab.album_display = album_key;
+        tab.album_display = album_key.clone();
         tab.breadcrumbs.clear();
         tab.album_path = None;
         tab.album_info_loaded = false;
@@ -3950,6 +4233,7 @@ impl AppState {
         tab.album_rating_level = None;
         tab.media_loaded = false;
         tab.media_error = None;
+        tab.history.push(&current_album, &album_key);
         tab.items.clear();
         tab.total = 0;
         tab.next_page = 1;
@@ -3985,6 +4269,7 @@ impl AppState {
         tab.album = album_key.clone();
         tab.album_display = album_key.clone();
         tab.breadcrumbs.clear();
+        tab.history = NavigationHistory::default();
         tab.scroll_x = 0.0;
         tab.scroll_y = 0.0;
         self.breadcrumb_menu = None;
@@ -4024,6 +4309,7 @@ impl AppState {
             tab.sort_seed = self.sort_seed;
             tab.nested = self.nested;
             tab.filters = self.filters.clone();
+            tab.history = self.history.clone();
             tab.scroll_x = self.scroll_x.get().max(0.0);
             tab.scroll_y = self.scroll_y.get().max(0.0);
             tab.breadcrumbs = self.breadcrumbs.clone();
@@ -4080,6 +4366,7 @@ impl AppState {
             sort: sort_query_string(self.sort_idx, self.sort_descending, self.sort_seed),
             nested: self.nested,
             filters: self.filters.clone(),
+            history: self.history.clone(),
             scroll_x: self.scroll_x.get().max(0.0),
             scroll_y: self.scroll_y.get().max(0.0),
             breadcrumbs: self
@@ -4172,6 +4459,7 @@ impl AppState {
         self.sort_seed = tab.sort_seed;
         self.nested = tab.nested;
         self.filters = tab.filters.clone();
+        self.history = tab.history;
         self.breadcrumbs = tab.breadcrumbs;
         self.album_path = tab.album_path;
         self.breadcrumb_menu = None;
@@ -4283,6 +4571,8 @@ impl AppState {
             return;
         }
         self.save_active_tab();
+        let closed = self.tabs[index].to_session();
+        self.shared.push_closed_tab(closed);
         if index == self.active_tab {
             self.tabs.remove(index);
             let next = index.min(self.tabs.len() - 1);
@@ -4370,6 +4660,7 @@ impl AppState {
             self.save_active_tab();
             let session = self.tabs[index].to_session();
             open_tab_window(self.shared.clone(), session, screen, backdrop);
+            self.skip_closed_window_record = true;
             tx.close_window();
             tx.instant();
             return;
@@ -8635,8 +8926,31 @@ fn titlebar_center_width(s: &AppState) -> f32 {
         approx_text_width(title, 14.0).min(320.0)
     } else {
         let count = s.tabs.len() as f32;
-        count * TAB_WIDTH + (count - 1.0) * 4.0
+        count * TAB_WIDTH + count * 4.0 + TITLEBAR_ICON_BUTTON
     }
+}
+
+fn titlebar_show_home(s: &AppState, show_breadcrumbs: bool) -> bool {
+    !show_breadcrumbs && s.album != "root"
+}
+
+fn titlebar_nav_width(s: &AppState, show_home: bool) -> f32 {
+    let mut count = 1usize; // Back
+    if s.can_go_forward() {
+        count += 1;
+    }
+    count += 1; // Reload
+    if show_home {
+        count += 1;
+        if s.parent_album_key().is_some() {
+            count += 1;
+        }
+    }
+    if s.tabs.len() <= 1 {
+        count += 1; // New tab
+    }
+    let count = count as f32;
+    count * TITLEBAR_ICON_BUTTON + (count - 1.0).max(0.0) * TITLEBAR_ICON_GAP
 }
 
 fn titlebar_controls_width(s: &AppState) -> f32 {
@@ -8686,12 +9000,13 @@ fn titlebar_tabs_left_aligned_width(
     width: f32,
     leading: f32,
     trailing: f32,
+    show_home: bool,
 ) -> Option<f32> {
     titlebar_left_aligned_width(
         titlebar_center_width(s),
         titlebar_controls_width(s),
         width,
-        leading,
+        leading + titlebar_nav_width(s, show_home) + 6.0,
         trailing,
     )
 }
@@ -8700,11 +9015,11 @@ fn show_titlebar_breadcrumbs(s: &AppState, width: f32, leading: f32, trailing: f
     if s.breadcrumbs.is_empty() || width <= 0.0 {
         return false;
     }
-    if titlebar_tabs_left_aligned_width(s, width, leading, trailing).is_some() {
+    if titlebar_tabs_left_aligned_width(s, width, leading, trailing, false).is_some() {
         return false;
     }
     let center_width = titlebar_center_width(s);
-    let left_start = leading + 10.0;
+    let left_start = leading + 10.0 + titlebar_nav_width(s, false) + 6.0;
     let center_left = width * 0.5 - center_width * 0.5;
     let available = center_left - left_start - 12.0;
     if available <= 0.0 {
@@ -8734,6 +9049,76 @@ fn album_has_subalbums(s: &AppState) -> bool {
     s.breadcrumbs
         .last()
         .is_some_and(|crumb| crumb.has_children || !crumb.children.is_empty())
+}
+
+fn titlebar_icon_button(
+    key: &'static str,
+    label: &'static str,
+    icon: &'static Icon,
+    enabled: bool,
+    dark: bool,
+    fg: rune::Color,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    let transparent = oklcha(0.5, 0.0, 0.0, 0.0);
+    smooth_interactive(
+        row()
+            .key(key)
+            .no_window_drag()
+            .role("button")
+            .label(label)
+            .focusable(enabled)
+            .disabled(!enabled)
+            .hit()
+            .size(TITLEBAR_ICON_BUTTON, TITLEBAR_ICON_BUTTON)
+            .center()
+            .radius(7.0)
+            .fill(transparent)
+            .hover_fill(if enabled {
+                subtle_hover_fill(dark)
+            } else {
+                transparent
+            })
+            .press_fill(if enabled {
+                subtle_press_fill(dark)
+            } else {
+                transparent
+            })
+            .opacity(if enabled { 1.0 } else { 0.38 })
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if enabled {
+                    on_press(s, tx);
+                }
+            })
+            .child(rune::icon(icon, 15.0).color(fg).a11y_hidden()),
+    )
+}
+
+fn titlebar_new_tab_button(dark: bool, fg: rune::Color) -> El {
+    let transparent = oklcha(0.5, 0.0, 0.0, 0.0);
+    smooth_interactive(
+        row()
+            .key("new-tab-button")
+            .no_window_drag()
+            .role("button")
+            .label("New tab")
+            .focusable(true)
+            .hit()
+            .size(TITLEBAR_ICON_BUTTON, TITLEBAR_ICON_BUTTON)
+            .center()
+            .radius(7.0)
+            .fill(transparent)
+            .hover_fill(subtle_hover_fill(dark))
+            .press_fill(subtle_press_fill(dark))
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.new_root_tab(tx))
+            .on_secondary_press(|s: &mut AppState, _press, tx: &mut Tx| s.new_default_tab(tx))
+            .on_middle_press(|s: &mut AppState, tx: &mut Tx| s.duplicate_current_tab(tx))
+            .child(
+                rune::icon(&rune_kit::glyphs::PLUS, 15.0)
+                    .color(fg)
+                    .a11y_hidden(),
+            ),
+    )
 }
 
 fn titlebar(
@@ -8963,7 +9348,10 @@ fn titlebar(
     );
 
     let titlebar_width = s.viewport_w.get();
-    let left_aligned_width = titlebar_tabs_left_aligned_width(s, titlebar_width, leading, trailing);
+    let show_home = titlebar_show_home(s, show_breadcrumbs);
+    let nav_width = titlebar_nav_width(s, show_home);
+    let left_aligned_width =
+        titlebar_tabs_left_aligned_width(s, titlebar_width, leading, trailing, show_home);
     let left_aligned = left_aligned_width.is_some();
     let available_center_width = left_aligned_width.unwrap_or(titlebar_width);
     let single_title_max_w = if left_aligned {
@@ -8978,7 +9366,9 @@ fn titlebar(
         .h(TITLEBAR_H)
         .items_center();
     if left_aligned {
-        center = center.justify_start().pl(leading + 10.0);
+        center = center
+            .justify_start()
+            .pl(leading + 10.0 + nav_width + 6.0);
     } else {
         center = center.justify_center();
     }
@@ -9048,8 +9438,9 @@ fn titlebar(
     } else {
         let tab_count = s.tabs.len() as f32;
         let tab_width = if left_aligned {
-            let gaps = 4.0 * (tab_count - 1.0).max(0.0);
-            ((available_center_width - gaps) / tab_count.max(1.0)).clamp(64.0, TAB_WIDTH)
+            let gaps = 4.0 * tab_count;
+            ((available_center_width - gaps - TITLEBAR_ICON_BUTTON) / tab_count.max(1.0))
+                .clamp(64.0, TAB_WIDTH)
         } else {
             TAB_WIDTH
         };
@@ -9208,6 +9599,7 @@ fn titlebar(
             );
             group = group.child(tab_el);
         }
+        group = group.child(titlebar_new_tab_button(dark, fg));
         center = center.child(group);
     }
 
@@ -9235,11 +9627,84 @@ fn titlebar(
         .offset_motion(Curve::tween(0.18, Easing::EASE_OUT))
         .child(backdrop)
         .child(center);
+    let mut nav = row()
+        .key("titlebar-nav")
+        .no_window_drag()
+        .pin(Some(leading + 10.0), Some(0.0), None, None)
+        .h(TITLEBAR_H)
+        .items_center()
+        .gap(TITLEBAR_ICON_GAP);
+    nav = nav.child(titlebar_icon_button(
+        "nav-back",
+        "Back",
+        &BACK_ICON,
+        s.can_go_back(),
+        dark,
+        fg,
+        |s: &mut AppState, tx: &mut Tx| {
+            s.navigate_history_back(tx);
+        },
+    ));
+    if s.can_go_forward() {
+        nav = nav.child(titlebar_icon_button(
+            "nav-forward",
+            "Forward",
+            &FORWARD_ICON,
+            true,
+            dark,
+            fg,
+            |s: &mut AppState, tx: &mut Tx| {
+                s.navigate_history_forward(tx);
+            },
+        ));
+    }
+    nav = nav.child(titlebar_icon_button(
+        "nav-reload",
+        "Reload album",
+        &REFRESH_ICON,
+        true,
+        dark,
+        fg,
+        |s: &mut AppState, tx: &mut Tx| s.reload_album(tx),
+    ));
+    if show_home && let Some(parent) = s.parent_album_key() {
+        nav = nav.child(titlebar_icon_button(
+            "nav-up",
+            "Up one album",
+            &UP_ICON,
+            true,
+            dark,
+            fg,
+            move |s: &mut AppState, tx: &mut Tx| {
+                s.navigate_breadcrumb(&parent, tx);
+            },
+        ));
+    }
+    if show_home {
+        nav = nav.child(titlebar_icon_button(
+            "nav-home",
+            "Home",
+            &HOME_ICON,
+            true,
+            dark,
+            fg,
+            |s: &mut AppState, tx: &mut Tx| s.navigate_breadcrumb("root", tx),
+        ));
+    }
+    if s.tabs.len() <= 1 {
+        nav = nav.child(titlebar_new_tab_button(dark, fg));
+    }
+    tb = tb.child(nav);
     if show_breadcrumbs {
         tb = tb.child(
             row()
                 .key("titlebar-breadcrumbs")
-                .pin(Some(leading + 10.0), Some(0.0), None, None)
+                .pin(
+                    Some(leading + 10.0 + nav_width + 6.0),
+                    Some(0.0),
+                    None,
+                    None,
+                )
                 .h(TITLEBAR_H)
                 .items_center()
                 .child(breadcrumb_bar(s, dark, false)),
@@ -13868,6 +14333,17 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(menu) = media_context_menu(s, dark, accent) {
         root = root.child(menu);
     }
+    let root = root.on_button(|s: &mut AppState, button: PointerButton, tx: &mut Tx| match button {
+        PointerButton::Back => {
+            s.navigate_history_back(tx);
+            true
+        }
+        PointerButton::Forward => {
+            s.navigate_history_forward(tx);
+            true
+        }
+        _ => false,
+    });
     root.hover_motion_within(
         Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT),
         Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT),
@@ -13875,6 +14351,59 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match &ev.key {
+        Key::Command(ch) if !ev.mods.alt => {
+            let ch = ch.to_ascii_lowercase();
+            match (ch, ev.mods.shift) {
+                ('r', false) => {
+                    s.reload_album(tx);
+                    return true;
+                }
+                ('w', false) => {
+                    s.close_tab(s.active_tab, tx);
+                    return true;
+                }
+                ('w', true) => {
+                    s.close_current_window(tx);
+                    return true;
+                }
+                ('t', false) => {
+                    s.new_default_tab(tx);
+                    return true;
+                }
+                ('t', true) => {
+                    s.restore_closed_item(tx);
+                    return true;
+                }
+                ('d', false) => {
+                    s.duplicate_current_tab(tx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        Key::Left
+            if ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.shift && !ev.mods.logo =>
+        {
+            s.navigate_history_back(tx);
+            return true;
+        }
+        Key::Right
+            if ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.shift && !ev.mods.logo =>
+        {
+            s.navigate_history_forward(tx);
+            return true;
+        }
+        Key::BrowserBack => {
+            s.navigate_history_back(tx);
+            return true;
+        }
+        Key::BrowserForward => {
+            s.navigate_history_forward(tx);
+            return true;
+        }
+        _ => {}
+    }
     if tx.text_focused() {
         return false;
     }
@@ -13958,6 +14487,7 @@ fn fresh_tab_session(album: &str) -> TabSession {
         sort: "-date".to_string(),
         nested: false,
         filters: FilterState::default(),
+        history: NavigationHistory::default(),
         scroll_x: 0.0,
         scroll_y: 0.0,
         breadcrumbs: Vec::new(),
@@ -14177,7 +14707,9 @@ fn on_close(s: &mut AppState, _tx: &mut Tx) {
     s.sync_window_session();
     if !rune::quitting() {
         let snapshot = s.build_window_session();
-        s.shared.close_window(&s.window_key, snapshot);
+        let record_closed = !s.skip_closed_window_record;
+        s.shared
+            .close_window(&s.window_key, snapshot, record_closed);
     }
     s.shared.flush_session(true);
 }
@@ -14432,6 +14964,35 @@ mod tests {
             &video_item("mp4", "h264", 1000, 358, 1_000, Some(5.0), Some(1.0)),
             &estimate(0)
         ));
+    }
+
+    #[test]
+    fn navigation_history_tracks_back_forward_and_drops_forward_on_push() {
+        let mut history = NavigationHistory::default();
+        assert!(!history.can_back());
+        assert!(!history.can_forward());
+        history.push("good", "port");
+        history.push("port", "moe");
+        assert!(history.can_back());
+        assert!(!history.can_forward());
+        assert_eq!(history.back("moe").as_deref(), Some("port"));
+        assert_eq!(history.back("port").as_deref(), Some("good"));
+        assert!(history.can_forward());
+        assert_eq!(history.forward("good").as_deref(), Some("port"));
+        assert_eq!(history.forward("port").as_deref(), Some("moe"));
+        assert_eq!(history.back("moe").as_deref(), Some("port"));
+        history.push("port", "blue");
+        assert!(!history.can_forward());
+        assert_eq!(
+            history.back.as_slice(),
+            &["good".to_string(), "port".to_string()]
+        );
+        assert_eq!(history.forward.len(), 0);
+        history.push("blue", "blue");
+        assert_eq!(
+            history.back.as_slice(),
+            &["good".to_string(), "port".to_string()]
+        );
     }
 
     #[test]
