@@ -16,15 +16,14 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use wepics_protocol::{
-    AlbumParams, FilePathInfo, MediaParams, Method, PingInfo, Request, Response, ThumbPathInfo,
-    TranscodePathInfo,
+    AlbumParams, FilePathInfo, MediaMenuInfo, MediaParams, Method, PingInfo, RatingInfo, Request,
+    Response, TagInfo, ThumbPathInfo, TranscodePathInfo,
 };
 
 use crate::auth::Viewer;
 use crate::config::LibraryMode;
-use crate::controllers::v1::types::{
-    AlbumItem, AlbumQuery, MediaItem, MediaListQuery,
-};
+use crate::controllers::v1::media::MediaPatch;
+use crate::controllers::v1::types::{AlbumItem, AlbumQuery, MediaItem, MediaListQuery};
 use crate::error::AppError;
 use crate::helpers::process::spawn_preview_thread;
 use crate::helpers::thumb::{NO_COVER, parse_spec, render, render_cover};
@@ -187,7 +186,64 @@ fn media_query(params: MediaParams) -> MediaListQuery {
         created_after: params.created_after,
         created_before: params.created_before,
         offset: params.offset,
+        show_hidden: params.show_hidden,
     }
+}
+
+async fn media_menu_info(
+    state: &AppState,
+    viewer: &Viewer,
+    album: &str,
+    media: &str,
+) -> Result<MediaMenuInfo, AppError> {
+    let attached =
+        crate::controllers::v1::tags::media_tag_items(state, album, media, viewer).await?;
+    let tags = crate::controllers::v1::tags::list_tag_items(state, viewer, None, 200).await?;
+    let recent = crate::controllers::v1::tags::recent_tag_items(state, viewer, 5).await?;
+    let ratings = sqlx::query_as::<_, crate::models::AgeRating>(
+        "SELECT id, code, name, description, color, level, preset, created_at, updated_at \
+         FROM age_ratings ORDER BY level, id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    Ok(MediaMenuInfo {
+        attached: attached.into_iter().map(|tag| tag.name).collect(),
+        tags: tags
+            .into_iter()
+            .map(|tag| TagInfo {
+                id: tag.id,
+                name: tag.name,
+                category: tag.category,
+                state: tag.state,
+            })
+            .collect(),
+        recent: recent
+            .into_iter()
+            .map(|tag| TagInfo {
+                id: tag.id,
+                name: tag.name,
+                category: tag.category,
+                state: tag.state,
+            })
+            .collect(),
+        ratings: ratings
+            .into_iter()
+            .map(|rating| RatingInfo {
+                id: rating.id,
+                code: rating.code,
+                name: rating.name,
+                description: rating.description,
+                color: rating.color,
+                level: rating.level,
+                preset: match rating.preset {
+                    crate::models::RatingPreset::Show => "show",
+                    crate::models::RatingPreset::Blur => "blur",
+                    crate::models::RatingPreset::Hide => "hide",
+                }
+                .to_string(),
+            })
+            .collect(),
+    })
 }
 
 async fn dispatch(
@@ -251,12 +307,7 @@ async fn dispatch(
                 crate::controllers::v1::media::get_media_item(state, &album, &media, &owner)
                     .await?;
             let mut cache = HashMap::new();
-            apply_full_media_paths(
-                state,
-                std::slice::from_mut(&mut item),
-                &mut cache,
-            )
-            .await;
+            apply_full_media_paths(state, std::slice::from_mut(&mut item), &mut cache).await;
             serde_json::to_value(item)
         }
         Method::ThumbPath { album, media, spec } => {
@@ -284,6 +335,49 @@ async fn dispatch(
                 crate::indexer::IndexOptions { force, nested },
             );
             serde_json::to_value(serde_json::json!({ "sync": status.as_str() }))
+        }
+        Method::MediaMenu { album, media } => {
+            serde_json::to_value(media_menu_info(state, &owner, &album, &media).await?)
+        }
+        Method::MediaTagSet {
+            album,
+            media,
+            tag,
+            attached,
+        } => {
+            if attached {
+                crate::controllers::v1::tags::attach_media_tag_name(
+                    state, &album, &media, &tag, &owner,
+                )
+                .await?;
+            } else {
+                crate::controllers::v1::tags::detach_media_tag_name(
+                    state, &album, &media, &tag, &owner,
+                )
+                .await?;
+            }
+            serde_json::to_value(media_menu_info(state, &owner, &album, &media).await?)
+        }
+        Method::MediaUpdate {
+            album,
+            media,
+            hidden,
+            rating_level,
+            clear_rating,
+        } => {
+            let patch = MediaPatch {
+                hidden,
+                rating_level: if clear_rating {
+                    Some(None)
+                } else {
+                    rating_level.map(Some)
+                },
+            };
+            let item = crate::controllers::v1::media::update_media_item(
+                state, &album, &media, &owner, patch,
+            )
+            .await?;
+            serde_json::to_value(item)
         }
     };
     let result = value.map_err(|err| AppError::Internal(format!("serialize response: {err}")))?;

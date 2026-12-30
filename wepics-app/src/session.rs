@@ -42,6 +42,12 @@ pub(crate) struct SessionFile {
     /// Shared debug switch (cards + bottom HUD).
     #[serde(default)]
     pub show_debug: Option<bool>,
+    /// Shared hidden-media visibility switch for administrators.
+    #[serde(default)]
+    pub show_hidden: Option<bool>,
+    /// Tags most recently enabled or added by the user inside the app.
+    #[serde(default)]
+    pub recent_tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -197,9 +203,7 @@ impl SessionStore {
                     session.version = SESSION_VERSION;
                 }
                 for window in &mut session.windows {
-                    window
-                        .tabs
-                        .retain(|tab| !tab.album.trim().is_empty());
+                    window.tabs.retain(|tab| !tab.album.trim().is_empty());
                     if window.tabs.is_empty() {
                         window.tabs.push(TabSession::default());
                     }
@@ -249,6 +253,7 @@ mod tests {
         let mut session = SessionFile {
             active_window: Some("main".into()),
             show_debug: Some(false),
+            recent_tags: vec!["cat".into(), "favorite".into()],
             ..SessionFile::default()
         };
         session.windows.push(WindowSession {
@@ -282,6 +287,10 @@ mod tests {
         let parsed: SessionFile = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.active_window.as_deref(), Some("main"));
         assert_eq!(parsed.show_debug, Some(false));
+        assert_eq!(
+            parsed.recent_tags,
+            vec!["cat".to_string(), "favorite".to_string()]
+        );
         assert_eq!(parsed.windows[0].tabs.len(), 2);
         assert_eq!(parsed.windows[0].active_tab, 1);
         assert_eq!(parsed.windows[0].tabs[1].album, "blue");

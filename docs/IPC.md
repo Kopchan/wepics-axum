@@ -66,13 +66,23 @@ An unsupported `v` returns `unsupported_version` (400).
 - `album_children {hash, params}` — paginated direct children.
 - `album_media {hash, params}` - paginated media (`page`, `limit`, `sort`,
   `type`, `nest`, `tag`, `filter`, `exclude`, `created_after`,
-  `created_before`, `offset`), nested by default only when `nest` is set,
-  matching REST. Media items carry `createdAt` and an opaque `createdCursor`;
-  the page response carries `latestCursor`. The creation cursors are stable
-  positions in the index creation order. Passing `offset=<RFC3339>` returns
-  `newCount` (active media created after the watermark) and `deletedCount`
-  (media soft-deleted after it) plus `checkedAt`, the server timestamp to use
-  as the next `offset`.
+  `created_before`, `offset`, `show_hidden`), nested by default only when
+  `nest` is set, matching REST. Media items carry `createdAt` and an opaque
+  `createdCursor`; the page response carries `latestCursor`. The creation
+  cursors are stable positions in the index creation order. Passing
+  `offset=<RFC3339>` returns `newCount` (active media created after the
+  watermark) and `deletedCount` (media soft-deleted after it) plus `checkedAt`,
+  the server timestamp to use as the next `offset`. `show_hidden=1` includes
+  hidden media for local-owner/admin callers; other callers never see hidden
+  rows.
+- `media_menu {album, media}` - context-menu data: attached tag names, visible
+  tags, recently attached tags and the age-rating choices. The desktop app
+  computes its own five recent tags locally from tags the user enabled/added.
+- `media_tag_set {album, media, tag, attached}` - attach/detach a tag by name
+  (unknown names are created) and return the refreshed `media_menu` payload.
+- `media_update {album, media, hidden?, rating_level?, clear_rating?}` - update
+  a media item's hidden flag and/or age rating and return the updated media
+  item.
 - `index_status` - running jobs and recently finished jobs, including nested
   album progress, walk/indexing progress, existing/new/deleted media and album
   counters, and how long the job has been running (`durationSecs`).

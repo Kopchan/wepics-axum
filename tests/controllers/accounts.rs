@@ -256,6 +256,25 @@ async fn personal_tags_nesting_and_media_filter() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v1_names(&parse_v1(&body), "items"), vec!["cat.jpg"]);
 
+    let (status, _, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/tags/recent",
+        json!(null),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let recent = parse_v1(&body);
+    assert!(
+        recent
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tag| tag["name"] == "cat"),
+        "recent tags: {recent}"
+    );
+
     // The parent tag includes the child tag through the graph.
     let (status, _, body) = send_json(
         &app,
@@ -400,6 +419,109 @@ async fn album_patch_updates_display_fields_and_rejects_alias_conflicts() {
             .iter()
             .any(|entry| entry["action"] == "album.update")
     );
+}
+
+#[tokio::test]
+async fn hidden_media_and_rating_patch_are_admin_only() {
+    let (_dir, state) = setup().await;
+    let root_id = root_album_id(&state).await;
+    insert_media(
+        &state.db,
+        root_id,
+        NewMedia {
+            name: "secret.jpg",
+            hash: "secret-media",
+            date: None,
+            size: 10,
+        },
+    )
+    .await;
+    let admin = admin_token(&state).await;
+    let user = user_token(&state, "dave").await;
+    let app = app(state.clone());
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/album/root/media/secret-media",
+        json!({"hidden": true}),
+        Some(&user),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, body) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/album/root/media/secret-media",
+        json!({"hidden": true, "ratingLevel": 30}),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let updated = parse_v1(&body);
+    assert_eq!(updated["hidden"], true);
+    assert_eq!(updated["ratingLevel"], 30);
+
+    // Guests and regular users never see hidden media, even with show_hidden.
+    for token in [None, Some(&user)] {
+        let (status, _, body) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/album/root/media?show_hidden=1",
+            json!(null),
+            token.map(String::as_str),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v1_names(&parse_v1(&body), "items").is_empty());
+    }
+
+    // Admins see hidden rows only when they explicitly ask for them.
+    let (status, _, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/album/root/media",
+        json!(null),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(v1_names(&parse_v1(&body), "items").is_empty());
+
+    let (status, _, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/album/root/media?show_hidden=1",
+        json!(null),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v1_names(&parse_v1(&body), "items"), vec!["secret.jpg"]);
+
+    // Direct media access is admin-only while hidden.
+    let (status, _, _) = send(&app, "/api/v1/album/root/media/secret-media").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/album/root/media/secret-media",
+        json!(null),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/album/root/media/secret-media",
+        json!({"ratingLevel": 999}),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

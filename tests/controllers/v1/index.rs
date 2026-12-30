@@ -281,7 +281,12 @@ async fn index_status_reports_existing_new_and_deleted_rows() {
     std::fs::write(album_dir.join("a.jpg"), b"a").unwrap();
 
     let app = app(state.clone());
-    set_indexed_at(&state, album.id, Some(Utc::now() - chrono::Duration::hours(2))).await;
+    set_indexed_at(
+        &state,
+        album.id,
+        Some(Utc::now() - chrono::Duration::hours(2)),
+    )
+    .await;
     let since = Utc::now();
     let (status, _, _) = send(&app, "/api/v1/album/trip/index?force").await;
     assert_eq!(status, StatusCode::OK);
@@ -334,7 +339,12 @@ async fn nested_index_status_reports_album_and_walk_progress() {
     std::fs::write(album_dir.join("B").join("b.jpg"), b"b").unwrap();
 
     let app = app(state.clone());
-    set_indexed_at(&state, album.id, Some(Utc::now() - chrono::Duration::hours(2))).await;
+    set_indexed_at(
+        &state,
+        album.id,
+        Some(Utc::now() - chrono::Duration::hours(2)),
+    )
+    .await;
     let since = Utc::now();
     let (status, _, _) = send(&app, "/api/v1/album/trip/index?force&nested").await;
     assert_eq!(status, StatusCode::OK);
@@ -395,7 +405,7 @@ async fn sync_indexes_files_and_discovers_child_albums() {
 
     let rows: Vec<Media> = sqlx::query_as(
         "SELECT id, name, hash, \"type\", album_id, width, height, duration_sec, framerate,
-                frame_count, date, size, rating_level, sort_name, created_at, updated_at
+                frame_count, date, size, rating_level, hidden, codec, sort_name, created_at, updated_at
          FROM media WHERE album_id = ?1 ORDER BY name",
     )
     .bind(root_id)
@@ -491,7 +501,7 @@ async fn sync_indexes_files_and_discovers_child_albums() {
 
     let child_media: Vec<Media> = sqlx::query_as(
         "SELECT id, name, hash, \"type\", album_id, width, height, duration_sec, framerate,
-                frame_count, date, size, rating_level, sort_name, created_at, updated_at
+                frame_count, date, size, rating_level, hidden, codec, sort_name, created_at, updated_at
          FROM media WHERE album_id = ?1",
     )
     .bind(winter.id)

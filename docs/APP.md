@@ -126,7 +126,40 @@ file (written atomically and flushed on close/quit):
   the album was indexed and contains no media. An indexing album shows its
   indexing status instead of a permanent loading message.
 - Local media opens through the system default application without the Windows
-  "untrusted location" prompt for files marked as downloaded.
+  "untrusted location" prompt for files marked as downloaded; `Open with…`
+  opens the Windows app chooser (`SHOpenWithDialog`) instead of failing with a
+  missing-association error when no default app is registered.
+- Cards show a hard-negative metadata overlay on hover: filename stem at the
+  top-left (extension in metadata), right-aligned metadata at the top-right,
+  and no media-type label. Metadata includes the file size in binary units
+  (`KiB`/`MiB`/`GiB`), resolution, and for videos `CONTAINER/CODEC`
+  (for example `MP4/H.264`, `MKV/AV1`), `WxH/fps`, bitrate and duration
+  (`5s`, `.7s`, `1m05s`, `1h03m`). If a long title would wrap metadata it is
+  truncated to half width with `…`; metadata that still needs more than two
+  lines moves under the title. Date shows the exact local date-time on hover.
+  Tags sit at the bottom-left on a single line with overflowing tags hidden and
+  `…` appended. Glyphs and controls are pure white or pure black, with soft
+  shadows instead of hard outlines, and contrast is computed independently for
+  each corner/region (title, metadata, tags, three-dot button). The three-dot
+  button sits at the bottom-right.
+- Right-clicking a card or pressing its three-dot button opens the media
+  context menu without a filename header or `Tags`/`Recent tags` headings:
+  attached tag capsules (enabled), up to five recently enabled/added tags
+  (fewer when some recent tags are already attached; recent tags are tracked
+  and persisted inside the app), a tag search input whose five-entry
+  dropdown appears only while the input has text and focus and floats above
+  the menu; while it is open, `Down` from the input enters the dropdown items
+  and `Up`/`Down` move through them with `Enter` activating the highlighted
+  entry; Open with, Hide/Unhide, age-rating sub-options, Copy file (files up
+  to 50 MiB) and Copy path. When the query is empty, keyboard focus stays in
+  the tag input: `Down` moves from the input to the tag capsules, then through
+  tag rows and into the menu options, `Up` from the input jumps to the last
+  option, `Left`/`Right` cycle through tag capsules, `Enter` activates the
+  highlighted item, and `Right` on `Age rating` expands its sub-options
+  (`Left` collapses them).
+- `View` has a `Show hidden` switch. Hidden media is invisible to everyone
+  (including administrators) until an administrator enables this switch; the
+  server enforces the rule and accepts `show_hidden=1` only from administrators.
 
 ## Indexing progress and new media
 

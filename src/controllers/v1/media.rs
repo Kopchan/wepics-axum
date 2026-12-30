@@ -3,6 +3,8 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use serde::{Deserialize, Deserializer};
+use utoipa::ToSchema;
 
 use crate::access::{can_view_album, visible_album_ids};
 use crate::auth::Viewer;
@@ -19,9 +21,9 @@ use super::secure::link_expiry;
 use chrono::{SecondsFormat, Utc};
 
 use super::types::{
-    CreatedCursor, Limit, MediaItem, MediaListQuery, MediaSelection, PaginateRes,
-    count_media, count_media_changes, latest_media_cursor, load_media_items, parse_limit,
-    parse_media_sort, parse_media_types, parse_offset,
+    CreatedCursor, Limit, MediaItem, MediaListQuery, MediaSelection, PaginateRes, count_media,
+    count_media_changes, latest_media_cursor, load_media_items, parse_limit, parse_media_sort,
+    parse_media_types, parse_offset,
 };
 
 /// `GET /api/v1/album/{hash}/media`.
@@ -42,6 +44,7 @@ use super::types::{
         ("created_after" = Option<String>, Query, description = "Creation-order cursor `<RFC3339>|<id>`: only media indexed after it"),
         ("created_before" = Option<String>, Query, description = "Creation-order cursor `<RFC3339>|<id>`: only media indexed before it"),
         ("offset" = Option<String>, Query, description = "Sync watermark timestamp; reports media created/deleted after it as `newCount`/`deletedCount`"),
+        ("show_hidden" = Option<String>, Query, description = "Administrators only: include hidden media"),
     ),
     responses(
         (status = 200, description = "Page of media", body = PaginateRes<MediaItem>),
@@ -81,6 +84,7 @@ pub(crate) async fn list_media_page(
     }
 
     let nested = flag(query.nest.as_deref());
+    let include_hidden = viewer.is_admin() && flag(query.show_hidden.as_deref());
     let sorts = parse_media_sort(query.sort.as_deref())?;
     let types = parse_media_types(query.media_type.as_deref())?;
     let filters = parse_filters(query.filter.as_deref())?;
@@ -99,11 +103,7 @@ pub(crate) async fn list_media_page(
         .as_deref()
         .map(|raw| CreatedCursor::parse(raw, "created_before"))
         .transpose()?;
-    let change_offset = query
-        .offset
-        .as_deref()
-        .map(parse_offset)
-        .transpose()?;
+    let change_offset = query.offset.as_deref().map(parse_offset).transpose()?;
     let checked_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     let (new_count, deleted_count) = match change_offset.as_deref() {
         Some(offset) => {
@@ -116,6 +116,7 @@ pub(crate) async fn list_media_page(
                 &tag_filters,
                 &exclude,
                 &visible,
+                include_hidden,
                 offset,
             )
             .await?
@@ -132,6 +133,7 @@ pub(crate) async fn list_media_page(
         &tag_filters,
         &exclude,
         &visible,
+        include_hidden,
         created_after,
         created_before,
     )
@@ -145,6 +147,7 @@ pub(crate) async fn list_media_page(
         &tag_filters,
         &exclude,
         &visible,
+        include_hidden,
     )
     .await?
     .map(CreatedCursor::encode);
@@ -173,6 +176,8 @@ pub(crate) async fn list_media_page(
             tag_filters: &tag_filters,
             exclude: &exclude,
             visible: &visible,
+            include_hidden,
+            viewer: &viewer,
             sorts: &sorts,
             limit,
             offset,
@@ -228,12 +233,122 @@ pub(crate) async fn get_media_item(
         return Err(AppError::Forbidden("no access to this album".into()));
     }
     let media = resolve_media(&state, &album, &media_hash).await?;
+    if media.hidden && !viewer.is_admin() {
+        return Err(AppError::NotFound);
+    }
 
-    Ok(MediaItem::new(
-        &state,
-        &album,
-        &media,
-        &album_hash,
-        link_expiry(),
+    let mut item = MediaItem::new(&state, &album, &media, &album_hash, link_expiry());
+    item.tags = crate::controllers::v1::tags::load_media_tags_map(&state.db, viewer, &[media.id])
+        .await?
+        .remove(&media.id)
+        .unwrap_or_default();
+    Ok(item)
+}
+
+/// Editable media fields. Absent fields stay unchanged; `null` clears a
+/// nullable field.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaPatch {
+    #[serde(default)]
+    pub hidden: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub rating_level: Option<Option<i64>>,
+}
+
+fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+/// `PATCH /api/v1/album/{hash}/media/{media}` - hide/unhide or set the age
+/// rating. Administrator only.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/album/{hash}/media/{media}",
+    tag = "Media",
+    params(
+        ("hash" = String, Path, description = "Album hash"),
+        ("media" = String, Path, description = "Media hash"),
+    ),
+    request_body = MediaPatch,
+    responses(
+        (status = 200, description = "Updated media", body = MediaItem),
+        (status = 403, description = "Administrator rights required", body = String, content_type = "text/plain"),
+        (status = 404, description = "Album or media not found", body = String, content_type = "text/plain"),
+        (status = 422, description = "Unknown rating level", body = String, content_type = "text/plain"),
+    )
+)]
+pub async fn update_media(
+    State(state): State<AppState>,
+    Path((album_hash, media_hash)): Path<(String, String)>,
+    viewer: Viewer,
+    Json(patch): Json<MediaPatch>,
+) -> Result<Json<MediaItem>, AppError> {
+    Ok(Json(
+        update_media_item(&state, &album_hash, &media_hash, &viewer, patch).await?,
     ))
+}
+
+pub(crate) async fn update_media_item(
+    state: &AppState,
+    album_hash: &str,
+    media_hash: &str,
+    viewer: &Viewer,
+    patch: MediaPatch,
+) -> Result<MediaItem, AppError> {
+    viewer.require_admin()?;
+    let album = resolve_album(state, album_hash).await?;
+    let media = resolve_media(state, &album, media_hash).await?;
+
+    let hidden = patch.hidden.unwrap_or(media.hidden);
+    let rating_level = match patch.rating_level {
+        Some(rating) => rating,
+        None => media.rating_level,
+    };
+    if let Some(level) = rating_level {
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM age_ratings WHERE level = ?1 LIMIT 1")
+                .bind(level)
+                .fetch_optional(&state.db)
+                .await?;
+        if exists.is_none() {
+            return Err(AppError::field("ratingLevel", "unknown rating level"));
+        }
+    }
+
+    sqlx::query(
+        "UPDATE media SET hidden = ?1, rating_level = ?2, \
+         age_rating_id = (SELECT id FROM age_ratings WHERE level = ?2 LIMIT 1) \
+         WHERE id = ?3",
+    )
+    .bind(hidden)
+    .bind(rating_level)
+    .bind(media.id)
+    .execute(&state.db)
+    .await?;
+
+    crate::audit::record(
+        &state.db,
+        viewer.user_id(),
+        "media.update",
+        media_hash,
+        serde_json::json!({
+            "album": album_hash,
+            "hidden": hidden,
+            "ratingLevel": rating_level,
+        }),
+    )
+    .await;
+
+    let media = resolve_media(state, &album, media_hash).await?;
+    let mut item = MediaItem::new(state, &album, &media, album_hash, link_expiry());
+    item.tags = crate::controllers::v1::tags::load_media_tags_map(&state.db, viewer, &[media.id])
+        .await?
+        .remove(&media.id)
+        .unwrap_or_default();
+    Ok(item)
 }

@@ -17,7 +17,7 @@ pub fn router() -> Router<AppState> {
         .route("/album/{hash}/media", get(controllers::v1::list_media))
         .route(
             "/album/{hash}/media/{media}",
-            get(controllers::v1::get_media),
+            get(controllers::v1::get_media).patch(controllers::v1::update_media),
         )
         .route(
             "/album/{hash}/index",
@@ -51,6 +51,7 @@ pub fn router() -> Router<AppState> {
             get(controllers::v1::list_tags).post(controllers::v1::create_tag),
         )
         .route("/tags/pending", get(controllers::v1::list_pending_tags))
+        .route("/tags/recent", get(controllers::v1::list_recent_tags))
         .route(
             "/tags/{id}",
             get(controllers::v1::get_tag)

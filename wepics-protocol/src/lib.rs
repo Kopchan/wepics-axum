@@ -100,6 +100,7 @@ pub struct MediaParams {
     pub created_after: Option<String>,
     pub created_before: Option<String>,
     pub offset: Option<String>,
+    pub show_hidden: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +152,28 @@ pub enum Method {
         #[serde(default)]
         force: bool,
     },
+    /// Context-menu data for one media item: attached tags, tag picker,
+    /// recent tags and the age-rating choices.
+    MediaMenu { album: String, media: String },
+    /// Attach (`attached = true`) or detach a tag by name. Unknown names are
+    /// created as personal tags (or approved tags for administrators).
+    MediaTagSet {
+        album: String,
+        media: String,
+        tag: String,
+        attached: bool,
+    },
+    /// Update hide flag and/or age rating of one media item.
+    MediaUpdate {
+        album: String,
+        media: String,
+        #[serde(default)]
+        hidden: Option<bool>,
+        #[serde(default)]
+        rating_level: Option<i64>,
+        #[serde(default)]
+        clear_rating: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,6 +199,44 @@ pub struct ThumbPathInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FilePathInfo {
     pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagInfo {
+    pub id: i64,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RatingInfo {
+    pub id: i64,
+    pub code: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    pub level: i64,
+    pub preset: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaMenuInfo {
+    #[serde(default)]
+    pub attached: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<TagInfo>,
+    #[serde(default)]
+    pub recent: Vec<TagInfo>,
+    #[serde(default)]
+    pub ratings: Vec<RatingInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -481,14 +542,32 @@ mod tests {
                     limit: Some("100".into()),
                     sort: Some("-date".into()),
                     nest: Some("1".into()),
+                    show_hidden: Some("1".into()),
                     ..MediaParams::default()
                 },
             },
         );
         let line = serde_json::to_string(&request).unwrap();
         assert!(line.contains("\"method\":\"album_media\""));
+        assert!(line.contains("\"show_hidden\":\"1\""));
         let decoded: Request = serde_json::from_str(&line).unwrap();
         assert!(matches!(decoded.request, Method::AlbumMedia { .. }));
+
+        let tag_request = Request::new(
+            10,
+            Method::MediaTagSet {
+                album: "good".into(),
+                media: "m1".into(),
+                tag: "cat".into(),
+                attached: true,
+            },
+        );
+        let line = serde_json::to_string(&tag_request).unwrap();
+        let decoded: Request = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            decoded.request,
+            Method::MediaTagSet { attached: true, .. }
+        ));
     }
 
     #[test]

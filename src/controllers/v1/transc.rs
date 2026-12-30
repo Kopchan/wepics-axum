@@ -79,6 +79,9 @@ pub async fn get_transcode(
         return Err(AppError::Forbidden("no access to this album".into()));
     }
     let media = resolve_media(&state, &album, &media_hash).await?;
+    if media.hidden && !viewer.is_admin() {
+        return Err(AppError::NotFound);
+    }
     if !matches!(media.r#type, MediaType::Video | MediaType::Animated) {
         return Err(AppError::BadRequest(
             "transcodes are only available for videos and animations".into(),

@@ -45,6 +45,10 @@ pub struct Media {
     pub size: i64,
     /// Age-rating level, matching the client's rating presets.
     pub rating_level: Option<i64>,
+    /// Hidden media is omitted unless an administrator asks for it explicitly.
+    pub hidden: bool,
+    /// Canonical codec name from the file probe (`h264`, `av1`, ...).
+    pub codec: Option<String>,
     /// Natural-sort key derived from `name`; internal, never sent to clients.
     #[serde(skip_serializing, default)]
     pub sort_name: String,

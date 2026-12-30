@@ -235,7 +235,7 @@ pub async fn insert_typed_media(
         r#"INSERT INTO media (name, hash, "type", album_id, width, height, date, size, sort_name)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
            RETURNING id, name, hash, "type", album_id, width, height, duration_sec,
-                     framerate, frame_count, date, size, rating_level, sort_name,
+                     framerate, frame_count, date, size, rating_level, hidden, codec, sort_name,
                      created_at, updated_at"#,
     )
     .bind(name)

@@ -52,6 +52,9 @@ pub async fn get_file(
         return Err(AppError::Forbidden("no access to this album".into()));
     }
     let media = resolve_media(&state, &album, &media_hash).await?;
+    if media.hidden && !viewer.is_admin() {
+        return Err(AppError::NotFound);
+    }
 
     let path = state
         .media_path(&album, &media)

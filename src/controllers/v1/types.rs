@@ -9,6 +9,7 @@ use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 use utoipa::ToSchema;
 
 use crate::access::{push_album_visible, push_media_visible};
+use crate::auth::Viewer;
 use crate::error::AppError;
 use crate::models::{Album, AlbumAccess, Media, MediaType};
 use crate::state::AppState;
@@ -24,9 +25,10 @@ use super::filter::{
 /// albums and every item must say which album it came from.
 pub const MEDIA_COLUMNS: &str = "media.id, media.created_at, media.name, media.hash, \
      media.\"type\", media.width, media.height, media.duration_sec, media.framerate, \
-     media.frame_count, media.date, media.size, media.rating_level, media.album_id, \
-     albums.hash AS album_hash, albums.path_name AS album_name, albums.path AS album_path, \
-     albums.alias AS album_alias, albums.rating_level AS album_rating_level";
+     media.frame_count, media.date, media.size, media.rating_level, media.hidden, media.codec, \
+     media.album_id, albums.hash AS album_hash, albums.path_name AS album_name, \
+     albums.path AS album_path, albums.alias AS album_alias, \
+     albums.rating_level AS album_rating_level";
 
 /// FROM clause matching [`MEDIA_COLUMNS`].
 pub const MEDIA_FROM: &str =
@@ -105,6 +107,8 @@ pub struct MediaListQuery {
     /// Sync watermark (`RFC3339`): report how many media were created or
     /// deleted after it (`newCount` / `deletedCount`).
     pub offset: Option<String>,
+    /// Bare flag: for administrators, include hidden media as well.
+    pub show_hidden: Option<String>,
 }
 
 /// `?sign=<token>&exp=<unix timestamp>` on `/thumb/v1` and `/file/v1`.
@@ -154,14 +158,12 @@ impl CreatedCursor {
         };
         let created_at = DateTime::parse_from_rfc3339(timestamp)
             .map_err(|_| {
-                AppError::BadRequest(format!(
-                    "invalid `{field}` cursor timestamp `{timestamp}`"
-                ))
+                AppError::BadRequest(format!("invalid `{field}` cursor timestamp `{timestamp}`"))
             })?
             .with_timezone(&Utc);
-        let id = id.parse::<i64>().map_err(|_| {
-            AppError::BadRequest(format!("invalid `{field}` cursor id `{id}`"))
-        })?;
+        let id = id
+            .parse::<i64>()
+            .map_err(|_| AppError::BadRequest(format!("invalid `{field}` cursor id `{id}`")))?;
         Ok(Self { created_at, id })
     }
 
@@ -389,6 +391,9 @@ pub struct MediaItem {
     pub date: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rating_level: Option<i64>,
+    /// Hidden media is only listed for administrators requesting `show_hidden`.
+    #[serde(default)]
+    pub hidden: bool,
     /// Present only when the media comes from another album (nested
     /// selections); the client needs it to build the viewer link.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -406,6 +411,12 @@ pub struct MediaItem {
     /// Total frames in a video or animation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_count: Option<i64>,
+    /// Canonical codec name (`h264`, `av1`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    /// Names of tags attached directly to this media item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// `{ total, items }` - the shape every v1 list endpoint returns.
@@ -484,6 +495,8 @@ struct MediaParts<'a> {
     date: Option<DateTime<Utc>>,
     size: i64,
     rating_level: Option<i64>,
+    hidden: bool,
+    codec: Option<String>,
 }
 
 impl MediaItem {
@@ -517,6 +530,8 @@ impl MediaItem {
                 date: media.date,
                 size: media.size,
                 rating_level: media.rating_level,
+                hidden: media.hidden,
+                codec: media.codec.clone(),
             },
         )
     }
@@ -560,6 +575,8 @@ impl MediaItem {
                 date: row.date,
                 size: row.size,
                 rating_level: row.rating_level,
+                hidden: row.hidden,
+                codec: row.codec,
             },
         )
     }
@@ -581,6 +598,8 @@ impl MediaItem {
             date,
             size,
             rating_level,
+            hidden,
+            codec,
         } = parts;
         let (name, ext) = split_file_name(raw_name);
         let bitrate = duration
@@ -610,12 +629,15 @@ impl MediaItem {
             size,
             date,
             rating_level,
+            hidden,
             album: include_album.then_some(album),
             reactions: None,
             duration,
             bitrate,
             framerate,
             frame_count,
+            codec,
+            tags: Vec::new(),
         }
     }
 }
@@ -1411,6 +1433,8 @@ struct MediaRow {
     date: Option<DateTime<Utc>>,
     size: i64,
     rating_level: Option<i64>,
+    hidden: bool,
+    codec: Option<String>,
     /// Album that owns the row; drives whether `album` is serialized.
     album_id: i64,
     album_hash: String,
@@ -1437,6 +1461,10 @@ pub struct MediaSelection<'a> {
     pub exclude: &'a [i64],
     /// Album ids visible to the viewer; filters nested media.
     pub visible: &'a [i64],
+    /// Administrators may include hidden media with `show_hidden`.
+    pub include_hidden: bool,
+    /// Viewer used to filter attached tags in the returned items.
+    pub viewer: &'a Viewer,
     pub sorts: &'a [MediaSort],
     /// `None` means "no limit".
     pub limit: Option<u32>,
@@ -1445,6 +1473,13 @@ pub struct MediaSelection<'a> {
     pub created_after: Option<CreatedCursor>,
     pub created_before: Option<CreatedCursor>,
     pub exp: i64,
+}
+
+/// Appends the hidden-media guard unless hidden rows were explicitly requested.
+fn push_media_hidden(builder: &mut QueryBuilder<Sqlite>, include_hidden: bool) {
+    if !include_hidden {
+        builder.push(" AND media.hidden = 0");
+    }
 }
 
 /// Appends `(created_at, id)` cursor bounds to a media query.
@@ -1488,6 +1523,7 @@ pub async fn count_media(
     tag_filters: &[TagFilter],
     exclude: &[i64],
     visible: &[i64],
+    include_hidden: bool,
     created_after: Option<CreatedCursor>,
     created_before: Option<CreatedCursor>,
 ) -> Result<i64, AppError> {
@@ -1509,12 +1545,17 @@ pub async fn count_media(
     }
     push_media_type_filter(&mut builder, types);
     push_media_filters(&mut builder, filters);
+    push_media_hidden(&mut builder, include_hidden);
     push_tag_filters(&mut builder, tag_filters);
     if nested {
         push_media_visible(&mut builder, visible);
         push_media_exclude(&mut builder, exclude);
     }
-    push_media_created_cursors(&mut builder, created_after.as_ref(), created_before.as_ref());
+    push_media_created_cursors(
+        &mut builder,
+        created_after.as_ref(),
+        created_before.as_ref(),
+    );
 
     Ok(builder.build_query_scalar().fetch_one(pool).await?)
 }
@@ -1530,6 +1571,7 @@ pub async fn count_media_changes(
     tag_filters: &[TagFilter],
     exclude: &[i64],
     visible: &[i64],
+    include_hidden: bool,
     offset: &str,
 ) -> Result<(i64, i64), AppError> {
     let mut created = QueryBuilder::<Sqlite>::new("");
@@ -1564,6 +1606,7 @@ pub async fn count_media_changes(
         } else {
             push_media_filters(builder, filters);
         }
+        push_media_hidden(builder, include_hidden);
         push_tag_filters(builder, tag_filters);
         if nested {
             push_media_visible(builder, visible);
@@ -1587,6 +1630,7 @@ pub async fn latest_media_cursor(
     tag_filters: &[TagFilter],
     exclude: &[i64],
     visible: &[i64],
+    include_hidden: bool,
 ) -> Result<Option<CreatedCursor>, AppError> {
     let mut builder = QueryBuilder::<Sqlite>::new("");
     if nested {
@@ -1602,13 +1646,16 @@ pub async fn latest_media_cursor(
             );
     } else {
         builder
-            .push("SELECT media.created_at, media.id FROM media \
+            .push(
+                "SELECT media.created_at, media.id FROM media \
                    JOIN albums ON albums.id = media.album_id AND albums.deleted_at IS NULL \
-                   WHERE media.deleted_at IS NULL AND media.album_id = ")
+                   WHERE media.deleted_at IS NULL AND media.album_id = ",
+            )
             .push_bind(album_id);
     }
     push_media_type_filter(&mut builder, types);
     push_media_filters(&mut builder, filters);
+    push_media_hidden(&mut builder, include_hidden);
     push_tag_filters(&mut builder, tag_filters);
     if nested {
         push_media_visible(&mut builder, visible);
@@ -1657,6 +1704,7 @@ pub async fn load_media_items(
     }
     push_media_type_filter(&mut builder, selection.types);
     push_media_filters(&mut builder, selection.filters);
+    push_media_hidden(&mut builder, selection.include_hidden);
     push_tag_filters(&mut builder, selection.tag_filters);
     if selection.nested {
         push_media_visible(&mut builder, selection.visible);
@@ -1686,16 +1734,27 @@ pub async fn load_media_items(
     }
 
     let rows: Vec<MediaRow> = builder.build_query_as().fetch_all(&state.db).await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(row.id);
+        items.push((
+            row.id,
             MediaItem::from_row(
                 state,
                 row,
                 selection.exp,
                 selection.album_id,
                 selection.context_album_hash,
-            )
+            ),
+        ));
+    }
+    let mut tags = super::tags::load_media_tags_map(&state.db, selection.viewer, &ids).await?;
+    Ok(items
+        .into_iter()
+        .map(|(id, mut item)| {
+            item.tags = tags.remove(&id).unwrap_or_default();
+            item
         })
         .collect())
 }
@@ -1825,6 +1884,7 @@ fn push_nested_top_n(
         builder.push(" WHERE media.album_id = tree.id");
         push_media_type_filter(builder, types);
         push_media_filters(builder, filters);
+        push_media_hidden(builder, false);
         push_tag_filters(builder, tag_filters);
         push_media_visible(builder, visible);
         push_media_exclude(builder, exclude);
@@ -1905,6 +1965,7 @@ pub async fn load_media_previews(
                 );
                 push_media_type_filter(&mut builder, preview.types);
                 push_media_filters(&mut builder, preview.filters);
+                push_media_hidden(&mut builder, false);
                 push_tag_filters(&mut builder, preview.tag_filters);
                 push_media_visible(&mut builder, preview.visible);
                 push_media_exclude(&mut builder, preview.exclude);
@@ -1929,6 +1990,7 @@ pub async fn load_media_previews(
         builder.push(")");
         push_media_type_filter(&mut builder, preview.types);
         push_media_filters(&mut builder, preview.filters);
+        push_media_hidden(&mut builder, false);
         push_tag_filters(&mut builder, preview.tag_filters);
         builder.push(")");
         if let Some(limit) = preview.limit {

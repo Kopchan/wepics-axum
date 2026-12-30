@@ -48,6 +48,7 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
         "/api/v1/users/me",
         "/api/v1/album/{hash}/access",
         "/api/v1/tags",
+        "/api/v1/tags/recent",
         "/api/v1/tags/{id}",
         "/api/v1/album/{album}/media/{media}/tag",
     ] {
@@ -68,6 +69,7 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
         "created_after",
         "created_before",
         "offset",
+        "show_hidden",
     ] {
         assert!(
             media_params
@@ -120,6 +122,12 @@ async fn openapi_spec_covers_paths_schemas_and_filters() {
         spec["paths"]["/api/v1/album/{hash}/index"]["post"].is_object(),
         "index POST must be documented"
     );
+    assert!(
+        spec["paths"]["/api/v1/album/{hash}/media/{media}"]["patch"].is_object(),
+        "media PATCH must be documented"
+    );
+    assert!(media_item["hidden"].is_object());
+    assert!(spec["components"]["schemas"]["MediaPatch"].is_object());
 
     let media_types = spec["components"]["schemas"]["MediaType"]["enum"]
         .as_array()

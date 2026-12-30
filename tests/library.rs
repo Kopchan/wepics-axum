@@ -135,7 +135,7 @@ async fn config_sources_seed_the_library_and_index_through_real_paths() {
             .unwrap();
     let media: wepics_server::models::Media = sqlx::query_as(
         "SELECT id, name, hash, \"type\", album_id, width, height, duration_sec, framerate, \
-                frame_count, date, size, rating_level, sort_name, created_at, updated_at \
+                frame_count, date, size, rating_level, hidden, codec, sort_name, created_at, updated_at \
          FROM media WHERE album_id = ?1 AND hash = ?2",
     )
     .bind(nested_album.id)
@@ -369,7 +369,7 @@ async fn album_with_additional_source_indexes_and_serves_both_folders() {
     wait_for_media_count(&state, "First", 2).await;
     let media_rows: Vec<wepics_server::models::Media> = sqlx::query_as(
         "SELECT id, name, hash, \"type\", album_id, width, height, duration_sec, framerate, \
-                frame_count, date, size, rating_level, sort_name, created_at, updated_at \
+                frame_count, date, size, rating_level, hidden, codec, sort_name, created_at, updated_at \
          FROM media WHERE album_id = ?1 ORDER BY name",
     )
     .bind(album.id)
@@ -462,7 +462,7 @@ async fn flat_folder_indexes_nested_files_into_names_without_child_albums() {
     assert_eq!(child_count, 0);
     let nested: wepics_server::models::Media = sqlx::query_as(
         "SELECT id, name, hash, \"type\", album_id, width, height, duration_sec, framerate, \
-                frame_count, date, size, rating_level, sort_name, created_at, updated_at \
+                frame_count, date, size, rating_level, hidden, codec, sort_name, created_at, updated_at \
          FROM media WHERE album_id = ?1 AND name = 'Sub/nested.png'",
     )
     .bind(album_id)

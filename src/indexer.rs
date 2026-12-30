@@ -41,8 +41,8 @@ const STALE_AFTER_HOURS: i64 = 1;
 
 const INSERT_MEDIA: &str = r#"
 INSERT INTO media (name, hash, "type", album_id, width, height, duration_sec, framerate,
-                   frame_count, size, date, sort_name, hash_version)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                   frame_count, codec, size, date, sort_name, hash_version)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
 RETURNING id
 "#;
 
@@ -60,12 +60,13 @@ UPDATE media SET
     duration_sec = ?5,
     framerate = ?6,
     frame_count = ?7,
-    size = ?8,
-    date = ?9,
-    sort_name = ?10,
-    hash_version = ?11,
+    codec = ?8,
+    size = ?9,
+    date = ?10,
+    sort_name = ?11,
+    hash_version = ?12,
     deleted_at = NULL
-WHERE id = ?12
+WHERE id = ?13
 "#;
 
 const ALBUM_SELECT: &str = "SELECT id, path_name, hash, parent_id, path, alias, old_aliases, \
@@ -143,13 +144,14 @@ pub fn start(state: &AppState, album: &Album, options: IndexOptions) -> SyncStar
 
     tokio::spawn(async move {
         let _guard = guard;
-        let (existing_media, existing_albums) = match baseline_counts(&state, album.id, options.nested).await {
-            Ok(counts) => counts,
-            Err(err) => {
-                tracing::warn!("cannot count existing rows for `{}`: {err}", album.hash);
-                (0, 0)
-            }
-        };
+        let (existing_media, existing_albums) =
+            match baseline_counts(&state, album.id, options.nested).await {
+                Ok(counts) => counts,
+                Err(err) => {
+                    tracing::warn!("cannot count existing rows for `{}`: {err}", album.hash);
+                    (0, 0)
+                }
+            };
         let mut progress = Progress::new(
             hub,
             job_id,
@@ -458,8 +460,7 @@ async fn sync_one(
     source_dirs = existing_source_dirs;
     if source_dirs.is_empty() {
         if album.hash != ROOT_ALBUM_HASH {
-            let (removed_albums, removed_media) =
-                soft_delete_album_tree(state, album.id).await?;
+            let (removed_albums, removed_media) = soft_delete_album_tree(state, album.id).await?;
             if removed_albums > 0 || removed_media > 0 {
                 progress.deleted_albums += removed_albums;
                 progress.deleted_media += removed_media;
@@ -539,8 +540,8 @@ async fn sync_one(
     // resolve duplicates and to delete rows whose files disappeared. The album
     // is claimed exclusively, so a plain read is enough here.
     let existing: Vec<ExistingMedia> = sqlx::query_as(
-        "SELECT id, name, hash, width, height, duration_sec, framerate, frame_count, size, date, \
-         hash_version, deleted_at FROM media WHERE album_id = ?1",
+        "SELECT id, name, hash, width, height, duration_sec, framerate, frame_count, codec, size, \
+         date, hash_version, deleted_at FROM media WHERE album_id = ?1",
     )
     .bind(album.id)
     .fetch_all(&state.db)
@@ -677,10 +678,12 @@ async fn sync_one(
                 duration_sec: known.duration_sec,
                 framerate: known.framerate,
                 frame_count: known.frame_count,
+                codec: known.codec,
                 size,
                 date,
                 sort_name: natural_sort_key(&entry.name),
                 known_row: Some(known.row),
+                metadata_changed: false,
                 restore_media: None,
                 restore_duplica: None,
             },
@@ -714,6 +717,12 @@ async fn sync_one(
                 } else {
                     None
                 };
+                let existing_same = existing_by_name.get(entry.name.as_str()).and_then(|row| {
+                    (row.hash == probed.hash
+                        && row.size == size
+                        && date.is_some_and(|date| same_mtime(row.date, date)))
+                    .then_some(row.id)
+                });
                 ScannedFile {
                     name: entry.name.clone(),
                     hash: probed.hash,
@@ -723,10 +732,12 @@ async fn sync_one(
                     duration_sec: probed.metadata.duration_sec,
                     framerate: probed.metadata.framerate,
                     frame_count: probed.metadata.frame_count,
+                    codec: probed.metadata.codec,
                     size,
                     date,
                     sort_name: natural_sort_key(&entry.name),
-                    known_row: None,
+                    known_row: existing_same.map(KnownRow::Media),
+                    metadata_changed: existing_same.is_some(),
                     restore_media,
                     restore_duplica,
                 }
@@ -1214,6 +1225,7 @@ async fn write_scanned_batch(
                 .bind(file.duration_sec)
                 .bind(file.framerate)
                 .bind(file.frame_count)
+                .bind(&file.codec)
                 .bind(file.size)
                 .bind(file.date)
                 .bind(&file.sort_name)
@@ -1315,6 +1327,25 @@ async fn write_scanned_batch(
             // The row already holds exactly this content; just remember its id.
             None => {
                 if let Some(KnownRow::Media(id)) = file.known_row {
+                    if file.metadata_changed {
+                        sqlx::query(
+                            "UPDATE media SET width = ?1, height = ?2, duration_sec = ?3, \
+                             framerate = ?4, frame_count = ?5, codec = ?6 WHERE id = ?7",
+                        )
+                        .bind(file.width)
+                        .bind(file.height)
+                        .bind(file.duration_sec)
+                        .bind(file.framerate)
+                        .bind(file.frame_count)
+                        .bind(&file.codec)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|err| {
+                            step(&format!("refresh metadata for `{}`", file.name), err)
+                        })?;
+                        written = true;
+                    }
                     hash_owner.insert(file.hash.clone(), id);
                     continue;
                 }
@@ -1372,6 +1403,7 @@ async fn write_scanned_batch(
                     .bind(file.duration_sec)
                     .bind(file.framerate)
                     .bind(file.frame_count)
+                    .bind(&file.codec)
                     .bind(file.size)
                     .bind(file.date)
                     .bind(&file.sort_name)
@@ -1611,6 +1643,7 @@ struct ExistingMedia {
     duration_sec: Option<f64>,
     framerate: Option<f64>,
     frame_count: Option<i64>,
+    codec: Option<String>,
     size: i64,
     date: Option<DateTime<Utc>>,
     hash_version: i64,
@@ -1646,6 +1679,8 @@ struct DuplicaData {
     framerate: Option<f64>,
     #[serde(default)]
     frame_count: Option<i64>,
+    #[serde(default)]
+    codec: Option<String>,
     /// Hash input version, see [`MEDIA_HASH_VERSION`].
     #[serde(default)]
     version: i64,
@@ -1662,6 +1697,7 @@ impl From<&ScannedFile> for DuplicaData {
             duration_sec: file.duration_sec,
             framerate: file.framerate,
             frame_count: file.frame_count,
+            codec: file.codec.clone(),
             version: MEDIA_HASH_VERSION,
         }
     }
@@ -1682,6 +1718,7 @@ struct KnownFile {
     duration_sec: Option<f64>,
     framerate: Option<f64>,
     frame_count: Option<i64>,
+    codec: Option<String>,
     row: KnownRow,
 }
 
@@ -1712,6 +1749,7 @@ fn known_file(
                 media.height,
                 media.duration_sec,
                 media.framerate,
+                media.codec.as_deref(),
             )
         {
             return Some(KnownFile {
@@ -1721,6 +1759,7 @@ fn known_file(
                 duration_sec: media.duration_sec,
                 framerate: media.framerate,
                 frame_count: media.frame_count,
+                codec: media.codec.clone(),
                 row: KnownRow::Media(media.id),
             });
         }
@@ -1738,6 +1777,7 @@ fn known_file(
             dup.height,
             dup.duration_sec,
             dup.framerate,
+            dup.codec.as_deref(),
         )
     {
         return Some(KnownFile {
@@ -1747,6 +1787,7 @@ fn known_file(
             duration_sec: dup.duration_sec,
             framerate: dup.framerate,
             frame_count: dup.frame_count,
+            codec: dup.codec.clone(),
             row: KnownRow::Duplica(*media_id),
         });
     }
@@ -1767,13 +1808,19 @@ fn needs_metadata_backfill(
     height: i64,
     duration_sec: Option<f64>,
     framerate: Option<f64>,
+    codec: Option<&str>,
 ) -> bool {
     if width <= 0 || height <= 0 {
         return matches!(media_type, MediaType::Video | MediaType::Animated);
     }
 
-    timing_available
-        && matches!(media_type, MediaType::Video | MediaType::Animated)
+    if !timing_available {
+        return false;
+    }
+    if media_type == MediaType::Video && codec.is_none() {
+        return true;
+    }
+    matches!(media_type, MediaType::Video | MediaType::Animated)
         && (duration_sec.is_none() || framerate.is_none())
 }
 
@@ -1792,12 +1839,15 @@ struct ScannedFile {
     duration_sec: Option<f64>,
     framerate: Option<f64>,
     frame_count: Option<i64>,
+    codec: Option<String>,
     size: i64,
     date: Option<DateTime<Utc>>,
     sort_name: String,
     /// Row this file was recognised as before the scan, if its content did not
     /// have to be read again.
     known_row: Option<KnownRow>,
+    /// Re-probed an existing row whose metadata columns needed backfilling.
+    metadata_changed: bool,
     /// Soft-deleted row with the same name and hash to restore.
     restore_media: Option<i64>,
     restore_duplica: Option<i64>,

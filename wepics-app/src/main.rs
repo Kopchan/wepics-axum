@@ -21,10 +21,10 @@ use session::{
 };
 
 use rune::{
-    Align, App, AppHandle, AppSpec, Curve, Cx, Easing, El, GrowthSpec, Icon, Image, ImageCache, Key,
-    KeyEvent, LineCap, Player, ScrollSpec, Shape, Side, SurfaceFit, TextEdit, TextStyle, Titlebar,
-    Transition, Tx, VirtualFill, Waker, WindowBackdrop, WindowOptions, WindowSpec, col, el, oklch,
-    oklcha, row, text, text_input,
+    Align, App, AppHandle, AppSpec, ClipboardContent, Curve, Cx, Easing, El, GrowthSpec, Icon,
+    Image, ImageCache, Key, KeyEvent, LineCap, Player, ScrollSpec, Shape, Side, SurfaceFit,
+    TextEdit, TextStyle, Titlebar, Transition, Tx, VirtualFill, Waker, WindowBackdrop,
+    WindowOptions, WindowSpec, col, el, oklch, oklcha, row, text, text_input,
 };
 use serde::Deserialize;
 
@@ -49,6 +49,9 @@ const INDEX_POLL_SECS: f64 = 0.5;
 const NEW_MEDIA_CHECK_SECS: f32 = 1.0;
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 30;
 const TOKEN_EXP_CHECK_SECS: f64 = 5.0;
+const MAX_CLIPBOARD_FILE_BYTES: i64 = 50 * 1024 * 1024;
+const MEDIA_TAG_LIMIT: u32 = 200;
+const RECENT_TAG_LIMIT: usize = 5;
 
 static REFRESH_ICON: Icon = Icon {
     name: "wepics-refresh",
@@ -81,7 +84,33 @@ struct MediaItem {
     #[serde(default)]
     ratio: Option<f64>,
     #[serde(default)]
+    size: i64,
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    rating_level: Option<i64>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    bitrate: Option<f64>,
+    #[serde(default)]
+    framerate: Option<f64>,
+    #[serde(default)]
+    codec: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
     album: Option<AlbumRef>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ThumbCorners {
+    top_left: bool,
+    top_right: bool,
+    bottom_left: bool,
+    bottom_right: bool,
 }
 
 impl MediaItem {
@@ -118,6 +147,75 @@ impl MediaItem {
             1.0
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TagInfo {
+    name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RatingInfo {
+    id: i64,
+    code: String,
+    name: String,
+    level: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaMenuInfo {
+    #[serde(default)]
+    attached: Vec<String>,
+    #[serde(default)]
+    tags: Vec<TagInfo>,
+    #[serde(default)]
+    ratings: Vec<RatingInfo>,
+}
+
+#[derive(Clone, Debug)]
+enum MenuAnchor {
+    Point(f32, f32),
+    Card(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaMenuNav {
+    Input,
+    Dropdown(usize),
+    Tag(usize),
+    Action(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaMenuAction {
+    OpenWith,
+    ToggleHidden,
+    RatingToggle,
+    RatingNone,
+    Rating { id: i64, level: i64 },
+    CopyFile,
+    CopyPath,
+}
+
+struct MediaContextMenu {
+    tab_id: u64,
+    epoch: u64,
+    id: u64,
+    seq: u64,
+    item_key: String,
+    sign_album: String,
+    item: MediaItem,
+    anchor: MenuAnchor,
+    loading: bool,
+    error: Option<String>,
+    attached: Vec<String>,
+    tags: Vec<TagInfo>,
+    ratings: Vec<RatingInfo>,
+    rating_open: bool,
+    nav: MediaMenuNav,
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,7 +349,6 @@ impl AppConnection {
             initial_album: cfg.app.album.clone(),
         }
     }
-
 }
 
 fn ipc_call<T>(endpoint: &str, method: wepics_protocol::Method) -> Result<T, String>
@@ -482,6 +579,8 @@ struct AppShared {
     connection: AppConnection,
     session: SessionStore,
     show_debug: AtomicBool,
+    show_hidden: AtomicBool,
+    recent_tags: Mutex<Vec<String>>,
     next_tab_id: AtomicU64,
     next_window_id: AtomicU64,
     registry: Mutex<WindowRegistry>,
@@ -492,6 +591,8 @@ impl AppShared {
         connection: AppConnection,
         session: SessionStore,
         show_debug: bool,
+        show_hidden: bool,
+        recent_tags: Vec<String>,
         windows: &[WindowSession],
         active_window: Option<String>,
     ) -> Arc<Self> {
@@ -505,14 +606,14 @@ impl AppShared {
         };
         for window in windows {
             registry.order.push(window.key.clone());
-            registry
-                .windows
-                .insert(window.key.clone(), window.clone());
+            registry.windows.insert(window.key.clone(), window.clone());
         }
         Arc::new(Self {
             connection,
             session,
             show_debug: AtomicBool::new(show_debug),
+            show_hidden: AtomicBool::new(show_hidden),
+            recent_tags: Mutex::new(recent_tags),
             next_tab_id: AtomicU64::new(1),
             next_window_id: AtomicU64::new(1),
             registry: Mutex::new(registry),
@@ -548,6 +649,39 @@ impl AppShared {
         self.lock().dirty = true;
     }
 
+    fn show_hidden(&self) -> bool {
+        self.show_hidden.load(Ordering::Relaxed)
+    }
+
+    fn set_show_hidden(&self, value: bool) {
+        self.show_hidden.store(value, Ordering::Relaxed);
+        self.lock().dirty = true;
+    }
+
+    fn recent_tags(&self) -> Vec<String> {
+        self.recent_tags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn push_recent_tag(&self, name: &str) {
+        let name = name.trim().trim_start_matches('#').to_ascii_lowercase();
+        if name.is_empty() {
+            return;
+        }
+        {
+            let mut recent = self
+                .recent_tags
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            recent.retain(|tag| !tag.eq_ignore_ascii_case(&name));
+            recent.insert(0, name);
+            recent.truncate(RECENT_TAG_LIMIT);
+        }
+        self.lock().dirty = true;
+    }
+
     fn sync_window(&self, snapshot: WindowSession) {
         let mut registry = self.lock();
         if !registry.order.contains(&snapshot.key) {
@@ -573,8 +707,8 @@ impl AppShared {
     /// persists the session for the next launch.
     fn close_window(&self, key: &str, snapshot: WindowSession) {
         let mut registry = self.lock();
-        let is_last = registry.order.len() <= 1
-            && registry.order.first().map(String::as_str) == Some(key);
+        let is_last =
+            registry.order.len() <= 1 && registry.order.first().map(String::as_str) == Some(key);
         if is_last {
             registry.windows.insert(key.to_string(), snapshot);
             if registry.order.is_empty() {
@@ -588,7 +722,9 @@ impl AppShared {
         if registry.active_window.as_deref() == Some(key) {
             registry.active_window = registry.order.last().cloned();
         }
-        registry.pending_tab_removals.retain(|(window, _)| window != key);
+        registry
+            .pending_tab_removals
+            .retain(|(window, _)| window != key);
         registry.dirty = true;
     }
 
@@ -622,6 +758,7 @@ impl AppShared {
 
     fn flush_session(&self, force: bool) {
         let now = Instant::now();
+        let recent_tags = self.recent_tags();
         let mut registry = self.lock();
         if !registry.dirty {
             return;
@@ -643,6 +780,8 @@ impl AppShared {
             active_window: registry.active_window.clone(),
             windows,
             show_debug: Some(self.show_debug()),
+            show_hidden: Some(self.show_hidden()),
+            recent_tags,
         };
         match self.session.save(&session) {
             Ok(()) => {
@@ -667,7 +806,8 @@ const SORT_OPTIONS: &[(&str, &str)] = &[
 
 fn smooth_interactive(el: El) -> El {
     let curve = || Curve::tween(UI_MOTION_SECS, Easing::EASE_OUT);
-    el.hover_motion(curve(), curve()).press_motion(curve(), curve())
+    el.hover_motion(curve(), curve())
+        .press_motion(curve(), curve())
 }
 
 fn subtle_hover_fill(dark: bool) -> rune::Color {
@@ -770,6 +910,7 @@ enum Job {
         page: u32,
         sort: &'static str,
         nested: bool,
+        show_hidden: bool,
     },
     Thumb {
         tab_id: u64,
@@ -788,6 +929,48 @@ enum Job {
         exp: i64,
         path_hint: Option<PathBuf>,
     },
+    OpenMediaWith {
+        sign_album: String,
+        media_hash: String,
+        path_hint: Option<PathBuf>,
+    },
+    CopyMediaFile {
+        sign_album: String,
+        media_hash: String,
+        path_hint: Option<PathBuf>,
+    },
+    CopyMediaPath {
+        sign_album: String,
+        media_hash: String,
+        path_hint: Option<PathBuf>,
+    },
+    MediaMenu {
+        tab_id: u64,
+        epoch: u64,
+        menu_id: u64,
+        seq: u64,
+        sign_album: String,
+        media_hash: String,
+    },
+    MediaTagSet {
+        tab_id: u64,
+        epoch: u64,
+        menu_id: u64,
+        seq: u64,
+        sign_album: String,
+        media_hash: String,
+        tag: String,
+        attached: bool,
+    },
+    MediaUpdate {
+        tab_id: u64,
+        epoch: u64,
+        sign_album: String,
+        media_hash: String,
+        item_key: String,
+        hidden: Option<bool>,
+        rating_level: Option<Option<i64>>,
+    },
     IndexStatus,
     TriggerIndex {
         album: String,
@@ -800,6 +983,7 @@ enum Job {
         offset: String,
         sort: &'static str,
         nested: bool,
+        show_hidden: bool,
     },
     RefreshAll {
         tab_id: u64,
@@ -808,6 +992,7 @@ enum Job {
         pages: u32,
         sort: &'static str,
         nested: bool,
+        show_hidden: bool,
         reason: RefreshReason,
     },
 }
@@ -823,10 +1008,16 @@ struct VideoJob {
 }
 
 fn open_media_with_system(path: &std::path::Path) -> Result<(), String> {
+    open_media_with_system_verb(path, "open")
+}
+
+fn open_media_with_system_verb(path: &std::path::Path, verb: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::Shell::{SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, ShellExecuteExW};
+        use windows_sys::Win32::UI::Shell::{
+            SEE_MASK_NOZONECHECKS, SHELLEXECUTEINFOW, ShellExecuteExW,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
         let path_wide: Vec<u16> = path
@@ -834,10 +1025,7 @@ fn open_media_with_system(path: &std::path::Path) -> Result<(), String> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let verb_wide: Vec<u16> = "open"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let verb_wide: Vec<u16> = verb.encode_utf16().chain(std::iter::once(0)).collect();
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.fMask = SEE_MASK_NOZONECHECKS;
@@ -847,6 +1035,40 @@ fn open_media_with_system(path: &std::path::Path) -> Result<(), String> {
         let ok = unsafe { ShellExecuteExW(&mut info) };
         if ok == 0 {
             Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, verb);
+        Err("system open is not available here".to_string())
+    }
+}
+
+fn open_media_with_system_dialog(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{
+            OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, SHOpenWithDialog,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let path_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let info = OPENASINFO {
+            pcszFile: path_wide.as_ptr(),
+            pcszClass: std::ptr::null(),
+            oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+        };
+        let parent = unsafe { GetForegroundWindow() };
+        let hr = unsafe { SHOpenWithDialog(parent, &info) };
+        if hr < 0 {
+            Err(format!("SHOpenWithDialog failed: 0x{:08X}", hr as u32))
         } else {
             Ok(())
         }
@@ -1711,9 +1933,7 @@ fn parse_backdrop(value: &str) -> WindowBackdrop {
 }
 
 fn initial_backdrop() -> WindowBackdrop {
-    parse_backdrop(
-        &std::env::var("WEPICS_BACKDROP").unwrap_or_else(|_| "mica".to_string()),
-    )
+    parse_backdrop(&std::env::var("WEPICS_BACKDROP").unwrap_or_else(|_| "mica".to_string()))
 }
 
 fn backdrop_name(backdrop: WindowBackdrop) -> &'static str {
@@ -1799,6 +2019,12 @@ struct AppState {
     sort_open: bool,
     settings_open: bool,
     show_debug: bool,
+    show_hidden: bool,
+    media_menu: Option<MediaContextMenu>,
+    media_tag_edit: TextEdit,
+    media_tag_focused: bool,
+    media_menu_counter: u64,
+    hovered_media_date: Option<String>,
     titlebar_scrolled: bool,
     titlebar_hidden: bool,
     session_dirty: bool,
@@ -1825,6 +2051,7 @@ struct AppState {
     video_failed: HashSet<String>,
     video_monitor: HashMap<String, VideoMonitor>,
     thumb_stats: HashMap<String, ThumbStat>,
+    thumb_tone: HashMap<String, ThumbCorners>,
     ready_count: usize,
     last_report: f64,
     last_video_tick: f64,
@@ -1869,6 +2096,7 @@ impl AppState {
             .map(parse_backdrop)
             .unwrap_or_else(initial_backdrop);
         let show_debug = shared.show_debug();
+        let show_hidden = shared.show_hidden();
         let pending_scroll_restore = (active.scroll_x > 0.5 || active.scroll_y > 0.5)
             .then_some((active.scroll_x, active.scroll_y));
         let mut card_size_edit = TextEdit::new(format!("{:.0}", active.target_size));
@@ -1945,6 +2173,12 @@ impl AppState {
             sort_open: false,
             settings_open: false,
             show_debug,
+            show_hidden,
+            media_menu: None,
+            media_tag_edit: TextEdit::new(""),
+            media_tag_focused: false,
+            media_menu_counter: 0,
+            hovered_media_date: None,
             titlebar_scrolled: false,
             titlebar_hidden: false,
             session_dirty: false,
@@ -1969,6 +2203,7 @@ impl AppState {
             video_failed: HashSet::new(),
             video_monitor: HashMap::new(),
             thumb_stats: HashMap::new(),
+            thumb_tone: HashMap::new(),
             ready_count: 0,
             last_report: -100.0,
             last_video_tick: -100.0,
@@ -1992,6 +2227,7 @@ impl AppState {
                 page,
                 sort: SORT_OPTIONS[self.sort_idx].1,
                 nested: self.nested,
+                show_hidden: self.show_hidden,
             });
         }
     }
@@ -2007,8 +2243,8 @@ impl AppState {
         let initial_load = self.items.is_empty() && requested_page == 1;
         // Page 1 can arrive after an earlier empty response already advanced
         // `next_page`; accept it whenever the list is still empty.
-        let accept = (requested_page == 1 && self.items.is_empty())
-            || requested_page == self.next_page;
+        let accept =
+            (requested_page == 1 && self.items.is_empty()) || requested_page == self.next_page;
         let checked_at = page.checked_at.clone();
         if accept {
             let mut seen: HashSet<String> = self
@@ -2069,6 +2305,7 @@ impl AppState {
                 pages,
                 sort: SORT_OPTIONS[self.sort_idx].1,
                 nested: self.nested,
+                show_hidden: self.show_hidden,
                 reason,
             });
             tx.instant();
@@ -2085,10 +2322,7 @@ impl AppState {
         refreshed: RefreshedMedia,
         tx: &mut Tx,
     ) {
-        if self.album != album
-            || SORT_OPTIONS[self.sort_idx].1 != sort
-            || self.nested != nested
-        {
+        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort || self.nested != nested {
             return;
         }
         self.refresh_in_flight = false;
@@ -2120,17 +2354,8 @@ impl AppState {
         tx.instant();
     }
 
-    fn fail_refresh(
-        &mut self,
-        album: &str,
-        sort: &str,
-        nested: bool,
-        _reason: RefreshReason,
-    ) {
-        if self.album != album
-            || SORT_OPTIONS[self.sort_idx].1 != sort
-            || self.nested != nested
-        {
+    fn fail_refresh(&mut self, album: &str, sort: &str, nested: bool, _reason: RefreshReason) {
+        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort || self.nested != nested {
             return;
         }
         self.refresh_in_flight = false;
@@ -2159,6 +2384,7 @@ impl AppState {
                 offset,
                 sort: SORT_OPTIONS[self.sort_idx].1,
                 nested: self.nested,
+                show_hidden: self.show_hidden,
             });
         }
     }
@@ -2173,10 +2399,7 @@ impl AppState {
         deleted_count: i64,
         tx: &mut Tx,
     ) {
-        if self.album != album
-            || SORT_OPTIONS[self.sort_idx].1 != sort
-            || self.nested != nested
-        {
+        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort || self.nested != nested {
             return;
         }
         self.changes_check_in_flight = false;
@@ -2184,8 +2407,8 @@ impl AppState {
         if current {
             let new_count = new_count.max(0);
             let deleted_count = deleted_count.max(0);
-            let changed = self.pending_new_count != new_count
-                || self.pending_deleted_count != deleted_count;
+            let changed =
+                self.pending_new_count != new_count || self.pending_deleted_count != deleted_count;
             self.pending_new_count = new_count;
             self.pending_deleted_count = deleted_count;
             self.auto_refresh_pending = new_count > 0 || deleted_count > 0;
@@ -2203,10 +2426,7 @@ impl AppState {
     }
 
     fn fail_changes_check(&mut self, album: &str, sort: &str, nested: bool, tx: &mut Tx) {
-        if self.album != album
-            || SORT_OPTIONS[self.sort_idx].1 != sort
-            || self.nested != nested
-        {
+        if self.album != album || SORT_OPTIONS[self.sort_idx].1 != sort || self.nested != nested {
             return;
         }
         self.changes_check_in_flight = false;
@@ -2224,11 +2444,7 @@ impl AppState {
             self.auto_refresh_pending = false;
             return;
         }
-        if self.is_scrolled()
-            || self.refresh_in_flight
-            || !self.started
-            || !self.media_loaded
-        {
+        if self.is_scrolled() || self.refresh_in_flight || !self.started || !self.media_loaded {
             return;
         }
         if self
@@ -2453,6 +2669,7 @@ impl AppState {
         self.video_queue.clear();
         self.video_ready.clear();
         self.thumb_stats.clear();
+        self.thumb_tone.clear();
         self.ready_count = 0;
         self.layout = Layout::empty();
         self.layout_width = 0.0;
@@ -2467,6 +2684,8 @@ impl AppState {
         self.titlebar_scrolled = false;
         self.titlebar_hidden = false;
         self.sort_open = false;
+        self.media_menu = None;
+        self.hovered_media_date = None;
         self.pending_scroll_restore = None;
         tx.set_title(self.window_title());
         tx.scroll_to("scroll", 0.0, 0.0);
@@ -2593,7 +2812,8 @@ impl AppState {
         let value = format!("{:.0}", self.target_size);
         if self.card_size_edit.text != value {
             self.card_size_edit.text = value;
-            self.card_size_edit.set_caret(self.card_size_edit.text.len());
+            self.card_size_edit
+                .set_caret(self.card_size_edit.text.len());
         }
     }
 
@@ -2648,7 +2868,8 @@ impl AppState {
         }
         let text = format!("{:.0}", self.target_size);
         self.card_size_edit.text = text;
-        self.card_size_edit.set_caret(self.card_size_edit.text.len());
+        self.card_size_edit
+            .set_caret(self.card_size_edit.text.len());
     }
 
     fn switch_sort(&mut self, idx: usize, tx: &mut Tx) {
@@ -2874,6 +3095,7 @@ impl AppState {
         self.video_queue.clear();
         self.video_ready.clear();
         self.thumb_stats.clear();
+        self.thumb_tone.clear();
         self.ready_count = 0;
         self.layout = Layout::empty();
         self.layout_width = 0.0;
@@ -2956,6 +3178,9 @@ impl AppState {
         self.sort_open = false;
         self.settings_open = false;
         self.show_debug = self.shared.show_debug();
+        self.show_hidden = self.shared.show_hidden();
+        self.media_menu = None;
+        self.hovered_media_date = None;
         if let Some(tx) = tx {
             tx.set_title(self.window_title());
             if self.pending_scroll_restore.is_none() {
@@ -2995,7 +3220,6 @@ impl AppState {
             Some(self.tabs[index].to_session())
         }
     }
-
 
     fn close_tab(&mut self, index: usize, tx: &mut Tx) {
         if index >= self.tabs.len() {
@@ -3084,12 +3308,7 @@ impl AppState {
         tx.instant();
     }
 
-    fn detach_tab_to_new_window(
-        &mut self,
-        tab_id: u64,
-        screen: Option<(i32, i32)>,
-        tx: &mut Tx,
-    ) {
+    fn detach_tab_to_new_window(&mut self, tab_id: u64, screen: Option<(i32, i32)>, tx: &mut Tx) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
@@ -3151,6 +3370,624 @@ impl AppState {
     fn toggle_debug(&mut self) {
         self.show_debug = !self.show_debug;
         self.shared.set_show_debug(self.show_debug);
+    }
+
+    fn toggle_show_hidden(&mut self, tx: &mut Tx) {
+        self.show_hidden = !self.show_hidden;
+        self.shared.set_show_hidden(self.show_hidden);
+        self.status = if self.show_hidden {
+            "Hidden media: shown".to_string()
+        } else {
+            "Hidden media: hidden".to_string()
+        };
+        tracing::info!(
+            target: "core",
+            show_hidden = self.show_hidden,
+            "hidden media visibility toggled"
+        );
+        self.reset_media(tx);
+    }
+
+    fn close_media_menu(&mut self, tx: &mut Tx) {
+        if self.media_menu.take().is_some() {
+            tx.instant();
+        }
+    }
+
+    fn media_menu_activate_action(&mut self, action: MediaMenuAction, tx: &mut Tx) {
+        match action {
+            MediaMenuAction::OpenWith => self.open_media_with(tx),
+            MediaMenuAction::ToggleHidden => {
+                let hidden = !self
+                    .media_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.item.hidden);
+                self.set_media_hidden(hidden, tx);
+            }
+            MediaMenuAction::RatingToggle => {
+                if let Some(menu) = self.media_menu.as_mut() {
+                    menu.rating_open = !menu.rating_open;
+                }
+                tx.instant();
+            }
+            MediaMenuAction::RatingNone => self.set_media_rating(None, tx),
+            MediaMenuAction::Rating { level, .. } => self.set_media_rating(Some(level), tx),
+            MediaMenuAction::CopyFile => self.copy_media_file(tx),
+            MediaMenuAction::CopyPath => self.copy_media_path(tx),
+        }
+    }
+
+    fn media_menu_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+            return false;
+        }
+        if matches!(ev.key, Key::Text(_) | Key::Backspace | Key::Delete) {
+            if let Some(menu) = self.media_menu.as_mut()
+                && menu.nav != MediaMenuNav::Input
+            {
+                menu.nav = MediaMenuNav::Input;
+                tx.instant();
+            }
+            return false;
+        }
+        let Some(menu) = self.media_menu.as_ref() else {
+            return false;
+        };
+        let query_text = self.media_tag_edit.text.clone();
+        if !query_text.trim().is_empty() {
+            let (suggestions, create_new) = media_menu_dropdown(menu, &query_text);
+            let mut items = suggestions;
+            if let Some(create) = create_new {
+                items.push(create);
+            }
+            if items.is_empty() {
+                return false;
+            }
+            let nav = match menu.nav {
+                MediaMenuNav::Dropdown(index) if index < items.len() => {
+                    MediaMenuNav::Dropdown(index)
+                }
+                _ => MediaMenuNav::Input,
+            };
+            let mut next_nav: Option<MediaMenuNav> = None;
+            let mut choose: Option<String> = None;
+            let mut consume = false;
+            match &ev.key {
+                Key::Down => {
+                    consume = true;
+                    next_nav = Some(match nav {
+                        MediaMenuNav::Dropdown(index) => {
+                            MediaMenuNav::Dropdown((index + 1).min(items.len() - 1))
+                        }
+                        _ => MediaMenuNav::Dropdown(0),
+                    });
+                }
+                Key::Up => {
+                    if let MediaMenuNav::Dropdown(index) = nav {
+                        next_nav = Some(if index > 0 {
+                            MediaMenuNav::Dropdown(index - 1)
+                        } else {
+                            MediaMenuNav::Input
+                        });
+                        consume = true;
+                    }
+                }
+                Key::Enter => {
+                    if let MediaMenuNav::Dropdown(index) = nav
+                        && let Some(name) = items.get(index)
+                    {
+                        choose = Some(name.clone());
+                        consume = true;
+                    }
+                }
+                Key::Escape => {
+                    if matches!(nav, MediaMenuNav::Dropdown(_)) {
+                        next_nav = Some(MediaMenuNav::Input);
+                        consume = true;
+                    }
+                }
+                _ => {}
+            }
+            if let Some(menu) = self.media_menu.as_mut()
+                && let Some(next) = next_nav
+                && menu.nav != next
+            {
+                menu.nav = next;
+                tx.instant();
+            }
+            if let Some(name) = choose {
+                self.choose_media_tag(&name, tx);
+                return true;
+            }
+            return consume;
+        }
+        let recent = self.shared.recent_tags();
+        let capsules = media_menu_capsules(menu, &recent);
+        let actions = media_menu_actions(menu);
+        let rows = media_tag_rows(&capsules, 316.0);
+        let nav = match menu.nav {
+            MediaMenuNav::Tag(index) if index < capsules.len() => MediaMenuNav::Tag(index),
+            MediaMenuNav::Action(index) if index < actions.len() => MediaMenuNav::Action(index),
+            MediaMenuNav::Input => MediaMenuNav::Input,
+            _ => MediaMenuNav::Input,
+        };
+        let mut next_nav: Option<MediaMenuNav> = None;
+        let mut set_rating_open: Option<bool> = None;
+        let mut activate_tag: Option<String> = None;
+        let mut activate_action: Option<MediaMenuAction> = None;
+        let mut consume = false;
+
+        match &ev.key {
+            Key::Down => {
+                consume = true;
+                let target = match nav {
+                    MediaMenuNav::Input => {
+                        if !capsules.is_empty() {
+                            MediaMenuNav::Tag(0)
+                        } else if !actions.is_empty() {
+                            MediaMenuNav::Action(0)
+                        } else {
+                            MediaMenuNav::Input
+                        }
+                    }
+                    MediaMenuNav::Tag(index) => match media_tag_row_target(&rows, index, 1) {
+                        Some(next) => MediaMenuNav::Tag(next),
+                        None if !actions.is_empty() => MediaMenuNav::Action(0),
+                        None => MediaMenuNav::Input,
+                    },
+                    MediaMenuNav::Action(index) => {
+                        if index + 1 < actions.len() {
+                            MediaMenuNav::Action(index + 1)
+                        } else {
+                            MediaMenuNav::Input
+                        }
+                    }
+                    MediaMenuNav::Dropdown(_) => MediaMenuNav::Input,
+                };
+                next_nav = Some(target);
+            }
+            Key::Up => {
+                consume = true;
+                let target = match nav {
+                    MediaMenuNav::Input => {
+                        if !actions.is_empty() {
+                            MediaMenuNav::Action(actions.len() - 1)
+                        } else if !capsules.is_empty() {
+                            MediaMenuNav::Tag(capsules.len() - 1)
+                        } else {
+                            MediaMenuNav::Input
+                        }
+                    }
+                    MediaMenuNav::Tag(index) => match media_tag_row_target(&rows, index, -1) {
+                        Some(previous) => MediaMenuNav::Tag(previous),
+                        None => MediaMenuNav::Input,
+                    },
+                    MediaMenuNav::Action(index) => {
+                        if index > 0 {
+                            MediaMenuNav::Action(index - 1)
+                        } else if !capsules.is_empty() {
+                            MediaMenuNav::Tag(capsules.len() - 1)
+                        } else {
+                            MediaMenuNav::Input
+                        }
+                    }
+                    MediaMenuNav::Dropdown(_) => MediaMenuNav::Input,
+                };
+                next_nav = Some(target);
+            }
+            Key::Left => match nav {
+                MediaMenuNav::Tag(index) => {
+                    if !capsules.is_empty() {
+                        let previous = (index + capsules.len() - 1) % capsules.len();
+                        next_nav = Some(MediaMenuNav::Tag(previous));
+                    } else {
+                        next_nav = Some(MediaMenuNav::Input);
+                    }
+                    consume = true;
+                }
+                MediaMenuNav::Action(index) => {
+                    if let Some(action) = actions.get(index).copied() {
+                        match action {
+                            MediaMenuAction::RatingToggle if menu.rating_open => {
+                                set_rating_open = Some(false);
+                                consume = true;
+                            }
+                            MediaMenuAction::RatingNone | MediaMenuAction::Rating { .. } => {
+                                set_rating_open = Some(false);
+                                if let Some(parent) = actions
+                                    .iter()
+                                    .position(|item| *item == MediaMenuAction::RatingToggle)
+                                {
+                                    next_nav = Some(MediaMenuNav::Action(parent));
+                                }
+                                consume = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                MediaMenuNav::Input | MediaMenuNav::Dropdown(_) => {}
+            },
+            Key::Right => match nav {
+                MediaMenuNav::Tag(index) => {
+                    if !capsules.is_empty() {
+                        let next = (index + 1) % capsules.len();
+                        next_nav = Some(MediaMenuNav::Tag(next));
+                    } else {
+                        next_nav = Some(MediaMenuNav::Input);
+                    }
+                    consume = true;
+                }
+                MediaMenuNav::Action(index) => {
+                    if matches!(actions.get(index), Some(MediaMenuAction::RatingToggle))
+                        && !menu.rating_open
+                    {
+                        set_rating_open = Some(true);
+                        consume = true;
+                    }
+                }
+                MediaMenuNav::Input | MediaMenuNav::Dropdown(_) => {}
+            },
+            Key::Enter => match nav {
+                MediaMenuNav::Input | MediaMenuNav::Dropdown(_) => {}
+                MediaMenuNav::Tag(index) => {
+                    if let Some((name, _)) = capsules.get(index) {
+                        activate_tag = Some(name.clone());
+                        consume = true;
+                    }
+                }
+                MediaMenuNav::Action(index) => {
+                    if let Some(action) = actions.get(index).copied() {
+                        activate_action = Some(action);
+                        consume = true;
+                    }
+                }
+            },
+            Key::Escape => {
+                if nav != MediaMenuNav::Input {
+                    next_nav = Some(MediaMenuNav::Input);
+                    consume = true;
+                }
+            }
+            _ => {}
+        }
+
+        let mut changed = false;
+        if let Some(menu) = self.media_menu.as_mut() {
+            if let Some(open) = set_rating_open
+                && menu.rating_open != open
+            {
+                menu.rating_open = open;
+                changed = true;
+            }
+            if let Some(next) = next_nav
+                && menu.nav != next
+            {
+                menu.nav = next;
+                changed = true;
+            }
+        }
+        if changed {
+            tx.instant();
+        }
+        if let Some(name) = activate_tag {
+            self.toggle_media_tag(&name, tx);
+            return true;
+        }
+        if let Some(action) = activate_action {
+            self.media_menu_activate_action(action, tx);
+            return true;
+        }
+        consume
+    }
+
+    fn open_media_menu(&mut self, idx: usize, anchor: MenuAnchor, tx: &mut Tx) {
+        let Some(item) = self.items.get(idx).cloned() else {
+            return;
+        };
+        let sign_album = self.sign_album(&item);
+        let item_key = item.key(&self.album);
+        self.media_menu_counter = self.media_menu_counter.wrapping_add(1).max(1);
+        let id = self.media_menu_counter;
+        let tab_id = self.active_tab_id;
+        let epoch = self.media_epoch;
+        let media_hash = item.hash.clone();
+        self.media_tag_edit = TextEdit::new("");
+        self.media_tag_focused = false;
+        self.media_menu = Some(MediaContextMenu {
+            tab_id,
+            epoch,
+            id,
+            seq: 0,
+            item_key,
+            sign_album: sign_album.clone(),
+            item,
+            anchor,
+            loading: true,
+            error: None,
+            attached: Vec::new(),
+            tags: Vec::new(),
+            ratings: Vec::new(),
+            rating_open: false,
+            nav: MediaMenuNav::Input,
+        });
+        self.sort_open = false;
+        self.settings_open = false;
+        self.breadcrumb_menu = None;
+        if let Some(tx_jobs) = &self.job_tx {
+            let _ = tx_jobs.send(Job::MediaMenu {
+                tab_id,
+                epoch,
+                menu_id: id,
+                seq: 0,
+                sign_album,
+                media_hash,
+            });
+        }
+        tx.focus_when_shown("media-tag-input", false);
+        tx.instant();
+    }
+
+    fn apply_media_menu_result(
+        &mut self,
+        menu_id: u64,
+        seq: u64,
+        result: Result<MediaMenuInfo, String>,
+        attached_tag: Option<String>,
+        tx: &mut Tx,
+    ) {
+        let Some(menu) = self.media_menu.as_mut() else {
+            return;
+        };
+        if menu.id != menu_id || menu.seq != seq {
+            return;
+        }
+        menu.loading = false;
+        match result {
+            Ok(info) => {
+                menu.attached = info.attached;
+                menu.item.tags = menu.attached.clone();
+                let attached_names = menu.attached.clone();
+                let item_key = menu.item_key.clone();
+                for item in &mut self.items {
+                    if item.key(&self.album) == item_key {
+                        item.tags = menu.attached.clone();
+                        break;
+                    }
+                }
+                menu.tags = info.tags;
+                menu.ratings = info.ratings;
+                menu.error = None;
+                if let Some(tag) = attached_tag
+                    && attached_names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&tag))
+                {
+                    self.shared.push_recent_tag(&tag);
+                }
+                self.layout_items = usize::MAX;
+            }
+            Err(err) => {
+                menu.error = Some(err);
+            }
+        }
+        tx.instant();
+    }
+
+    fn toggle_media_tag(&mut self, name: &str, tx: &mut Tx) {
+        let name = name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return;
+        }
+        let Some(menu) = self.media_menu.as_mut() else {
+            return;
+        };
+        let attached = menu
+            .attached
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case(&name));
+        let desired = !attached;
+        menu.seq = menu.seq.wrapping_add(1);
+        let seq = menu.seq;
+        menu.error = None;
+        let job = Job::MediaTagSet {
+            tab_id: menu.tab_id,
+            epoch: menu.epoch,
+            menu_id: menu.id,
+            seq,
+            sign_album: menu.sign_album.clone(),
+            media_hash: menu.item.hash.clone(),
+            tag: name,
+            attached: desired,
+        };
+        if let Some(tx_jobs) = &self.job_tx {
+            let _ = tx_jobs.send(job);
+        }
+        tx.instant();
+    }
+
+    fn choose_media_tag(&mut self, name: &str, tx: &mut Tx) {
+        self.media_tag_edit.text.clear();
+        self.media_tag_edit.set_caret(0);
+        self.media_tag_focused = false;
+        tx.blur();
+        self.toggle_media_tag(name, tx);
+    }
+
+    fn submit_media_tag_input(&mut self, tx: &mut Tx) {
+        let name = self.media_tag_edit.text.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return;
+        }
+        self.choose_media_tag(&name, tx);
+    }
+
+    fn send_media_update(
+        &mut self,
+        hidden: Option<bool>,
+        rating_level: Option<Option<i64>>,
+        tx: &mut Tx,
+    ) {
+        let Some(menu) = self.media_menu.as_mut() else {
+            return;
+        };
+        menu.error = None;
+        let job = Job::MediaUpdate {
+            tab_id: menu.tab_id,
+            epoch: menu.epoch,
+            sign_album: menu.sign_album.clone(),
+            media_hash: menu.item.hash.clone(),
+            item_key: menu.item_key.clone(),
+            hidden,
+            rating_level,
+        };
+        if let Some(tx_jobs) = &self.job_tx {
+            let _ = tx_jobs.send(job);
+        }
+        tx.instant();
+    }
+
+    fn apply_media_update(
+        &mut self,
+        tab_id: u64,
+        epoch: u64,
+        item_key: String,
+        result: Result<MediaItem, String>,
+        tx: &mut Tx,
+    ) {
+        if self.active_tab_id != tab_id || self.media_epoch != epoch {
+            return;
+        }
+        match result {
+            Ok(updated) => {
+                let mut found = false;
+                for item in &mut self.items {
+                    if item.key(&self.album) == item_key {
+                        item.hidden = updated.hidden;
+                        item.rating_level = updated.rating_level;
+                        item.sign = updated.sign.clone();
+                        item.exp = updated.exp;
+                        found = true;
+                        break;
+                    }
+                }
+                if let Some(menu) = self.media_menu.as_mut()
+                    && menu.item_key == item_key
+                {
+                    menu.item.hidden = updated.hidden;
+                    menu.item.rating_level = updated.rating_level;
+                    menu.item.sign = updated.sign.clone();
+                    menu.item.exp = updated.exp;
+                }
+                let should_remove = updated.hidden && !self.show_hidden;
+                if found && should_remove {
+                    if let Some(pos) = self
+                        .items
+                        .iter()
+                        .position(|item| item.key(&self.album) == item_key)
+                    {
+                        self.items.remove(pos);
+                        self.total = (self.total - 1).max(0);
+                    }
+                }
+                self.layout_items = usize::MAX;
+                self.media_menu = None;
+                if should_remove {
+                    self.request_refresh_all(tx, RefreshReason::IndexChanged);
+                }
+                tx.instant();
+            }
+            Err(err) => {
+                let current_menu = self
+                    .media_menu
+                    .as_mut()
+                    .filter(|menu| menu.item_key == item_key);
+                if let Some(menu) = current_menu {
+                    menu.error = Some(err);
+                } else {
+                    tracing::warn!(
+                        target: "core",
+                        item = %item_key,
+                        error = %err,
+                        "media update failed"
+                    );
+                    self.status = format!("Media update failed: {err}");
+                }
+                tx.instant();
+            }
+        }
+    }
+
+    fn open_media_with(&mut self, tx: &mut Tx) {
+        let Some(menu) = self.media_menu.take() else {
+            return;
+        };
+        let path_hint = if self.http.backend.is_local() {
+            self.media_local_path_hint(&menu.item)
+        } else {
+            None
+        };
+        if let Some(tx_jobs) = &self.job_tx {
+            let _ = tx_jobs.send(Job::OpenMediaWith {
+                sign_album: menu.sign_album,
+                media_hash: menu.item.hash,
+                path_hint,
+            });
+        }
+        tx.instant();
+    }
+
+    fn copy_media_file(&mut self, tx: &mut Tx) {
+        let Some(menu) = self.media_menu.take() else {
+            return;
+        };
+        let path_hint = self.media_local_path_hint(&menu.item);
+        if menu.item.size > MAX_CLIPBOARD_FILE_BYTES {
+            self.status = "File is larger than 50 MiB".to_string();
+            tx.instant();
+            return;
+        }
+        if !self.http.backend.is_local() && path_hint.is_none() {
+            self.status = "File path is unavailable".to_string();
+            tx.instant();
+            return;
+        }
+        if let Some(tx_jobs) = &self.job_tx {
+            let _ = tx_jobs.send(Job::CopyMediaFile {
+                sign_album: menu.sign_album,
+                media_hash: menu.item.hash,
+                path_hint,
+            });
+        }
+        tx.instant();
+    }
+
+    fn copy_media_path(&mut self, tx: &mut Tx) {
+        let Some(menu) = self.media_menu.take() else {
+            return;
+        };
+        let path_hint = self.media_local_path_hint(&menu.item);
+        if !self.http.backend.is_local() && path_hint.is_none() {
+            self.status = "File path is unavailable".to_string();
+            tx.instant();
+            return;
+        }
+        if let Some(tx_jobs) = &self.job_tx {
+            let _ = tx_jobs.send(Job::CopyMediaPath {
+                sign_album: menu.sign_album,
+                media_hash: menu.item.hash,
+                path_hint,
+            });
+        }
+        tx.instant();
+    }
+
+    fn set_media_hidden(&mut self, hidden: bool, tx: &mut Tx) {
+        self.send_media_update(Some(hidden), None, tx);
+    }
+
+    fn set_media_rating(&mut self, rating_level: Option<i64>, tx: &mut Tx) {
+        self.send_media_update(None, Some(rating_level), tx);
     }
 
     fn media_local_path_hint(&self, item: &MediaItem) -> Option<PathBuf> {
@@ -3519,6 +4356,7 @@ impl AppState {
             self.requested.remove(&key);
             self.failed_images.remove(&key);
             self.thumb_stats.remove(&key);
+            self.thumb_tone.remove(&key);
         }
         let ready = self.images.values().filter(|img| img.is_ready()).count();
         self.ready_count = ready;
@@ -3782,6 +4620,7 @@ fn spawn_workers(
                         page,
                         sort,
                         nested,
+                        show_hidden,
                     } => {
                         let fetched = load_media_page(
                             &backend,
@@ -3791,6 +4630,7 @@ fn spawn_workers(
                             PAGE_LIMIT.to_string().as_str(),
                             sort,
                             nested,
+                            show_hidden,
                             None,
                             None,
                         );
@@ -3819,6 +4659,7 @@ fn spawn_workers(
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
                                     if s.active_tab_id != tab_id
                                         || s.nested != nested
+                                        || s.show_hidden != show_hidden
                                         || s.media_epoch != epoch
                                     {
                                         return;
@@ -3849,6 +4690,7 @@ fn spawn_workers(
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
                                     if s.active_tab_id != tab_id
                                         || s.nested != nested
+                                        || s.show_hidden != show_hidden
                                         || s.media_epoch != epoch
                                     {
                                         return;
@@ -3858,6 +4700,188 @@ fn spawn_workers(
                                 });
                             }
                         }
+                    }
+                    Job::OpenMediaWith {
+                        sign_album,
+                        media_hash,
+                        path_hint,
+                    } => {
+                        if let Some(path) =
+                            resolve_local_media_path(&backend, path_hint, &sign_album, &media_hash)
+                        {
+                            #[cfg(target_os = "windows")]
+                            {
+                                if let Err(err) = open_media_with_system_dialog(&path) {
+                                    tracing::warn!(
+                                        target: "core",
+                                        path = %path.display(),
+                                        error = %err,
+                                        "open media with failed"
+                                    );
+                                    handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                                        s.status = format!("Open with failed: {err}");
+                                        tx.instant();
+                                    });
+                                }
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                let _ = &path;
+                            }
+                        } else {
+                            tracing::warn!(
+                                target: "core",
+                                album = %sign_album,
+                                media = %media_hash,
+                                "cannot resolve media path for open with"
+                            );
+                        }
+                    }
+                    Job::CopyMediaFile {
+                        sign_album,
+                        media_hash,
+                        path_hint,
+                    } => {
+                        let Some(path) =
+                            resolve_local_media_path(&backend, path_hint, &sign_album, &media_hash)
+                        else {
+                            tracing::warn!(
+                                target: "core",
+                                album = %sign_album,
+                                media = %media_hash,
+                                "cannot resolve media path for clipboard"
+                            );
+                            continue;
+                        };
+                        let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                        if size > MAX_CLIPBOARD_FILE_BYTES as u64 {
+                            tracing::warn!(
+                                target: "core",
+                                path = %path.display(),
+                                size,
+                                "media file is larger than 50 MiB"
+                            );
+                            handle.update(|s: &mut AppState, tx: &mut Tx| {
+                                s.status = "File is larger than 50 MiB".to_string();
+                                tx.instant();
+                            });
+                            continue;
+                        }
+                        handle.update(move |_s: &mut AppState, tx: &mut Tx| {
+                            tx.copy_rich(ClipboardContent::default().with_files([path]));
+                            tx.instant();
+                        });
+                    }
+                    Job::CopyMediaPath {
+                        sign_album,
+                        media_hash,
+                        path_hint,
+                    } => {
+                        let Some(path) =
+                            resolve_local_media_path(&backend, path_hint, &sign_album, &media_hash)
+                        else {
+                            tracing::warn!(
+                                target: "core",
+                                album = %sign_album,
+                                media = %media_hash,
+                                "cannot resolve media path to copy"
+                            );
+                            continue;
+                        };
+                        handle.update(move |_s: &mut AppState, tx: &mut Tx| {
+                            tx.copy(path.to_string_lossy().into_owned());
+                            tx.instant();
+                        });
+                    }
+                    Job::MediaMenu {
+                        tab_id,
+                        epoch,
+                        menu_id,
+                        seq,
+                        sign_album,
+                        media_hash,
+                    } => {
+                        let result =
+                            fetch_media_menu(&backend, agent.as_ref(), &sign_album, &media_hash);
+                        if let Err(err) = &result {
+                            tracing::warn!(
+                                target: "core",
+                                album = %sign_album,
+                                media = %media_hash,
+                                error = %err,
+                                "media menu load failed"
+                            );
+                        }
+                        handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                            if s.active_tab_id == tab_id && s.media_epoch == epoch {
+                                s.apply_media_menu_result(menu_id, seq, result, None, tx);
+                            }
+                        });
+                    }
+                    Job::MediaTagSet {
+                        tab_id,
+                        epoch,
+                        menu_id,
+                        seq,
+                        sign_album,
+                        media_hash,
+                        tag,
+                        attached,
+                    } => {
+                        let recent_tag = attached.then(|| tag.clone());
+                        let result = fetch_media_tag_set(
+                            &backend,
+                            agent.as_ref(),
+                            &sign_album,
+                            &media_hash,
+                            &tag,
+                            attached,
+                        );
+                        if let Err(err) = &result {
+                            tracing::warn!(
+                                target: "core",
+                                album = %sign_album,
+                                media = %media_hash,
+                                tag = %tag,
+                                error = %err,
+                                "media tag update failed"
+                            );
+                        }
+                        handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                            if s.active_tab_id == tab_id && s.media_epoch == epoch {
+                                s.apply_media_menu_result(menu_id, seq, result, recent_tag, tx);
+                            }
+                        });
+                    }
+                    Job::MediaUpdate {
+                        tab_id,
+                        epoch,
+                        sign_album,
+                        media_hash,
+                        item_key,
+                        hidden,
+                        rating_level,
+                    } => {
+                        let result = fetch_media_update(
+                            &backend,
+                            agent.as_ref(),
+                            &sign_album,
+                            &media_hash,
+                            hidden,
+                            rating_level,
+                        );
+                        if let Err(err) = &result {
+                            tracing::warn!(
+                                target: "core",
+                                album = %sign_album,
+                                media = %media_hash,
+                                error = %err,
+                                "media update failed"
+                            );
+                        }
+                        handle.update(move |s: &mut AppState, tx: &mut Tx| {
+                            s.apply_media_update(tab_id, epoch, item_key, result, tx);
+                        });
                     }
                     Job::OpenMedia {
                         sign_album,
@@ -3989,6 +5013,7 @@ fn spawn_workers(
                                     if let Some(cache) = &s.cache {
                                         let data: Arc<[u8]> = bytes.into();
                                         let image = cache.load(data);
+                                        s.thumb_tone.remove(&key);
                                         s.images.insert(key, image);
                                         tx.instant();
                                     }
@@ -4083,6 +5108,7 @@ fn spawn_workers(
                         offset,
                         sort,
                         nested,
+                        show_hidden,
                     } => {
                         let limit = "1".to_string();
                         let fetched = load_media_page(
@@ -4093,6 +5119,7 @@ fn spawn_workers(
                             &limit,
                             sort,
                             nested,
+                            show_hidden,
                             None,
                             Some(offset.as_str()),
                         );
@@ -4101,7 +5128,10 @@ fn spawn_workers(
                                 let new_count = page.new_count;
                                 let deleted_count = page.deleted_count;
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
+                                    if s.active_tab_id != tab_id
+                                        || s.media_epoch != epoch
+                                        || s.show_hidden != show_hidden
+                                    {
                                         return;
                                     }
                                     s.apply_media_changes(
@@ -4123,7 +5153,10 @@ fn spawn_workers(
                                     "media changes check failed"
                                 );
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
+                                    if s.active_tab_id != tab_id
+                                        || s.media_epoch != epoch
+                                        || s.show_hidden != show_hidden
+                                    {
                                         return;
                                     }
                                     s.fail_changes_check(&album, sort, nested, tx);
@@ -4138,6 +5171,7 @@ fn spawn_workers(
                         pages,
                         sort,
                         nested,
+                        show_hidden,
                         reason,
                     } => {
                         let mut items = Vec::new();
@@ -4154,6 +5188,7 @@ fn spawn_workers(
                                 &limit,
                                 sort,
                                 nested,
+                                show_hidden,
                                 None,
                                 None,
                             ) {
@@ -4180,7 +5215,10 @@ fn spawn_workers(
                                     "media refresh failed"
                                 );
                                 handle.update(move |s: &mut AppState, _tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
+                                    if s.active_tab_id != tab_id
+                                        || s.media_epoch != epoch
+                                        || s.show_hidden != show_hidden
+                                    {
                                         return;
                                     }
                                     s.fail_refresh(&album, sort, nested, reason);
@@ -4193,7 +5231,10 @@ fn spawn_workers(
                                     checked_at,
                                 };
                                 handle.update(move |s: &mut AppState, tx: &mut Tx| {
-                                    if s.active_tab_id != tab_id || s.media_epoch != epoch {
+                                    if s.active_tab_id != tab_id
+                                        || s.media_epoch != epoch
+                                        || s.show_hidden != show_hidden
+                                    {
                                         return;
                                     }
                                     s.apply_refreshed_media(
@@ -4418,6 +5459,164 @@ fn percent_encode(raw: &str) -> String {
     out
 }
 
+fn resolve_local_media_path(
+    backend: &Backend,
+    path_hint: Option<PathBuf>,
+    sign_album: &str,
+    media_hash: &str,
+) -> Option<PathBuf> {
+    if let Some(path) = path_hint.filter(|path| path.is_file()) {
+        return Some(path);
+    }
+    match backend {
+        Backend::Local { endpoint } => ipc_call::<wepics_protocol::FilePathInfo>(
+            endpoint,
+            wepics_protocol::Method::FilePath {
+                album: sign_album.to_string(),
+                media: media_hash.to_string(),
+            },
+        )
+        .ok()
+        .map(|info| PathBuf::from(info.path))
+        .filter(|path| path.is_file()),
+        Backend::Remote { .. } => None,
+    }
+}
+
+fn fetch_json_url<T>(agent: &ureq::Agent, url: &str) -> Result<T, String>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let resp = agent.get(url).call().map_err(|err| err.to_string())?;
+    let mut body = resp.into_reader();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut body, &mut text).map_err(|err| err.to_string())?;
+    serde_json::from_str(&text).map_err(|err| err.to_string())
+}
+
+fn fetch_media_menu(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+    album: &str,
+    media: &str,
+) -> Result<MediaMenuInfo, String> {
+    match backend {
+        Backend::Local { endpoint } => ipc_call::<MediaMenuInfo>(
+            endpoint,
+            wepics_protocol::Method::MediaMenu {
+                album: album.to_string(),
+                media: media.to_string(),
+            },
+        ),
+        Backend::Remote { base, .. } => {
+            let agent = agent.expect("remote HTTP agent");
+            let attached_tags: Vec<TagInfo> = fetch_json_url(
+                agent,
+                &format!("{base}/api/v1/album/{album}/media/{media}/tags"),
+            )?;
+            let tags: Vec<TagInfo> = fetch_json_url(
+                agent,
+                &format!("{base}/api/v1/tags?limit={MEDIA_TAG_LIMIT}"),
+            )?;
+            let ratings: Vec<RatingInfo> =
+                fetch_json_url(agent, &format!("{base}/api/v1/setups/ratings"))?;
+            Ok(MediaMenuInfo {
+                attached: attached_tags.into_iter().map(|tag| tag.name).collect(),
+                tags,
+                ratings,
+            })
+        }
+    }
+}
+
+fn fetch_media_tag_set(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+    album: &str,
+    media: &str,
+    tag: &str,
+    attached: bool,
+) -> Result<MediaMenuInfo, String> {
+    match backend {
+        Backend::Local { endpoint } => ipc_call::<MediaMenuInfo>(
+            endpoint,
+            wepics_protocol::Method::MediaTagSet {
+                album: album.to_string(),
+                media: media.to_string(),
+                tag: tag.to_string(),
+                attached,
+            },
+        ),
+        Backend::Remote { base, .. } => {
+            let agent = agent.expect("remote HTTP agent");
+            let method = if attached { "POST" } else { "DELETE" };
+            let url = format!(
+                "{base}/api/v1/album/{album}/media/{media}/tag?tag={}",
+                percent_encode(tag)
+            );
+            let resp = agent
+                .request(method, &url)
+                .call()
+                .map_err(|err| err.to_string())?;
+            let mut body = String::new();
+            let _ = std::io::Read::read_to_string(&mut resp.into_reader(), &mut body);
+            fetch_media_menu(backend, Some(agent), album, media)
+        }
+    }
+}
+
+fn fetch_media_update(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+    album: &str,
+    media: &str,
+    hidden: Option<bool>,
+    rating_level: Option<Option<i64>>,
+) -> Result<MediaItem, String> {
+    match backend {
+        Backend::Local { endpoint } => {
+            let (level, clear_rating) = match rating_level {
+                Some(Some(level)) => (Some(level), false),
+                Some(None) => (None, true),
+                None => (None, false),
+            };
+            ipc_call::<MediaItem>(
+                endpoint,
+                wepics_protocol::Method::MediaUpdate {
+                    album: album.to_string(),
+                    media: media.to_string(),
+                    hidden,
+                    rating_level: level,
+                    clear_rating,
+                },
+            )
+        }
+        Backend::Remote { base, .. } => {
+            let agent = agent.expect("remote HTTP agent");
+            let mut body = serde_json::Map::new();
+            if let Some(hidden) = hidden {
+                body.insert("hidden".to_string(), serde_json::json!(hidden));
+            }
+            match rating_level {
+                Some(level) => {
+                    body.insert("ratingLevel".to_string(), serde_json::json!(level));
+                }
+                None => {}
+            }
+            let url = format!("{base}/api/v1/album/{album}/media/{media}");
+            let resp = agent
+                .request("PATCH", &url)
+                .set("Content-Type", "application/json")
+                .send_string(&serde_json::Value::Object(body).to_string())
+                .map_err(|err| err.to_string())?;
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut resp.into_reader(), &mut text)
+                .map_err(|err| err.to_string())?;
+            serde_json::from_str(&text).map_err(|err| err.to_string())
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_media_page(
     backend: &Backend,
@@ -4427,6 +5626,7 @@ fn load_media_page(
     limit: &str,
     sort: &str,
     nested: bool,
+    show_hidden: bool,
     created_after: Option<&str>,
     offset: Option<&str>,
 ) -> Result<MediaPage, String> {
@@ -4442,6 +5642,7 @@ fn load_media_page(
                     nest: Some(if nested { "1" } else { "0" }.to_string()),
                     created_after: created_after.map(str::to_string),
                     offset: offset.map(str::to_string),
+                    show_hidden: show_hidden.then(|| "1".to_string()),
                     ..wepics_protocol::MediaParams::default()
                 },
             },
@@ -4451,6 +5652,9 @@ fn load_media_page(
                 "{base}/api/v1/album/{album}/media?nest={}&page={page}&limit={limit}",
                 if nested { 1 } else { 0 }
             );
+            if show_hidden {
+                url.push_str("&show_hidden=1");
+            }
             if !sort.is_empty() {
                 url.push_str("&sort=");
                 url.push_str(sort);
@@ -4476,12 +5680,14 @@ fn load_media_page(
     }
 }
 
-fn fetch_index_status(backend: &Backend, agent: Option<&ureq::Agent>) -> Result<IndexStatus, String> {
+fn fetch_index_status(
+    backend: &Backend,
+    agent: Option<&ureq::Agent>,
+) -> Result<IndexStatus, String> {
     match backend {
-        Backend::Local { endpoint } => ipc_call::<IndexStatus>(
-            endpoint,
-            wepics_protocol::Method::IndexStatus,
-        ),
+        Backend::Local { endpoint } => {
+            ipc_call::<IndexStatus>(endpoint, wepics_protocol::Method::IndexStatus)
+        }
         Backend::Remote { base, .. } => {
             let url = format!("{base}/api/v1/index/status");
             let resp = agent
@@ -4544,8 +5750,7 @@ fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, ThumbFetchErro
                 format!("HTTP {code}: {trimmed}")
             };
             let expired = code == 403
-                && (trimmed.contains("link_expired")
-                    || trimmed.contains("\"reason\":\"expired\""));
+                && (trimmed.contains("link_expired") || trimmed.contains("\"reason\":\"expired\""));
             return Err(if expired {
                 ThumbFetchError::LinkExpired(message)
             } else {
@@ -4567,6 +5772,12 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let debug = s.shared.show_debug();
     if s.show_debug != debug {
         s.show_debug = debug;
+        changed = true;
+    }
+    let shared_hidden = s.shared.show_hidden();
+    if s.show_hidden != shared_hidden {
+        s.show_hidden = shared_hidden;
+        s.reset_media(tx);
         changed = true;
     }
     if !s.started && s.cache.is_some() {
@@ -4718,6 +5929,22 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    let tone_updates: Vec<(String, ThumbCorners)> = s
+        .images
+        .iter()
+        .filter(|(key, img)| img.is_ready() && !s.thumb_tone.contains_key(*key))
+        .filter_map(|(key, img)| thumbnail_corners_light(img).map(|tone| (key.clone(), tone)))
+        .collect();
+    for (key, tone) in tone_updates {
+        s.thumb_tone.insert(key, tone);
+        changed = true;
+    }
+    if let Some(key) = s.hovered_media_date.clone()
+        && (s.media_menu.is_some() || !s.items.iter().any(|item| item.key(&s.album) == key))
+    {
+        s.hovered_media_date = None;
+        changed = true;
+    }
     let ready = s.images.values().filter(|img| img.is_ready()).count();
     let errors = s
         .images
@@ -4788,11 +6015,549 @@ fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn thumbnail_corners_light(img: &Image) -> Option<ThumbCorners> {
+    let mips = img.mip_count();
+    if mips == 0 {
+        return None;
+    }
+    let mut level = mips.saturating_sub(1);
+    for candidate in (0..mips).rev() {
+        if let Some((width, height)) = img.with_mip(candidate, |w, h, _| (w, h))
+            && width >= 8
+            && height >= 8
+        {
+            level = candidate;
+            break;
+        }
+    }
+    img.with_mip(level, |width, height, bytes| {
+        let mut sums = [0.0_f32; 4];
+        let mut counts = [0.0_f32; 4];
+        let half_w = width / 2;
+        let half_h = height / 2;
+        for y in 0..height {
+            for x in 0..width {
+                let index = ((y * width + x) * 4) as usize;
+                let Some(pixel) = bytes.get(index..index + 4) else {
+                    continue;
+                };
+                let red = pixel[0] as f32;
+                let green = pixel[1] as f32;
+                let blue = pixel[2] as f32;
+                let luma = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+                let quadrant = (usize::from(y >= half_h) << 1) | usize::from(x >= half_w);
+                sums[quadrant] += luma;
+                counts[quadrant] += 1.0;
+            }
+        }
+        let light = |index: usize| {
+            if counts[index] <= 0.0 {
+                false
+            } else {
+                sums[index] / counts[index] / 255.0 > 0.56
+            }
+        };
+        ThumbCorners {
+            top_left: light(0),
+            top_right: light(1),
+            bottom_left: light(2),
+            bottom_right: light(3),
+        }
+    })
+}
+
+fn format_media_bytes(bytes: i64) -> String {
+    let bytes = bytes.max(0) as f64;
+    if bytes < 1024.0 {
+        return format!("{:.0} B", bytes);
+    }
+    let kib = bytes / 1024.0;
+    if kib < 1024.0 {
+        return format!("{kib:.0} KiB");
+    }
+    let mib = kib / 1024.0;
+    if mib < 1024.0 {
+        return format!("{mib:.1} MiB");
+    }
+    format!("{:.2} GiB", mib / 1024.0)
+}
+
+fn format_media_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.1 {
+        return "< .1s".to_string();
+    }
+    if seconds < 1.0 {
+        let tenths = (seconds * 10.0).round() as u64;
+        if tenths >= 10 {
+            return "1s".to_string();
+        }
+        return format!(".{tenths}s");
+    }
+    let total = seconds.round() as u64;
+    if total < 60 {
+        format!("{total}s")
+    } else if total < 3600 {
+        format!("{}m{:02}s", total / 60, total % 60)
+    } else {
+        format!("{}h{:02}m", total / 3600, (total % 3600) / 60)
+    }
+}
+
+fn format_overlay_bitrate(bits_per_second: f64) -> String {
+    let bps = bits_per_second.max(0.0);
+    if bps < 1_000.0 {
+        return format!("{bps:.0} bps");
+    }
+    if bps < 1_000_000.0 {
+        let kbps = bps / 1_000.0;
+        return if kbps < 10.0 {
+            format!("{kbps:.1} Kbps")
+        } else {
+            format!("{kbps:.0} Kbps")
+        };
+    }
+    if bps < 1_000_000_000.0 {
+        let mbps = bps / 1_000_000.0;
+        return if mbps < 10.0 {
+            format!("{mbps:.2} Mbps")
+        } else {
+            format!("{mbps:.1} Mbps")
+        };
+    }
+    format!("{:.2} Gbps", bps / 1_000_000_000.0)
+}
+
+fn format_codec(codec: &str) -> String {
+    let lower = codec.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "h264" | "avc" | "avc1" => "H.264".to_string(),
+        "h265" | "hevc" | "hev1" | "hvc1" => "H.265".to_string(),
+        "av1" | "av01" => "AV1".to_string(),
+        "vp9" | "vp09" => "VP9".to_string(),
+        "vp8" => "VP8".to_string(),
+        "mpeg4" | "mp4v" => "MPEG-4".to_string(),
+        "mpeg2" | "mp2v" => "MPEG-2".to_string(),
+        "prores" => "ProRes".to_string(),
+        _ => codec.trim().to_ascii_uppercase(),
+    }
+}
+
+fn format_overlay_fps(fps: f64) -> String {
+    if (fps - fps.round()).abs() < 0.01 {
+        format!("{:.0}", fps)
+    } else {
+        let mut text = format!("{fps:.2}");
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+        text
+    }
+}
+
+fn format_exact_datetime(raw: &str) -> String {
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+        return parsed
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+    }
+    raw.to_string()
+}
+
+fn overlay_meta_width(parts: &[String], size: f32, gap: f32) -> f32 {
+    if parts.is_empty() {
+        return 0.0;
+    }
+    let text_width: f32 = parts.iter().map(|part| approx_text_width(part, size)).sum();
+    text_width + gap * (parts.len().saturating_sub(1)) as f32
+}
+
+fn overlay_meta_lines(parts: &[String], size: f32, gap: f32, max_w: f32) -> usize {
+    if parts.is_empty() {
+        return 0;
+    }
+    let max_w = max_w.max(1.0);
+    let mut lines = 1usize;
+    let mut line_w = 0.0_f32;
+    for part in parts {
+        let part_w = approx_text_width(part, size);
+        if line_w > 0.0 && line_w + gap + part_w > max_w {
+            lines += 1;
+            line_w = part_w;
+        } else {
+            line_w += if line_w > 0.0 { gap + part_w } else { part_w };
+        }
+    }
+    lines
+}
+
+fn build_tags_line(tags: &[String], max_w: f32, font_size: f32) -> Option<String> {
+    let parts: Vec<String> = tags
+        .iter()
+        .filter_map(|tag| {
+            let name = tag.trim().trim_start_matches('#');
+            (!name.is_empty()).then(|| format!("#{name}"))
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let space_w = approx_text_width(" ", font_size);
+    let gap = space_w.max(4.0);
+    let full_width = overlay_meta_width(&parts, font_size, gap);
+    if full_width <= max_w {
+        return Some(parts.join(" "));
+    }
+    let ellipsis = "...";
+    let reserve =
+        approx_text_width(" ...", font_size).max(approx_text_width(ellipsis, font_size) + gap);
+    let budget = (max_w - reserve).max(0.0);
+    let mut visible = Vec::new();
+    let mut width = 0.0_f32;
+    for part in &parts {
+        let part_w = approx_text_width(part, font_size);
+        let add = if visible.is_empty() {
+            part_w
+        } else {
+            gap + part_w
+        };
+        if width + add <= budget {
+            width += add;
+            visible.push(part.clone());
+        } else {
+            break;
+        }
+    }
+    if visible.is_empty() {
+        Some(ellipsis.to_string())
+    } else {
+        Some(format!("{} ...", visible.join(" ")))
+    }
+}
+
+fn overlay_negative(light: bool) -> (rune::Color, rune::Color) {
+    if light {
+        (oklch(0.0, 0.0, 0.0), oklcha(1.0, 0.0, 0.0, 0.62))
+    } else {
+        (oklch(1.0, 0.0, 0.0), oklcha(0.0, 0.0, 0.0, 0.60))
+    }
+}
+
+fn rating_code(level: i64) -> &'static str {
+    match level {
+        10 => "G",
+        20 => "PG12",
+        30 => "R15",
+        40 => "R18",
+        50 => "R18G",
+        _ => "RATED",
+    }
+}
+
+fn hard_overlay_text(
+    value: impl Into<String>,
+    size: f32,
+    weight: f32,
+    fill: rune::Color,
+    shadow: rune::Color,
+) -> El {
+    let value = value.into();
+    text(value)
+        .font(TextStyle::new(size, weight))
+        .color(fill)
+        .text_shadow(0.0, 1.0, 3.0, shadow)
+        .text_shadow(0.0, 0.0, 9.0, shadow)
+}
+
+fn hard_negative_overlay(
+    s: &AppState,
+    item: &MediaItem,
+    idx: usize,
+    item_key: &str,
+    thumb_key: &str,
+    w: f32,
+    h: f32,
+) -> El {
+    let tone = s.thumb_tone.get(thumb_key).copied().unwrap_or_default();
+    let (title_fill, title_shadow) = overlay_negative(tone.top_left);
+    let (meta_right_fill, meta_right_shadow) = overlay_negative(tone.top_right);
+    let (meta_left_fill, meta_left_shadow) = overlay_negative(tone.top_left);
+    let (tags_fill, tags_shadow) = overlay_negative(tone.bottom_left);
+    let (button_fill, button_shadow) = overlay_negative(tone.bottom_right);
+
+    let ext = item.ext.trim().trim_start_matches('.').to_ascii_uppercase();
+    let codec = item
+        .codec
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(format_codec);
+    let container = match (ext.is_empty(), codec) {
+        (true, Some(codec)) => codec,
+        (false, Some(codec)) => format!("{ext}/{codec}"),
+        (false, None) => ext,
+        (true, None) => String::new(),
+    };
+    let mut meta_parts = Vec::new();
+    if !container.is_empty() {
+        meta_parts.push(container);
+    }
+    let mut date_index = None;
+    let mut exact_date = None;
+    if let Some(date) = item.date.as_deref() {
+        let date = date.trim();
+        if let Some(day) = date.get(..10) {
+            date_index = Some(meta_parts.len());
+            meta_parts.push(day.to_string());
+            exact_date = Some(format_exact_datetime(date));
+        }
+    }
+    if item.width > 0 && item.height > 0 {
+        let fps = item.framerate.filter(|fps| fps.is_finite() && *fps > 0.0);
+        let resolution = if fps.is_some() {
+            format!("{}x{}", item.width, item.height)
+        } else {
+            format!("{}×{}", item.width, item.height)
+        };
+        let resolution = match fps {
+            Some(fps) => format!("{resolution}/{}fps", format_overlay_fps(fps)),
+            None => resolution,
+        };
+        meta_parts.push(resolution);
+    }
+    if item.size > 0 {
+        meta_parts.push(format_media_bytes(item.size));
+    }
+    if let Some(bitrate) = item
+        .bitrate
+        .filter(|value| value.is_finite() && *value > 0.0)
+    {
+        meta_parts.push(format_overlay_bitrate(bitrate));
+    }
+    if let Some(duration) = item
+        .duration
+        .filter(|value| value.is_finite() && *value > 0.0)
+    {
+        meta_parts.push(format_media_duration(duration));
+    }
+
+    let title_size = if w >= 220.0 {
+        14.5
+    } else if w >= 160.0 {
+        13.0
+    } else {
+        11.5
+    };
+    let meta_size = if w >= 180.0 { 9.8 } else { 9.0 };
+    let meta_gap = 6.0_f32;
+    let title = item
+        .name
+        .trim()
+        .is_empty()
+        .then(|| item.file_name().unwrap_or_else(|| item.hash.clone()))
+        .unwrap_or_else(|| item.name.trim().to_string());
+    let mut badge_parts = Vec::new();
+    if item.hidden {
+        badge_parts.push("HIDDEN".to_string());
+    }
+    if let Some(level) = item.rating_level {
+        badge_parts.push(rating_code(level).to_string());
+    }
+
+    let avail = (w - 20.0).max(24.0);
+    let title_natural = approx_text_width(&title, title_size);
+    let mut title_width = title_natural.min(avail);
+    let mut meta_width = avail;
+    let mut meta_top_right = true;
+    if !meta_parts.is_empty() {
+        let mut available = (avail - title_width - meta_gap).max(40.0);
+        let mut lines = overlay_meta_lines(&meta_parts, meta_size, meta_gap, available);
+        if lines > 1 && title_natural > avail * 0.5 {
+            title_width = (avail * 0.5).min(title_natural);
+            available = (avail - title_width - meta_gap).max(40.0);
+            lines = overlay_meta_lines(&meta_parts, meta_size, meta_gap, available);
+        }
+        if lines > 2 && h >= 86.0 {
+            meta_top_right = false;
+            title_width = title_natural.min(avail);
+            meta_width = avail;
+        } else {
+            meta_width = available;
+        }
+    }
+
+    let date_hovered = s.hovered_media_date.as_deref() == Some(item_key);
+    let make_meta_row =
+        |align_end: bool, fill: rune::Color, shadow: rune::Color, row_width: f32| -> El {
+            let mut meta_row = row().w(row_width).flex_wrap().gap(meta_gap);
+            meta_row = if align_end {
+                meta_row.justify_end()
+            } else {
+                meta_row.justify_start()
+            };
+            for (index, part) in meta_parts.iter().enumerate() {
+                if Some(index) == date_index {
+                    let hover_key = item_key.to_string();
+                    let date_el = hard_overlay_text(part.clone(), meta_size, 430.0, fill, shadow)
+                        .hit()
+                        .on_hover_change(move |s: &mut AppState, inside: bool, tx: &mut Tx| {
+                            if inside {
+                                if s.hovered_media_date.as_deref() != Some(hover_key.as_str()) {
+                                    s.hovered_media_date = Some(hover_key.clone());
+                                    tx.instant();
+                                }
+                            } else if s.hovered_media_date.as_deref() == Some(hover_key.as_str()) {
+                                s.hovered_media_date = None;
+                                tx.instant();
+                            }
+                        });
+                    meta_row = meta_row.child(date_el);
+                } else {
+                    meta_row = meta_row.child(hard_overlay_text(
+                        part.clone(),
+                        meta_size,
+                        430.0,
+                        fill,
+                        shadow,
+                    ));
+                }
+            }
+            meta_row
+        };
+
+    let meta_fill = if meta_top_right {
+        meta_right_fill
+    } else {
+        meta_left_fill
+    };
+    let meta_shadow = if meta_top_right {
+        meta_right_shadow
+    } else {
+        meta_left_shadow
+    };
+    let meta_block = if meta_parts.is_empty() {
+        None
+    } else {
+        let mut block = col()
+            .w(meta_width)
+            .items_end()
+            .gap(1.0)
+            .child(make_meta_row(
+                meta_top_right,
+                meta_fill,
+                meta_shadow,
+                meta_width,
+            ));
+        if date_hovered && let Some(exact) = exact_date.as_deref() {
+            block = block.child(
+                hard_overlay_text(exact, meta_size, 430.0, meta_fill, meta_shadow)
+                    .max_w(meta_width)
+                    .wrap(),
+            );
+        }
+        if meta_top_right {
+            Some(block.pin(None, Some(9.0), Some(10.0), None))
+        } else {
+            Some(block)
+        }
+    };
+
+    let title_el = text(title)
+        .max_w(title_width)
+        .truncate()
+        .font(TextStyle::new(title_size, 600.0))
+        .color(title_fill)
+        .text_shadow(0.0, 1.0, 4.0, title_shadow)
+        .text_shadow(0.0, 0.0, 10.0, title_shadow);
+    let header = if meta_top_right {
+        col().absolute(10.0, 9.0).w(title_width).child(title_el)
+    } else {
+        let mut header = col().absolute(10.0, 9.0).w(avail).gap(2.0).child(title_el);
+        if let Some(meta_block) = meta_block.clone() {
+            header = header.child(meta_block);
+        }
+        header
+    };
+
+    let card_key = item_key.to_string();
+    let more_button = row()
+        .key(format!("media-more-{item_key}"))
+        .absolute((w - 30.0).max(4.0), (h - 30.0).max(4.0))
+        .size(24.0, 24.0)
+        .center()
+        .radius(12.0)
+        .fill(oklcha(0.0, 0.0, 0.0, 0.0))
+        .hit()
+        .role("button")
+        .label("Media actions")
+        .focusable(true)
+        .hover_motion(
+            Curve::tween(0.12, Easing::EASE_OUT),
+            Curve::tween(0.12, Easing::EASE_OUT),
+        )
+        .hover_scale(1.12)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.open_media_menu(idx, MenuAnchor::Card(card_key.clone()), tx);
+        })
+        .child(hard_overlay_text(
+            "···",
+            16.0,
+            700.0,
+            button_fill,
+            button_shadow,
+        ));
+
+    let mut overlay = el()
+        .key(format!("media-overlay-{item_key}"))
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .group_opacity(0.0, 1.0)
+        .group_motion(
+            Curve::tween(0.16, Easing::EASE_OUT),
+            Curve::tween(0.16, Easing::EASE_OUT),
+        )
+        .child(header);
+    if meta_top_right && let Some(meta_block) = meta_block {
+        overlay = overlay.child(meta_block);
+    }
+    overlay = overlay.child(more_button);
+
+    let tags_width = (w - 20.0 - 34.0).max(24.0);
+    let tags_line = build_tags_line(&item.tags, tags_width, 9.8);
+    let has_tags = tags_line.is_some();
+    if let Some(tags_line) = tags_line {
+        overlay = overlay.child(
+            hard_overlay_text(tags_line, 9.8, 420.0, tags_fill, tags_shadow)
+                .absolute(10.0, (h - 24.0).max(8.0))
+                .max_w(tags_width)
+                .truncate(),
+        );
+    }
+    if !badge_parts.is_empty() && h >= 76.0 {
+        let badge_y = if has_tags {
+            (h - 24.0 - 14.0).max(8.0)
+        } else {
+            (h - 24.0).max(8.0)
+        };
+        overlay = overlay.child(
+            hard_overlay_text(badge_parts.join(" · "), 9.2, 480.0, tags_fill, tags_shadow)
+                .absolute(10.0, badge_y)
+                .max_w((w - 48.0).max(20.0)),
+        );
+    }
+    overlay
+}
+
 fn build_card(s: &AppState, idx: usize, x: f32, y: f32, w: f32, h: f32, key: &str) -> El {
     let item = match s.items.get(idx) {
         Some(item) => item,
         None => return el().absolute(x, y).size(w, h),
     };
+    let item_key = item.key(&s.album);
+    let card_key = item_key.clone();
     let mut card = el()
         .key(key)
         .absolute(x, y)
@@ -4801,8 +6566,10 @@ fn build_card(s: &AppState, idx: usize, x: f32, y: f32, w: f32, h: f32, key: &st
         .clip_rounded(10.0)
         .fill(oklch(0.24, 0.01, (idx as f32 * 37.0) % 360.0))
         .hover_group_pointer()
-        .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_media(idx, tx));
-    let item_key = item.key(&s.album);
+        .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_media(idx, tx))
+        .on_secondary_press(move |s: &mut AppState, press, tx: &mut Tx| {
+            s.open_media_menu(idx, MenuAnchor::Point(press.x, press.y), tx);
+        });
     let spec = s.thumb_spec_for(w, h);
     let thumb_key = format!("{item_key}@{spec}");
     if let Some(img) = s.images.get(&thumb_key)
@@ -4819,6 +6586,9 @@ fn build_card(s: &AppState, idx: usize, x: f32, y: f32, w: f32, h: f32, key: &st
                 .video(player, SurfaceFit::Fit),
         );
     }
+    card = card.child(hard_negative_overlay(
+        s, item, idx, &card_key, &thumb_key, w, h,
+    ));
     if let Some(overlay) = debug_overlay(s, item, &item_key, &thumb_key, &spec, w, h) {
         card = card.child(overlay);
     }
@@ -4903,14 +6673,10 @@ fn debug_overlay(
                 .color(oklch(0.97, 0.0, 0.0)),
         );
     }
-    Some(
-        overlay
-            .group_opacity(0.0, 1.0)
-            .group_motion(
-                Curve::tween(0.15, Easing::EASE_OUT),
-                Curve::tween(0.15, Easing::EASE_OUT),
-            ),
-    )
+    Some(overlay.group_opacity(0.0, 1.0).group_motion(
+        Curve::tween(0.15, Easing::EASE_OUT),
+        Curve::tween(0.15, Easing::EASE_OUT),
+    ))
 }
 
 fn build_justified_row(s: &AppState, row_idx: usize) -> El {
@@ -5251,11 +7017,7 @@ fn titlebar(
             );
         }
     } else {
-        let mut group = row()
-            .key("tab-group")
-            .h(TITLEBAR_H)
-            .items_center()
-            .gap(4.0);
+        let mut group = row().key("tab-group").h(TITLEBAR_H).items_center().gap(4.0);
         for (index, tab) in s.tabs.iter().enumerate() {
             let active = index == s.active_tab;
             let tab_id = tab.id;
@@ -5264,13 +7026,9 @@ fn titlebar(
             } else {
                 tab.album_display.clone()
             };
-            let drop_target = s.tab_drop_hover == Some(index)
-                || s.tab_drop_hover == Some(index + 1);
-            let text_color = if active {
-                oklch(0.98, 0.0, 0.0)
-            } else {
-                fg
-            };
+            let drop_target =
+                s.tab_drop_hover == Some(index) || s.tab_drop_hover == Some(index + 1);
+            let text_color = if active { oklch(0.98, 0.0, 0.0) } else { fg };
             let close_btn = smooth_interactive(
                 row()
                     .key(format!("tab-close-{tab_id}"))
@@ -5330,23 +7088,14 @@ fn titlebar(
                     } else {
                         control_press_fill(dark)
                     })
-                    .border(
-                        1.0,
-                        if drop_target {
-                            accent
-                        } else {
-                            control_border
-                        },
-                    )
+                    .border(1.0, if drop_target { accent } else { control_border })
                     .hover_border(if drop_target {
                         accent
                     } else {
                         control_hover_border(dark)
                     })
                     .hover_group_pointer()
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.activate_tab_by_id(tab_id, tx)
-                    })
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| s.activate_tab_by_id(tab_id, tx))
                     .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
                         s.close_tab_by_id(tab_id, tx)
                     })
@@ -5776,11 +7525,7 @@ fn card_size_step_button(
             .hover_fill(subtle_hover_fill(dark))
             .press_fill(subtle_press_fill(dark))
             .on_press(move |s: &mut AppState, tx: &mut Tx| s.step_card_size(delta, tx))
-            .child(
-                text(symbol)
-                    .font(TextStyle::new(13.0, 650.0))
-                    .color(fg),
-            ),
+            .child(text(symbol).font(TextStyle::new(13.0, 650.0)).color(fg)),
     )
 }
 
@@ -5820,32 +7565,36 @@ fn card_size_value_control(s: &AppState, dark: bool) -> El {
         .fill(input_bg)
         .hover_fill(input_hover_bg)
         .on_edit(|s: &mut AppState| &mut s.card_size_edit)
-        .on_input_key(|_s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| match &ev.key {
-            Key::Text(text) if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) => {
-                !text.chars().all(|ch| ch.is_ascii_digit())
-            }
-            _ => false,
-        })
-        .on_input_paste(|s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut Tx| {
-            let digits: String = content
-                .text()
-                .chars()
-                .filter(|ch| ch.is_ascii_digit())
-                .collect();
-            if !digits.is_empty() {
-                let current = s.card_size_edit.text.clone();
-                let (start, end) = s.card_size_edit.range();
-                let mut next = String::with_capacity(current.len() + digits.len());
-                next.push_str(&current[..start]);
-                next.push_str(&digits);
-                next.push_str(&current[end..]);
-                let next: String = next.chars().take(4).collect();
-                let caret = (start + digits.chars().count()).min(next.len());
-                s.card_size_edit.text = next;
-                s.card_size_edit.set_caret(caret);
-            }
-            true
-        })
+        .on_input_key(
+            |_s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx| match &ev.key {
+                Key::Text(text) if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) => {
+                    !text.chars().all(|ch| ch.is_ascii_digit())
+                }
+                _ => false,
+            },
+        )
+        .on_input_paste(
+            |s: &mut AppState, content: &rune::ClipboardContent, _tx: &mut Tx| {
+                let digits: String = content
+                    .text()
+                    .chars()
+                    .filter(|ch| ch.is_ascii_digit())
+                    .collect();
+                if !digits.is_empty() {
+                    let current = s.card_size_edit.text.clone();
+                    let (start, end) = s.card_size_edit.range();
+                    let mut next = String::with_capacity(current.len() + digits.len());
+                    next.push_str(&current[..start]);
+                    next.push_str(&digits);
+                    next.push_str(&current[end..]);
+                    let next: String = next.chars().take(4).collect();
+                    let caret = (start + digits.chars().count()).min(next.len());
+                    s.card_size_edit.text = next;
+                    s.card_size_edit.set_caret(caret);
+                }
+                true
+            },
+        )
         .on_submit(|s: &mut AppState, tx: &mut Tx| s.commit_card_size_input(tx))
         .on_focus_change(|s: &mut AppState, focused: bool, tx: &mut Tx| {
             if !focused {
@@ -5960,12 +7709,57 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
         .w_full()
         .center_y()
         .justify_between()
+        .child(text("Debug").font(TextStyle::new(11.5, 550.0)).color(fg))
+        .child(debug_switch);
+    let hidden_switch = smooth_interactive(
+        row()
+            .key("hidden-toggle")
+            .role("switch")
+            .label("Show hidden media")
+            .checked(s.show_hidden)
+            .focusable(true)
+            .hit()
+            .size(38.0, 22.0)
+            .radius(11.0)
+            .fill(if s.show_hidden {
+                accent
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.28)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.20)
+            })
+            .hover_fill(if s.show_hidden {
+                accent.brightness(1.08)
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.40)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.30)
+            })
+            .press_fill(if s.show_hidden {
+                accent.brightness(0.92)
+            } else if dark {
+                oklcha(0.5, 0.0, 0.0, 0.50)
+            } else {
+                oklcha(0.3, 0.0, 0.0, 0.38)
+            })
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.toggle_show_hidden(tx))
+            .child(
+                el().absolute(if s.show_hidden { 18.0 } else { 2.0 }, 2.0)
+                    .size(18.0, 18.0)
+                    .radius(9.0)
+                    .fill(oklch(1.0, 0.0, 0.0)),
+            ),
+    );
+    let hidden_row = row()
+        .w_full()
+        .center_y()
+        .justify_between()
         .child(
-            text("Debug")
+            text("Show hidden")
                 .font(TextStyle::new(11.5, 550.0))
                 .color(fg),
         )
-        .child(debug_switch);
+        .child(hidden_switch);
     col()
         .key("settings-panel")
         .anchored_fit("view-button", Side::Bottom, Align::End, 8.0)
@@ -5989,11 +7783,7 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .child(card_size_header)
                 .child(slider),
         )
-        .child(
-            text("Layout")
-                .font(TextStyle::new(11.5, 550.0))
-                .color(fg),
-        )
+        .child(text("Layout").font(TextStyle::new(11.5, 550.0)).color(fg))
         .child(capsule_toggle(s, dark, accent))
         .child(
             text("Orientation")
@@ -6013,6 +7803,7 @@ fn settings_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .color(fg),
         )
         .child(backdrop_toggle(s, dark, accent))
+        .child(hidden_row)
         .child(debug_row)
 }
 
@@ -6090,16 +7881,673 @@ fn sort_panel(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 .child(
                     text(*label)
                         .font(TextStyle::new(12.0, 550.0))
-                        .color(if selected {
-                            oklch(0.98, 0.0, 0.0)
-                        } else {
-                            fg
-                        }),
+                        .color(if selected { oklch(0.98, 0.0, 0.0) } else { fg }),
                 ),
         ));
     }
     panel
 }
+fn tag_is_attached(attached: &[String], name: &str) -> bool {
+    attached.iter().any(|tag| tag.eq_ignore_ascii_case(name))
+}
+
+fn media_menu_capsules(menu: &MediaContextMenu, recent: &[String]) -> Vec<(String, bool)> {
+    let mut capsules = Vec::new();
+    for name in &menu.attached {
+        capsules.push((name.clone(), true));
+    }
+    for name in recent.iter().take(RECENT_TAG_LIMIT) {
+        if !tag_is_attached(&menu.attached, name)
+            && !capsules
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            capsules.push((name.clone(), false));
+        }
+    }
+    capsules
+}
+
+fn media_menu_dropdown(menu: &MediaContextMenu, raw_query: &str) -> (Vec<String>, Option<String>) {
+    let query = raw_query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut matches: Vec<String> = menu
+        .tags
+        .iter()
+        .filter(|tag| tag.name.to_ascii_lowercase().contains(&query))
+        .map(|tag| tag.name.clone())
+        .collect();
+    matches.sort_by(|left, right| {
+        let left_name = left.to_ascii_lowercase();
+        let right_name = right.to_ascii_lowercase();
+        let rank = |name: &str| {
+            if name == query {
+                0
+            } else if name.starts_with(&query) {
+                1
+            } else {
+                2
+            }
+        };
+        rank(&left_name)
+            .cmp(&rank(&right_name))
+            .then_with(|| left_name.cmp(&right_name))
+    });
+    if matches.is_empty() {
+        (Vec::new(), Some(query))
+    } else {
+        matches.retain(|name| !tag_is_attached(&menu.attached, name));
+        matches.truncate(RECENT_TAG_LIMIT);
+        (matches, None)
+    }
+}
+
+fn media_menu_actions(menu: &MediaContextMenu) -> Vec<MediaMenuAction> {
+    let mut actions = vec![
+        MediaMenuAction::OpenWith,
+        MediaMenuAction::ToggleHidden,
+        MediaMenuAction::RatingToggle,
+    ];
+    if menu.rating_open {
+        actions.push(MediaMenuAction::RatingNone);
+        for rating in &menu.ratings {
+            actions.push(MediaMenuAction::Rating {
+                id: rating.id,
+                level: rating.level,
+            });
+        }
+    }
+    actions.push(MediaMenuAction::CopyFile);
+    actions.push(MediaMenuAction::CopyPath);
+    actions
+}
+
+fn media_tag_rows(capsules: &[(String, bool)], max_w: f32) -> Vec<Vec<(usize, f32)>> {
+    let gap = 4.0_f32;
+    let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
+    let mut current: Vec<(usize, f32)> = Vec::new();
+    let mut x = 0.0_f32;
+    for (index, (name, _)) in capsules.iter().enumerate() {
+        let width = approx_text_width(name, 10.5) + 16.0;
+        if !current.is_empty() && x + gap + width > max_w {
+            rows.push(std::mem::take(&mut current));
+            x = 0.0;
+        }
+        if !current.is_empty() {
+            x += gap;
+        }
+        current.push((index, x + width * 0.5));
+        x += width;
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
+fn media_tag_row_target(rows: &[Vec<(usize, f32)>], index: usize, delta: isize) -> Option<usize> {
+    let mut found = None;
+    for (row_index, row) in rows.iter().enumerate() {
+        if let Some((_, center)) = row.iter().find(|(item, _)| *item == index) {
+            found = Some((row_index as isize + delta, *center));
+            break;
+        }
+    }
+    let (target_row, center) = found?;
+    if target_row < 0 || target_row as usize >= rows.len() {
+        return None;
+    }
+    rows[target_row as usize]
+        .iter()
+        .min_by(|(_, left), (_, right)| (left - center).abs().total_cmp(&(right - center).abs()))
+        .map(|(item, _)| *item)
+}
+
+fn media_tag_capsule(
+    name: String,
+    attached: bool,
+    selected: bool,
+    key: String,
+    dark: bool,
+    accent: rune::Color,
+    fg: rune::Color,
+    _muted: rune::Color,
+) -> El {
+    let press_name = name.clone();
+    smooth_interactive(
+        row()
+            .key(key)
+            .role("button")
+            .label(format!(
+                "{} tag {name}",
+                if attached { "Remove" } else { "Add" }
+            ))
+            .focusable(true)
+            .hit()
+            .h(24.0)
+            .px(8.0)
+            .center()
+            .radius(6.0)
+            .fill(if attached {
+                if selected {
+                    accent.brightness(1.12)
+                } else {
+                    accent
+                }
+            } else if selected {
+                subtle_hover_fill(dark)
+            } else {
+                oklcha(0.5, 0.0, 0.0, 0.0)
+            })
+            .hover_fill(if attached {
+                accent.brightness(1.08)
+            } else {
+                subtle_hover_fill(dark)
+            })
+            .press_fill(if attached {
+                accent.brightness(0.92)
+            } else {
+                subtle_press_fill(dark)
+            })
+            .border(
+                if selected { 2.0 } else { 1.0 },
+                if attached || selected {
+                    accent
+                } else {
+                    oklcha(0.5, 0.0, 0.0, 0.22)
+                },
+            )
+            .shadow(
+                if selected { 4.0 } else { 0.0 },
+                if selected { 10.0 } else { 0.0 },
+                if selected {
+                    oklcha(0.0, 0.0, 0.0, 0.35)
+                } else {
+                    oklcha(0.0, 0.0, 0.0, 0.0)
+                },
+            )
+            .on_press(move |s: &mut AppState, tx: &mut Tx| s.toggle_media_tag(&press_name, tx))
+            .child(
+                text(name)
+                    .font(TextStyle::new(10.5, if attached { 650.0 } else { 550.0 }))
+                    .color(if attached { oklch(0.98, 0.0, 0.0) } else { fg }),
+            ),
+    )
+}
+
+fn context_action_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    hint: Option<String>,
+    enabled: bool,
+    selected: bool,
+    accent: rune::Color,
+    dark: bool,
+    fg: rune::Color,
+    muted: rune::Color,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    let key = key.into();
+    let label = label.into();
+    let mut content = row().w_full().items_center().gap(8.0).child(
+        text(label.clone())
+            .font(TextStyle::new(11.5, 550.0))
+            .color(if enabled { fg } else { muted }),
+    );
+    if let Some(hint) = hint {
+        content = content
+            .child(el().grow(1.0))
+            .child(text(hint).font(TextStyle::new(10.0, 500.0)).color(muted));
+    }
+    smooth_interactive(
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .disabled(!enabled)
+            .hit()
+            .h(30.0)
+            .w_full()
+            .px(8.0)
+            .radius(7.0)
+            .fill(if selected {
+                if dark {
+                    oklcha(0.8, 0.0, 0.0, 0.16)
+                } else {
+                    oklcha(0.1, 0.0, 0.0, 0.10)
+                }
+            } else {
+                oklcha(0.5, 0.0, 0.0, 0.0)
+            })
+            .hover_fill(if enabled {
+                subtle_hover_fill(dark)
+            } else {
+                oklcha(0.5, 0.0, 0.0, 0.0)
+            })
+            .press_fill(if enabled {
+                subtle_press_fill(dark)
+            } else {
+                oklcha(0.5, 0.0, 0.0, 0.0)
+            })
+            .border(
+                if selected { 1.5 } else { 1.0 },
+                if selected {
+                    accent
+                } else {
+                    oklcha(0.5, 0.0, 0.0, 0.0)
+                },
+            )
+            .opacity(if enabled { 1.0 } else { 0.55 })
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if enabled {
+                    on_press(s, tx);
+                }
+            })
+            .child(content),
+    )
+}
+
+fn media_context_menu(s: &AppState, dark: bool, accent: rune::Color) -> Option<El> {
+    let menu = s.media_menu.as_ref()?;
+    let fg = if dark {
+        oklch(0.96, 0.003, 265.0)
+    } else {
+        oklch(0.16, 0.005, 265.0)
+    };
+    let muted = if dark {
+        oklch(0.72, 0.008, 265.0)
+    } else {
+        oklch(0.44, 0.008, 265.0)
+    };
+    let green = if dark {
+        oklch(0.76, 0.16, 145.0)
+    } else {
+        oklch(0.52, 0.16, 145.0)
+    };
+    let red = if dark {
+        oklch(0.70, 0.19, 25.0)
+    } else {
+        oklch(0.52, 0.19, 25.0)
+    };
+    let panel_bg = if dark {
+        oklcha(0.10, 0.004, 265.0, 0.78)
+    } else {
+        oklcha(0.98, 0.002, 265.0, 0.84)
+    };
+    let panel_border = oklcha(0.5, 0.0, 0.0, 0.16);
+    let transparent = oklcha(0.5, 0.0, 0.0, 0.0);
+    let divider = || el().w_full().h(1.0).fill(oklcha(0.5, 0.0, 0.0, 0.14));
+    let actions = media_menu_actions(menu);
+    let action_pos = |action: MediaMenuAction| actions.iter().position(|item| *item == action);
+    let is_selected = |index: Option<usize>| {
+        matches!(
+            (menu.nav, index),
+            (MediaMenuNav::Action(selected), Some(index)) if selected == index
+        )
+    };
+
+    let mut content = col().w_full().gap(8.0);
+    let mut dropdown_el: Option<El> = None;
+    let tag_input = text_input(&s.media_tag_edit, TextStyle::new(11.5, 500.0))
+        .key("media-tag-input")
+        .label("Add or find tag")
+        .single_line()
+        .max_len(128)
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .align_y(Align::Center)
+        .radius(8.0)
+        .color(fg)
+        .caret(accent, accent.brightness(1.4))
+        .placeholder("Add or find tag:", muted)
+        .fill(transparent)
+        .hover_fill(subtle_hover_fill(dark))
+        .border(1.0, oklcha(0.5, 0.0, 0.0, 0.20))
+        .hover_border(accent)
+        .on_edit(|s: &mut AppState| &mut s.media_tag_edit)
+        .on_input_key(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| s.media_menu_key(ev, tx))
+        .on_input_change(|s: &mut AppState, tx: &mut Tx| {
+            if let Some(menu) = s.media_menu.as_mut()
+                && menu.nav != MediaMenuNav::Input
+            {
+                menu.nav = MediaMenuNav::Input;
+            }
+            tx.instant();
+        })
+        .on_focus_change(|s: &mut AppState, focused: bool, tx: &mut Tx| {
+            if s.media_tag_focused != focused {
+                s.media_tag_focused = focused;
+                if !focused
+                    && let Some(menu) = s.media_menu.as_mut()
+                    && menu.nav != MediaMenuNav::Input
+                {
+                    menu.nav = MediaMenuNav::Input;
+                }
+                tx.instant();
+            }
+        })
+        .on_submit(|s: &mut AppState, tx: &mut Tx| s.submit_media_tag_input(tx));
+    content = content.child(tag_input);
+
+    if menu.loading {
+        content = content.child(
+            text("Loading…")
+                .font(TextStyle::new(10.5, 450.0))
+                .color(muted),
+        );
+    } else {
+        let query = s.media_tag_edit.text.clone();
+        let query_empty = query.trim().is_empty();
+        let (suggestions, create_new) = media_menu_dropdown(menu, &query);
+
+        let recent_names = s.shared.recent_tags();
+        let capsule_names = media_menu_capsules(menu, &recent_names);
+        if !capsule_names.is_empty() {
+            let mut tags_row = row().w_full().gap(4.0).flex_wrap();
+            for (index, (name, attached)) in capsule_names.iter().enumerate() {
+                let selected = matches!(menu.nav, MediaMenuNav::Tag(selected) if selected == index);
+                tags_row = tags_row.child(media_tag_capsule(
+                    name.clone(),
+                    *attached,
+                    selected,
+                    format!(
+                        "media-tag-capsule-{}-{}-{index}",
+                        if *attached { "on" } else { "recent" },
+                        name
+                    ),
+                    dark,
+                    accent,
+                    fg,
+                    muted,
+                ));
+            }
+            content = content.child(tags_row);
+        }
+
+        if s.media_tag_focused && !query_empty && (!suggestions.is_empty() || create_new.is_some())
+        {
+            let mut dropdown = col()
+                .w(316.0)
+                .gap(1.0)
+                .padding(3.0)
+                .radius(8.0)
+                .fill(if dark {
+                    oklcha(0.06, 0.004, 265.0, 0.92)
+                } else {
+                    oklcha(1.0, 0.0, 0.0, 0.94)
+                })
+                .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
+                .shadow(10.0, 24.0, oklcha(0.0, 0.0, 0.0, 0.30));
+            for (index, name) in suggestions.iter().enumerate() {
+                let name = name.clone();
+                let press_name = name.clone();
+                let selected =
+                    matches!(menu.nav, MediaMenuNav::Dropdown(selected) if selected == index);
+                dropdown = dropdown.child(smooth_interactive(
+                    row()
+                        .key(format!("media-tag-suggestion-{index}-{name}"))
+                        .role("button")
+                        .label(format!("Add tag {name}"))
+                        .focusable(true)
+                        .hit()
+                        .preserve_focus_on_press(true)
+                        .w_full()
+                        .h(26.0)
+                        .px(7.0)
+                        .items_center()
+                        .gap(6.0)
+                        .radius(5.0)
+                        .fill(if selected {
+                            subtle_hover_fill(dark)
+                        } else {
+                            transparent
+                        })
+                        .hover_fill(subtle_hover_fill(dark))
+                        .press_fill(subtle_press_fill(dark))
+                        .border(
+                            if selected { 1.5 } else { 1.0 },
+                            if selected { accent } else { transparent },
+                        )
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.choose_media_tag(&press_name, tx)
+                        })
+                        .child(text("+").font(TextStyle::new(11.0, 700.0)).color(muted))
+                        .child(text(name).font(TextStyle::new(11.0, 550.0)).color(fg)),
+                ));
+            }
+            if let Some(create) = &create_new {
+                let name = create.clone();
+                let press_name = name.clone();
+                let selected = matches!(
+                    menu.nav,
+                    MediaMenuNav::Dropdown(selected) if selected == suggestions.len()
+                );
+                dropdown = dropdown.child(smooth_interactive(
+                    row()
+                        .key("media-tag-create")
+                        .role("button")
+                        .label(format!("Create tag {name}"))
+                        .focusable(true)
+                        .hit()
+                        .preserve_focus_on_press(true)
+                        .w_full()
+                        .h(26.0)
+                        .px(7.0)
+                        .items_center()
+                        .gap(6.0)
+                        .radius(5.0)
+                        .fill(if selected {
+                            subtle_hover_fill(dark)
+                        } else {
+                            transparent
+                        })
+                        .hover_fill(subtle_hover_fill(dark))
+                        .press_fill(subtle_press_fill(dark))
+                        .border(
+                            if selected { 1.5 } else { 1.0 },
+                            if selected { accent } else { transparent },
+                        )
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.choose_media_tag(&press_name, tx)
+                        })
+                        .child(text("+").font(TextStyle::new(11.0, 700.0)).color(green))
+                        .child(
+                            text(format!("Create “{name}”"))
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(fg),
+                        ),
+                ));
+            }
+            dropdown_el = Some(dropdown);
+        }
+    }
+
+    if let Some(err) = &menu.error {
+        content = content.child(
+            text(err.clone())
+                .max_w(300.0)
+                .wrap()
+                .font(TextStyle::new(10.5, 500.0))
+                .color(red),
+        );
+    }
+
+    content = content.child(divider());
+    content = content.child(context_action_button(
+        "media-action-open-with",
+        "Open with…",
+        None,
+        true,
+        is_selected(action_pos(MediaMenuAction::OpenWith)),
+        accent,
+        dark,
+        fg,
+        muted,
+        |s: &mut AppState, tx: &mut Tx| s.media_menu_activate_action(MediaMenuAction::OpenWith, tx),
+    ));
+    content = content.child(context_action_button(
+        "media-action-hide",
+        if menu.item.hidden { "Unhide" } else { "Hide" },
+        None,
+        true,
+        is_selected(action_pos(MediaMenuAction::ToggleHidden)),
+        accent,
+        dark,
+        fg,
+        muted,
+        move |s: &mut AppState, tx: &mut Tx| {
+            s.media_menu_activate_action(MediaMenuAction::ToggleHidden, tx)
+        },
+    ));
+
+    let current_rating = menu.item.rating_level.and_then(|level| {
+        menu.ratings
+            .iter()
+            .find(|rating| rating.level == level)
+            .map(|rating| rating.code.clone())
+    });
+    let rating_label = match current_rating.as_deref() {
+        Some(code) => format!("Age rating: {code}"),
+        None => "Age rating".to_string(),
+    };
+    content = content.child(context_action_button(
+        "media-action-rating",
+        rating_label,
+        Some(if menu.rating_open { "▾" } else { "▸" }.to_string()),
+        true,
+        is_selected(action_pos(MediaMenuAction::RatingToggle)),
+        accent,
+        dark,
+        fg,
+        muted,
+        move |s: &mut AppState, tx: &mut Tx| {
+            s.media_menu_activate_action(MediaMenuAction::RatingToggle, tx)
+        },
+    ));
+    if menu.rating_open {
+        let mut options = col().w_full().gap(1.0).pl(10.0);
+        let current_level = menu.item.rating_level;
+        options = options.child(context_action_button(
+            "media-rating-none",
+            format!("{} None", if current_level.is_none() { "✓" } else { " " }),
+            None,
+            true,
+            is_selected(action_pos(MediaMenuAction::RatingNone)),
+            accent,
+            dark,
+            fg,
+            muted,
+            |s: &mut AppState, tx: &mut Tx| {
+                s.media_menu_activate_action(MediaMenuAction::RatingNone, tx)
+            },
+        ));
+        for rating in &menu.ratings {
+            let level = rating.level;
+            let code = rating.code.clone();
+            let name = rating.name.clone();
+            let is_current = current_level == Some(level);
+            let action = MediaMenuAction::Rating {
+                id: rating.id,
+                level,
+            };
+            options = options.child(context_action_button(
+                format!("media-rating-{}", rating.id),
+                format!("{} {} · {}", if is_current { "✓" } else { " " }, code, name),
+                None,
+                true,
+                is_selected(action_pos(action)),
+                accent,
+                dark,
+                if is_current { accent } else { fg },
+                muted,
+                move |s: &mut AppState, tx: &mut Tx| s.media_menu_activate_action(action, tx),
+            ));
+        }
+        content = content.child(options);
+    }
+
+    let path_hint = s.media_local_path_hint(&menu.item);
+    let can_use_path = s.http.backend.is_local() || path_hint.is_some();
+    let copy_file_enabled = can_use_path && menu.item.size <= MAX_CLIPBOARD_FILE_BYTES;
+    let too_large = menu.item.size > MAX_CLIPBOARD_FILE_BYTES;
+    content = content.child(context_action_button(
+        "media-action-copy-file",
+        "Copy file to clipboard",
+        Some(if too_large {
+            "> 50 MiB".to_string()
+        } else {
+            format_media_bytes(menu.item.size)
+        }),
+        copy_file_enabled,
+        is_selected(action_pos(MediaMenuAction::CopyFile)),
+        accent,
+        dark,
+        fg,
+        muted,
+        |s: &mut AppState, tx: &mut Tx| s.media_menu_activate_action(MediaMenuAction::CopyFile, tx),
+    ));
+    content = content.child(context_action_button(
+        "media-action-copy-path",
+        "Copy path",
+        None,
+        can_use_path,
+        is_selected(action_pos(MediaMenuAction::CopyPath)),
+        accent,
+        dark,
+        fg,
+        muted,
+        |s: &mut AppState, tx: &mut Tx| s.media_menu_activate_action(MediaMenuAction::CopyPath, tx),
+    ));
+
+    let max_height = (s.viewport_h.get() - 96.0).clamp(220.0, 540.0);
+    let mut panel = col()
+        .key("media-context-menu")
+        .w(336.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(14.0)
+        .backdrop_blur(18.0)
+        .fill(panel_bg)
+        .border(1.0, panel_border)
+        .shadow(12.0, 30.0, oklcha(0.0, 0.0, 0.0, 0.35))
+        .child(
+            col()
+                .key("media-context-menu-scroll")
+                .w_full()
+                .max_h(max_height)
+                .shrink()
+                .min_h(0.0)
+                .padding(10.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content),
+        );
+    if let Some(dropdown) = dropdown_el {
+        panel = panel.child(dropdown.key("media-tag-dropdown").anchored(
+            "media-tag-input",
+            Side::Bottom,
+            Align::Start,
+            4.0,
+        ));
+    }
+    panel = match &menu.anchor {
+        MenuAnchor::Point(x, y) => {
+            panel.anchored_rect_fit([*x, *y, 0.0, 0.0], Side::Bottom, Align::Start, 4.0)
+        }
+        MenuAnchor::Card(key) => panel.anchored_fit(key.clone(), Side::Bottom, Align::End, 6.0),
+    };
+    Some(
+        panel
+            .anchored_margin(8.0)
+            .modal_tx(true, |s: &mut AppState, tx: &mut Tx| s.close_media_menu(tx)),
+    )
+}
+
 fn breadcrumb_bar(s: &AppState, dark: bool, floating: bool) -> El {
     let fg = if dark {
         oklch(0.96, 0.003, 265.0)
@@ -6141,40 +8589,38 @@ fn breadcrumb_bar(s: &AppState, dark: bool, floating: bool) -> El {
             let nav_key = key.clone();
             let tab_key = key.clone();
             let window_key = key.clone();
-            bar = bar.child(
-                smooth_interactive(
-                    row()
-                        .key(format!("breadcrumb-current-{index}"))
-                        .no_window_drag()
-                        .role("button")
-                        .label(format!("Current album {label_text}"))
-                        .focusable(true)
-                        .hit()
-                        .h(20.0)
-                        .px(4.0)
-                        .items_center()
-                        .radius(5.0)
-                        .fill(transparent)
-                        .hover_fill(subtle_hover_fill(dark))
-                        .press_fill(subtle_press_fill(dark))
-                        .hover_group()
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.navigate_breadcrumb(&nav_key, tx)
-                        })
-                        .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.open_album_new_tab(&tab_key, tx)
-                        })
-                        .on_press_with(rune::Mods::SHIFT, move |s: &mut AppState, tx: &mut Tx| {
-                            s.open_album_new_window(&window_key, tx)
-                        })
-                        .child(
-                            text(label_text.clone())
-                                .font(TextStyle::new(11.0, 650.0))
-                                .color(fg)
-                                .group_color(fg),
-                        ),
-                ),
-            );
+            bar = bar.child(smooth_interactive(
+                row()
+                    .key(format!("breadcrumb-current-{index}"))
+                    .no_window_drag()
+                    .role("button")
+                    .label(format!("Current album {label_text}"))
+                    .focusable(true)
+                    .hit()
+                    .h(20.0)
+                    .px(4.0)
+                    .items_center()
+                    .radius(5.0)
+                    .fill(transparent)
+                    .hover_fill(subtle_hover_fill(dark))
+                    .press_fill(subtle_press_fill(dark))
+                    .hover_group()
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.navigate_breadcrumb(&nav_key, tx)
+                    })
+                    .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_album_new_tab(&tab_key, tx)
+                    })
+                    .on_press_with(rune::Mods::SHIFT, move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_album_new_window(&window_key, tx)
+                    })
+                    .child(
+                        text(label_text.clone())
+                            .font(TextStyle::new(11.0, 650.0))
+                            .color(fg)
+                            .group_color(fg),
+                    ),
+            ));
         } else {
             let nav_key = key.clone();
             let tab_key = key.clone();
@@ -6227,7 +8673,11 @@ fn breadcrumb_bar(s: &AppState, dark: bool, floating: bool) -> El {
                     .size(16.0, 18.0)
                     .center()
                     .radius(4.0)
-                    .fill(if open { subtle_hover_fill(dark) } else { transparent })
+                    .fill(if open {
+                        subtle_hover_fill(dark)
+                    } else {
+                        transparent
+                    })
                     .hover_fill(subtle_hover_fill(dark))
                     .press_fill(subtle_press_fill(dark))
                     .hover_group()
@@ -6372,65 +8822,58 @@ fn scroll_to_start_fab(
         oklch(0.16, 0.005, 265.0)
     };
     let _ = accent;
-    Some(smooth_interactive(
-        row()
-            .key("scroll-start-fab")
-            .no_window_drag()
-            .role("button")
-            .label("Scroll to start")
-            .focusable(true)
-            .hit()
-            .size(44.0, 44.0)
-            .center()
-            .radius(22.0)
-            .backdrop_blur(18.0)
-            .fill(if dark {
-                oklcha(0.16, 0.004, 265.0, 0.72)
-            } else {
-                oklcha(0.98, 0.002, 265.0, 0.78)
-            })
-            .hover_fill(if dark {
-                oklcha(0.22, 0.004, 265.0, 0.82)
-            } else {
-                oklcha(0.93, 0.002, 265.0, 0.86)
-            })
-            .press_fill(if dark {
-                oklcha(0.12, 0.004, 265.0, 0.86)
-            } else {
-                oklcha(0.88, 0.002, 265.0, 0.90)
-            })
-            .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
-            .hover_border(oklcha(0.5, 0.0, 0.0, 0.30))
-            .shadow(8.0, 18.0, oklcha(0.0, 0.0, 0.0, 0.28))
-            .pin(None, None, Some(18.0), Some(80.0))
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                s.scroll_x.set(0.0);
-                s.scroll_y.set(0.0);
-                s.titlebar_scrolled = false;
-                s.titlebar_hidden = false;
-                s.session_dirty = true;
-                tx.scroll_to("scroll", 0.0, 0.0);
-                tx.animated();
-            })
-            .child(
-                text(symbol)
-                    .font(TextStyle::new(19.0, 650.0))
-                    .color(fg),
-            ),
+    Some(
+        smooth_interactive(
+            row()
+                .key("scroll-start-fab")
+                .no_window_drag()
+                .role("button")
+                .label("Scroll to start")
+                .focusable(true)
+                .hit()
+                .size(44.0, 44.0)
+                .center()
+                .radius(22.0)
+                .backdrop_blur(18.0)
+                .fill(if dark {
+                    oklcha(0.16, 0.004, 265.0, 0.72)
+                } else {
+                    oklcha(0.98, 0.002, 265.0, 0.78)
+                })
+                .hover_fill(if dark {
+                    oklcha(0.22, 0.004, 265.0, 0.82)
+                } else {
+                    oklcha(0.93, 0.002, 265.0, 0.86)
+                })
+                .press_fill(if dark {
+                    oklcha(0.12, 0.004, 265.0, 0.86)
+                } else {
+                    oklcha(0.88, 0.002, 265.0, 0.90)
+                })
+                .border(1.0, oklcha(0.5, 0.0, 0.0, 0.16))
+                .hover_border(oklcha(0.5, 0.0, 0.0, 0.30))
+                .shadow(8.0, 18.0, oklcha(0.0, 0.0, 0.0, 0.28))
+                .pin(None, None, Some(18.0), Some(80.0))
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.scroll_x.set(0.0);
+                    s.scroll_y.set(0.0);
+                    s.titlebar_scrolled = false;
+                    s.titlebar_hidden = false;
+                    s.session_dirty = true;
+                    tx.scroll_to("scroll", 0.0, 0.0);
+                    tx.animated();
+                })
+                .child(text(symbol).font(TextStyle::new(19.0, 650.0)).color(fg)),
+        )
+        .transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
+        .transition_motion(
+            Curve::tween(0.18, Easing::EASE_OUT),
+            Curve::tween(0.14, Easing::EASE_OUT),
+        ),
     )
-    .transition(Transition::offset(0.0, 10.0).combined(Transition::opacity()))
-    .transition_motion(
-        Curve::tween(0.18, Easing::EASE_OUT),
-        Curve::tween(0.14, Easing::EASE_OUT),
-    ))
 }
 
-fn ring_points(
-    center: [f32; 2],
-    radius: f32,
-    fraction: f32,
-    closed: bool,
-) -> Vec<[f32; 2]> {
+fn ring_points(center: [f32; 2], radius: f32, fraction: f32, closed: bool) -> Vec<[f32; 2]> {
     let fraction = fraction.clamp(0.0, 1.0);
     let full_segments = 72usize;
     let steps = if closed {
@@ -6448,13 +8891,9 @@ fn ring_points(
     let count = if closed { steps } else { steps + 1 };
     let mut points = Vec::with_capacity(count);
     for index in 0..count {
-        let angle =
-            -std::f32::consts::FRAC_PI_2 + sweep * (index as f32 / steps as f32);
+        let angle = -std::f32::consts::FRAC_PI_2 + sweep * (index as f32 / steps as f32);
         let (sin, cos) = angle.sin_cos();
-        points.push([
-            center[0] + radius * cos,
-            center[1] + radius * sin,
-        ]);
+        points.push([center[0] + radius * cos, center[1] + radius * sin]);
     }
     points
 }
@@ -6562,9 +9001,7 @@ fn index_refresh_fab(s: &AppState, dark: bool, accent: rune::Color) -> El {
     };
     let job = s.active_index_job();
     let active = job.is_some();
-    let (white_fraction, accent_fraction) = job
-        .map(index_progress_fractions)
-        .unwrap_or((0.0, 0.0));
+    let (white_fraction, accent_fraction) = job.map(index_progress_fractions).unwrap_or((0.0, 0.0));
     let track = oklcha(0.55, 0.0, 0.0, 0.22);
     let white = oklch(1.0, 0.0, 0.0);
     let label = match job {
@@ -6663,14 +9100,11 @@ fn index_delta_cell(
     green: rune::Color,
     red: rune::Color,
 ) -> El {
-    let mut row = row()
-        .items_center()
-        .gap(4.0)
-        .child(
-            text(known.to_string())
-                .font(TextStyle::new(11.5, 600.0))
-                .color(fg),
-        );
+    let mut row = row().items_center().gap(4.0).child(
+        text(known.to_string())
+            .font(TextStyle::new(11.5, 600.0))
+            .color(fg),
+    );
     if added > 0 {
         row = row.child(
             text(format!("+{added}"))
@@ -6806,21 +9240,14 @@ fn index_details_panel(s: &AppState, dark: bool, accent: rune::Color) -> Option<
                     .color(fg),
             ),
     );
-    let divider = el()
-        .w_full()
-        .h(1.0)
-        .fill(oklcha(0.5, 0.0, 0.0, 0.14));
+    let divider = el().w_full().h(1.0).fill(oklcha(0.5, 0.0, 0.0, 0.14));
     content = content.child(divider);
     content = content.child(
         row()
             .w_full()
             .items_center()
             .justify_between()
-            .child(
-                text("Media")
-                    .font(TextStyle::new(11.5, 550.0))
-                    .color(fg),
-            )
+            .child(text("Media").font(TextStyle::new(11.5, 550.0)).color(fg))
             .child(index_delta_cell(
                 job.existing_media,
                 job.new_media,
@@ -6835,11 +9262,7 @@ fn index_details_panel(s: &AppState, dark: bool, accent: rune::Color) -> Option<
             .w_full()
             .items_center()
             .justify_between()
-            .child(
-                text("Albums")
-                    .font(TextStyle::new(11.5, 550.0))
-                    .color(fg),
-            )
+            .child(text("Albums").font(TextStyle::new(11.5, 550.0)).color(fg))
             .child(index_delta_cell(
                 job.existing_albums,
                 job.new_albums,
@@ -6929,22 +9352,14 @@ fn new_media_overlay(s: &AppState, dark: bool, accent: rune::Color) -> Option<El
         .hover_border(accent.brightness(1.12))
         .shadow(8.0, 20.0, oklcha(0.0, 0.0, 0.0, 0.30))
         .on_press(|s: &mut AppState, tx: &mut Tx| s.show_new_media(tx))
-        .child(
-            rune::icon(&REFRESH_ICON, 14.0)
-                .color(accent)
-                .a11y_hidden(),
-        );
+        .child(rune::icon(&REFRESH_ICON, 14.0).color(accent).a11y_hidden());
     if added > 0 {
         let new_label = if added == 1 {
             "1 new media".to_string()
         } else {
             format!("{added} new media")
         };
-        button = button.child(
-            text(new_label)
-                .font(TextStyle::new(12.0, 650.0))
-                .color(fg),
-        );
+        button = button.child(text(new_label).font(TextStyle::new(12.0, 650.0)).color(fg));
     }
     if removed > 0 {
         button = button.child(
@@ -6970,13 +9385,7 @@ fn new_media_overlay(s: &AppState, dark: bool, accent: rune::Color) -> Option<El
     )
 }
 
-fn nested_switch_el(
-    s: &AppState,
-    dark: bool,
-    accent: rune::Color,
-    key: &str,
-    label: &str,
-) -> El {
+fn nested_switch_el(s: &AppState, dark: bool, accent: rune::Color, key: &str, label: &str) -> El {
     let fg = if dark {
         oklch(0.96, 0.003, 265.0)
     } else {
@@ -7074,9 +9483,7 @@ fn empty_album_link(child: &BreadcrumbChild, index: usize, dark: bool, accent: r
             .hover_fill(subtle_hover_fill(dark))
             .press_fill(subtle_press_fill(dark))
             .hover_group()
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                s.navigate_breadcrumb(&nav_key, tx)
-            })
+            .on_press(move |s: &mut AppState, tx: &mut Tx| s.navigate_breadcrumb(&nav_key, tx))
             .on_middle_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.open_album_new_tab(&tab_key, tx)
             })
@@ -7170,17 +9577,13 @@ fn empty_state(s: &AppState, dark: bool, accent: rune::Color) -> El {
                     .font(TextStyle::new(12.0, 450.0))
                     .color(muted),
             )
-            .child(
-                row()
-                    .pt(2.0)
-                    .child(nested_switch_el(
-                        s,
-                        dark,
-                        accent,
-                        "empty-nested-toggle",
-                        "Show nested media",
-                    )),
-            );
+            .child(row().pt(2.0).child(nested_switch_el(
+                s,
+                dark,
+                accent,
+                "empty-nested-toggle",
+                "Show nested media",
+            )));
     } else {
         content = content
             .child(
@@ -7215,9 +9618,11 @@ fn empty_state(s: &AppState, dark: bool, accent: rune::Color) -> El {
                 )
                 .child(links)
                 .child(
-                    text("Click to open · middle-click for a new tab · Shift+click for a new window")
-                        .font(TextStyle::new(11.0, 450.0))
-                        .color(muted),
+                    text(
+                        "Click to open · middle-click for a new tab · Shift+click for a new window",
+                    )
+                    .font(TextStyle::new(11.0, 450.0))
+                    .color(muted),
                 ),
         );
     }
@@ -7286,11 +9691,7 @@ fn debug_hud(s: &AppState, dark: bool) -> El {
         .backdrop_blur(18.0)
         .fill(capsule_bg)
         .border(1.0, capsule_border)
-        .child(
-            text(fps_text)
-                .font(TextStyle::new(11.0, 600.0))
-                .color(fg),
-        );
+        .child(text(fps_text).font(TextStyle::new(11.0, 600.0)).color(fg));
     row()
         .key("debug-hud")
         .pin(Some(0.0), None, Some(0.0), Some(14.0))
@@ -7317,10 +9718,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let default_trailing_inset = Titlebar::CAPTION_BUTTON_WIDTH * 3.0;
     #[cfg(not(target_os = "windows"))]
     let default_trailing_inset = 0.0;
-    let trailing_inset = s
-        .titlebar_trailing_inset
-        .get()
-        .max(default_trailing_inset);
+    let trailing_inset = s.titlebar_trailing_inset.get().max(default_trailing_inset);
     s.viewport_w.set(win.0);
     s.viewport_h.set(win.1 - TITLEBAR_H);
     s.scale.set(cx.env().scale.max(1.0));
@@ -7492,9 +9890,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 let old_y = s.scroll_y.get();
                 s.scroll_x.set(pos.offset[0]);
                 s.scroll_y.set(pos.offset[1]);
-                if (old_x - pos.offset[0]).abs() > 0.01
-                    || (old_y - pos.offset[1]).abs() > 0.01
-                {
+                if (old_x - pos.offset[0]).abs() > 0.01 || (old_y - pos.offset[1]).abs() > 0.01 {
                     s.session_dirty = true;
                     s.breadcrumb_scrolled_hidden = true;
                     s.breadcrumb_reveal_until = None;
@@ -7533,9 +9929,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 let old_y = s.scroll_y.get();
                 s.scroll_x.set(pos.offset[0]);
                 s.scroll_y.set(pos.offset[1]);
-                if (old_x - pos.offset[0]).abs() > 0.01
-                    || (old_y - pos.offset[1]).abs() > 0.01
-                {
+                if (old_x - pos.offset[0]).abs() > 0.01 || (old_y - pos.offset[1]).abs() > 0.01 {
                     s.session_dirty = true;
                 }
                 let delta_y = pos.offset[1] - old_y;
@@ -7576,11 +9970,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             s.tab_drop_hover = None;
             s.detach_tab_to_new_window(payload.source_tab_id, screen, tx);
         });
-    let mut root = col()
-        .w_full()
-        .h_full()
-        .fill(root_bg)
-        .child(scroll);
+    let mut root = col().w_full().h_full().fill(root_bg).child(scroll);
     if horizontal && in_content_breadcrumbs {
         root = root.child(
             el().key("breadcrumb-zone")
@@ -7629,9 +10019,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         !horizontal && s.titlebar_scrolled && !s.titlebar_hidden,
         breadcrumbs_in_titlebar,
     ));
-    if !hide_titlebar
-        && let Some(fab) = scroll_to_start_fab(s, dark, accent, horizontal)
-    {
+    if !hide_titlebar && let Some(fab) = scroll_to_start_fab(s, dark, accent, horizontal) {
         root = root.child(fab);
     }
     if !hide_titlebar {
@@ -7653,6 +10041,9 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root.child(sort_panel(s, dark, accent));
     }
     if let Some(menu) = breadcrumb_menu(s, dark) {
+        root = root.child(menu);
+    }
+    if let Some(menu) = media_context_menu(s, dark, accent) {
         root = root.child(menu);
     }
     root.hover_motion_within(
@@ -8008,9 +10399,11 @@ fn main() {
     }
     let store = SessionStore::from_path(cfg.path.session.clone());
     let mut loaded = store.load();
-    let show_debug = loaded.show_debug.unwrap_or_else(|| {
-        std::env::var("WEPICS_DEBUG_OVERLAY").as_deref() != Ok("0")
-    });
+    let show_debug = loaded
+        .show_debug
+        .unwrap_or_else(|| std::env::var("WEPICS_DEBUG_OVERLAY").as_deref() != Ok("0"));
+    let show_hidden = loaded.show_hidden.unwrap_or(false);
+    let recent_tags = std::mem::take(&mut loaded.recent_tags);
     let mut active_window = loaded.active_window.take();
     let override_album = config::album_overridden();
     let mut windows = if override_album {
@@ -8035,6 +10428,8 @@ fn main() {
         connection,
         store,
         show_debug,
+        show_hidden,
+        recent_tags,
         &registry_windows,
         active_window,
     );
