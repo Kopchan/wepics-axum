@@ -15,7 +15,7 @@ repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
 
 mkdir -p "$destination"
 gh api --paginate "repos/${repo}/releases/${release_id}/assets?per_page=100" \
-  --jq '.[] | select(.name | startswith(".wepics-") | not) | "\(.id)\t\(.name)"' |
+  --jq '.[] | select((.name | startswith("wepics-release-marker-")) or (.name | contains(".wepics-")) | not) | "\(.id)\t\(.name)"' |
   while IFS=$'\t' read -r id name; do
     [[ -n "$id" && -n "$name" ]] || continue
     curl -fsSL --retry 3 --retry-all-errors \

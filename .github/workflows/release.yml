@@ -191,7 +191,7 @@ jobs:
             # Keep already uploaded assets and show them in the in-progress table;
             # missing cells stay linked to this workflow run.
             gh api --paginate "repos/${repo}/releases/${release_id}/assets?per_page=100" \
-              --jq '.[] | select(.name | startswith(".wepics-") | not) | .name' |
+              --jq '.[] | select((.name | startswith("wepics-release-marker-")) or (.name | contains(".wepics-")) | not) | .name' |
               while IFS= read -r name; do
                 if [[ -n "$name" ]]; then
                   : > "${RUNNER_TEMP}/release-artifacts/${name}"
@@ -268,7 +268,7 @@ jobs:
           RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
         run: |
           set -euo pipefail
-          marker=".wepics-${{ matrix.name }}.ready"
+          marker="wepics-release-marker-${{ matrix.name }}"
           found="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
             --jq ".[] | select(.name == \"${marker}\") | .name" || true)"
           if [[ -n "$found" ]]; then
@@ -500,7 +500,7 @@ jobs:
           RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
         run: |
           set -euo pipefail
-          marker="${RUNNER_TEMP}/.wepics-${{ matrix.name }}.ready"
+          marker="${RUNNER_TEMP}/wepics-release-marker-${{ matrix.name }}"
           printf '%s\n' "${{ github.sha }}" > "$marker"
           bash scripts/upload-release-assets.sh "$RELEASE_ID" "$marker"
 
@@ -789,7 +789,7 @@ jobs:
         run: |
           set -euo pipefail
           ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
-            --jq '.[] | select(.name | startswith(".wepics-")) | .id' || true)"
+            --jq '.[] | select((.name | startswith("wepics-release-marker-")) or (.name | contains(".wepics-"))) | .id' || true)"
           for id in $ids; do
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}" >/dev/null
           done
