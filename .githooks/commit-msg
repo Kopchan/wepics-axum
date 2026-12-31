@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# Conventional commit message and changed-path checker.
+#
+# Installed through `git config core.hooksPath .githooks` (see
+# `just setup-git-hooks`). It validates the commit subject format and requires a
+# type that matches the staged paths according to CONTRIBUTING.md.
+
+set -euo pipefail
+
+msg_file="${1:-}"
+if [[ -z "$msg_file" || ! -f "$msg_file" ]]; then
+  echo "commit-msg: missing commit message file" >&2
+  exit 1
+fi
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+fail() {
+  echo "commit-msg: $*" >&2
+  exit 1
+}
+
+subject=""
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"
+  if [[ "$line" =~ ^[[:space:]]*# ]]; then
+    continue
+  fi
+  if [[ "$line" =~ ^[[:space:]]*$ ]]; then
+    continue
+  fi
+  subject="$line"
+  break
+done < "$msg_file"
+
+if [[ -z "$subject" ]]; then
+  fail "empty commit message"
+fi
+
+case "$subject" in
+  "Merge "*|"fixup! "*|"squash! "*|"amend! "*)
+    exit 0
+    ;;
+esac
+
+if (( ${#subject} > 72 )); then
+  fail "summary line is ${#subject} characters (max 72): $subject"
+fi
+
+pattern='^(feat|fix|perf|ci|docs|test|refactor|style|chore|release)(\(([a-z0-9][a-z0-9-]*)\))?(!)?:[[:space:]]+(.+)$'
+if [[ ! "$subject" =~ $pattern ]]; then
+  fail "subject must match '<type>(<scope>): <summary>' with a known type"
+fi
+
+type="${BASH_REMATCH[1]}"
+scope="${BASH_REMATCH[3]:-}"
+summary="${BASH_REMATCH[4]}"
+
+if [[ "$summary" == *"." ]]; then
+  fail "summary must not end with a period"
+fi
+if [[ "$summary" =~ [[:space:]]+$ ]]; then
+  fail "summary must not end with trailing whitespace"
+fi
+first="${summary:0:1}"
+if [[ "$first" =~ [A-Z] ]]; then
+  fail "summary must start with lowercase: $summary"
+fi
+
+changed_files=()
+has_staged=0
+staged="$(git diff --cached --name-only --diff-filter=ACMRD)"
+if [[ -n "$staged" ]]; then
+  has_staged=1
+  while IFS= read -r -d '' path; do
+    changed_files+=("$path")
+  done < <(git diff --cached --name-only --diff-filter=ACMRD -z)
+elif git rev-parse --verify HEAD >/dev/null 2>&1; then
+  # `git commit --amend` without newly staged changes: validate HEAD's paths.
+  amended="$(git diff-tree --no-commit-id --name-only -r HEAD)"
+  if [[ -n "$amended" ]]; then
+    has_staged=1
+    while IFS= read -r -d '' path; do
+      changed_files+=("$path")
+    done < <(git diff-tree --no-commit-id --name-only -r -z HEAD)
+  fi
+fi
+
+if (( has_staged == 0 )); then
+  exit 0
+fi
+
+has_app=0
+has_migrations=0
+has_tests=0
+has_docs=0
+has_ci=0
+has_cargo=0
+has_config=0
+has_other=0
+
+for path in "${changed_files[@]}"; do
+  case "$path" in
+    *.md)
+      has_docs=1
+      ;;
+    migrations/*)
+      has_migrations=1
+      ;;
+    tests/*)
+      has_tests=1
+      ;;
+    src/*|site/*|wepics-app/*|wepics-launcher/*|wepics-protocol/*|wepics-paths/*)
+      has_app=1
+      ;;
+    .github/*|scripts/*|justfile|Dockerfile|docker/*|compose.yaml|build.rs|.dockerignore|.githooks/*)
+      has_ci=1
+      ;;
+    Cargo.toml|Cargo.lock)
+      has_cargo=1
+      ;;
+    .cargo/*|.gitattributes|.gitignore|.vscode/*)
+      has_config=1
+      ;;
+    *)
+      has_other=1
+      ;;
+  esac
+done
+
+has_version_bump=0
+if (( has_cargo == 1 )); then
+  if git diff --cached -U0 -- '*Cargo.toml' | grep -Eq '^[+-][[:space:]]*version[[:space:]]*='; then
+    has_version_bump=1
+  fi
+fi
+
+declare -A allowed=()
+add_allowed() {
+  local item
+  for item in "$@"; do
+    allowed["$item"]=1
+  done
+}
+
+if (( has_app == 1 )); then
+  add_allowed feat fix perf refactor style
+fi
+if (( has_migrations == 1 )); then
+  add_allowed feat fix refactor
+fi
+if (( has_tests == 1 )); then
+  add_allowed test
+fi
+if (( has_docs == 1 )); then
+  add_allowed docs
+fi
+if (( has_ci == 1 )); then
+  add_allowed ci
+fi
+if (( has_cargo == 1 )); then
+  if (( has_version_bump == 1 )); then
+    add_allowed release
+  else
+    add_allowed chore style
+  fi
+fi
+if (( has_config == 1 || has_other == 1 )); then
+  add_allowed chore
+fi
+
+allowed_list="$(printf '%s\n' "${!allowed[@]}" | sort | tr '\n' ' ')"
+if [[ -z "${allowed[$type]:-}" ]]; then
+  {
+    echo "commit-msg: type '$type' is not allowed for the changed paths."
+    echo "Allowed types: ${allowed_list:-<none>}"
+    echo "Changed files:"
+    printf '  %s\n' "${changed_files[@]}"
+  } >&2
+  exit 1
+fi
+
+if (( has_migrations == 1 )); then
+  case "$type" in
+    feat|fix|refactor)
+      if [[ "$scope" != "db" ]]; then
+        fail "migrations changes require the db scope (for example feat(db): add schema)"
+      fi
+      ;;
+  esac
+fi
+
+only_cargo=0
+if (( has_cargo == 1 && has_app == 0 && has_migrations == 0 && has_tests == 0 && has_docs == 0 && has_ci == 0 && has_config == 0 && has_other == 0 )); then
+  only_cargo=1
+fi
+
+if (( only_cargo == 1 && has_version_bump == 0 )); then
+  case "$type" in
+    chore|style)
+      if [[ "$scope" != "deps" ]]; then
+        fail "Cargo.toml/Cargo.lock changes require the deps scope (for example chore(deps): update dependencies)"
+      fi
+      ;;
+  esac
+fi
+
+exit 0

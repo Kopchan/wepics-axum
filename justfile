@@ -187,9 +187,14 @@ doctor-dev: _doctor-media _doctor-dev
 [group: 'Environment']
 setup: setup-media-handlers
 
-# Install development environment: Rust toolchain, media handlers and packaging tools
+# Install development environment: Rust toolchain, media handlers, packaging tools and git hooks
 [group: 'Environment']
-setup-dev: setup-rust setup-media-handlers setup-audit-tools setup-packager
+setup-dev: setup-rust setup-media-handlers setup-audit-tools setup-packager setup-git-hooks
+
+# Install repository git hooks for commit message checks
+[group: 'Environment']
+setup-git-hooks:
+  @git config core.hooksPath .githooks
 
 
 # --- Setup environment: production parts ---

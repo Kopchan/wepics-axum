@@ -5,4 +5,5 @@
 
 # Shell scripts are executed by bash/WSL, where CRLF breaks parsing.
 *.sh text eol=lf
+.githooks/commit-msg text eol=lf
 justfile text eol=lf
