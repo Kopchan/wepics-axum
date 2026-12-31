@@ -139,9 +139,95 @@ jobs:
         shell: bash
         run: bash scripts/cargo-tools.sh test --workspace
 
+  release-start:
+    name: Create draft release
+    needs: [version, test]
+    if: needs.version.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.publish.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Create in-progress release
+        id: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          repo="$GITHUB_REPOSITORY"
+          run_url="${GITHUB_SERVER_URL}/${repo}/actions/runs/${GITHUB_RUN_ID}"
+          mkdir -p "${RUNNER_TEMP}/release-artifacts"
+
+          existing="$(gh api "repos/${repo}/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"${tag}\") | \"\(.id) \(.draft)\"" || true)"
+          existing_first="${existing%%$'\n'*}"
+          existing_id=""
+          existing_draft=""
+          if [[ -n "$existing_first" ]]; then
+            read -r existing_id existing_draft <<< "$existing_first"
+          fi
+
+          make_pending_body() {
+            local artifacts_dir="$1"
+            local out="$2"
+            {
+              echo "> ⏳ **Сборка релиза ещё идёт.** [Открыть запущенный workflow](${run_url})"
+              echo
+              echo "Ячейки таблиц со ссылкой «Ожидайте» обновятся после завершения сборки."
+              echo
+              WEPICS_PENDING_URL="$run_url" GITHUB_REPOSITORY="$repo" \
+                bash scripts/release-table.sh "$VERSION" "$artifacts_dir" "${RUNNER_TEMP}/pending-table.md"
+              cat "${RUNNER_TEMP}/pending-table.md"
+            } > "$out"
+          }
+
+          if [[ -n "$existing_id" ]]; then
+            release_id="$existing_id"
+            # Keep already uploaded assets and show them in the in-progress table;
+            # missing cells stay linked to this workflow run.
+            gh api --paginate "repos/${repo}/releases/${release_id}/assets?per_page=100" \
+              --jq '.[] | select(.name | startswith(".wepics-") | not) | .name' |
+              while IFS= read -r name; do
+                if [[ -n "$name" ]]; then
+                  : > "${RUNNER_TEMP}/release-artifacts/${name}"
+                fi
+              done
+            make_pending_body "${RUNNER_TEMP}/release-artifacts" "${RUNNER_TEMP}/pending-release.md"
+            python3 - "${RUNNER_TEMP}/pending-release.md" "${RUNNER_TEMP}/pending-payload.json" "$VERSION" <<'PY'
+          import json
+          import pathlib
+          import sys
+          body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          payload = {"name": f"v{sys.argv[3]}", "body": body}
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(payload), encoding="utf-8")
+          PY
+            gh api -X PATCH "repos/${repo}/releases/${release_id}" \
+              --input "${RUNNER_TEMP}/pending-payload.json" >/dev/null
+          else
+            make_pending_body "${RUNNER_TEMP}/release-artifacts" "${RUNNER_TEMP}/pending-release.md"
+            gh release create "$tag" \
+              --draft \
+              --title "v${VERSION}" \
+              --target "$GITHUB_SHA" \
+              --notes-file "${RUNNER_TEMP}/pending-release.md" >/dev/null
+            ids="$(gh api "repos/${repo}/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"${tag}\" and .draft == true) | .id" || true)"
+            release_id="${ids%%$'\n'*}"
+          fi
+
+          if [[ -z "${release_id:-}" ]]; then
+            echo "could not resolve the in-progress release id" >&2
+            exit 1
+          fi
+          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build native (${{ matrix.name }})
-    needs: [version, test]
+    needs: [version, test, release-start]
     if: needs.version.outputs.changed == 'true'
     strategy:
       fail-fast: false
@@ -174,16 +260,37 @@ jobs:
             formats: dmg
     runs-on: ${{ matrix.os }}
     steps:
+      - name: Check completed release assets
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          marker=".wepics-${{ matrix.name }}.ready"
+          found="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
+            --jq ".[] | select(.name == \"${marker}\") | .name" || true)"
+          if [[ -n "$found" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping ${{ matrix.name }}: ${marker} already exists on the release"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v7
+        if: steps.check.outputs.skip != 'true'
 
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.check.outputs.skip != 'true'
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.check.outputs.skip != 'true'
         with:
           key: ${{ matrix.name }}
 
       - name: Install WiX for MSI
-        if: matrix.name == 'windows-x64'
+        if: steps.check.outputs.skip != 'true' && matrix.name == 'windows-x64'
         shell: pwsh
         run: |
           choco install wixtoolset -y --no-progress
@@ -194,32 +301,33 @@ jobs:
           }
 
       - name: Build LGPL FFmpeg (macOS)
-        if: runner.os == 'macOS'
+        if: steps.check.outputs.skip != 'true' && runner.os == 'macOS'
         shell: bash
         run: bash scripts/fetch-ffmpeg-macos.sh
 
       - name: Fetch and stage media tools
-        if: runner.os != 'Windows'
+        if: steps.check.outputs.skip != 'true' && runner.os != 'Windows'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/fetch-tools.sh all
 
       - name: Fetch and stage media tools (Windows)
-        if: runner.os == 'Windows'
+        if: steps.check.outputs.skip != 'true' && runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/fetch-tools.ps1 -Mode all
 
       - name: Install cargo-packager
+        if: steps.check.outputs.skip != 'true'
         run: cargo install --locked cargo-packager
 
       - name: Build release (Linux)
-        if: runner.os == 'Linux'
+        if: steps.check.outputs.skip != 'true' && runner.os == 'Linux'
         shell: bash
         run: bash scripts/cargo-tools.sh build --release --workspace
 
       - name: Build release (macOS)
-        if: runner.os == 'macOS'
+        if: steps.check.outputs.skip != 'true' && runner.os == 'macOS'
         shell: bash
         env:
           # sharp-libvips already bundles glib/gobject. The runner's Homebrew
@@ -232,11 +340,12 @@ jobs:
           bash scripts/cargo-tools.sh build --release --workspace
 
       - name: Build release (Windows)
-        if: runner.os == 'Windows'
+        if: steps.check.outputs.skip != 'true' && runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/cargo-tools.ps1 build --release --workspace
 
       - name: Package installers
+        if: steps.check.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -276,7 +385,7 @@ jobs:
           cargo packager --release --formats "${{ matrix.formats }}"
 
       - name: Create portable archive (Windows)
-        if: runner.os == 'Windows'
+        if: steps.check.outputs.skip != 'true' && runner.os == 'Windows'
         shell: pwsh
         run: |
           $version = "${{ needs.version.outputs.version }}"
@@ -327,7 +436,7 @@ jobs:
             }
 
       - name: Create portable archive (Unix)
-        if: runner.os != 'Windows'
+        if: steps.check.outputs.skip != 'true' && runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -373,11 +482,27 @@ jobs:
             cp "$f" "dist/$new"
           done
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.name }}
-          path: dist/*
-          if-no-files-found: error
+      - name: Upload assets to in-progress release
+        if: steps.check.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          bash scripts/upload-release-assets.sh "$RELEASE_ID" dist/*
+
+      - name: Mark platform release assets complete
+        if: steps.check.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          marker="${RUNNER_TEMP}/.wepics-${{ matrix.name }}.ready"
+          printf '%s\n' "${{ github.sha }}" > "$marker"
+          bash scripts/upload-release-assets.sh "$RELEASE_ID" "$marker"
 
   docker:
     name: Build container (docker-${{ matrix.name }})
@@ -555,7 +680,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [version, build, docker-merge]
+    needs: [version, build, docker-merge, release-start]
     if: needs.version.outputs.changed == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -570,15 +695,14 @@ jobs:
           # previous release tag.
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-          merge-multiple: true
-          # The Docker jobs publish their GHA cache as `*.dockerbuild` and
-          # per-arch digests as `docker-digest-*`; only the platform archives
-          # end in `64`.
-          pattern: "*-*64"
-
+      - name: Download release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          bash scripts/download-release-assets.sh "$RELEASE_ID" artifacts
       - name: Add bootstrap scripts
         shell: bash
         run: |
@@ -644,12 +768,50 @@ jobs:
           } > "${RUNNER_TEMP}/release_notes.md"
           cat "${RUNNER_TEMP}/release_notes.md"
 
-      - uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ needs.version.outputs.version }}
-          name: v${{ needs.version.outputs.version }}
-          body_path: ${{ runner.temp }}/release_notes.md
-          files: artifacts/*
+      - name: Upload generated release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/upload-release-assets.sh "$RELEASE_ID" \
+            artifacts/wepics-get.ps1 \
+            artifacts/wepics-get.sh \
+            "artifacts/compose.wepics-server_${VERSION}.yaml"
+
+      - name: Remove internal release markers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
+            --jq '.[] | select(.name | startswith(".wepics-")) | .id' || true)"
+          for id in $ids; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}" >/dev/null
+          done
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - "${RUNNER_TEMP}/release_notes.md" "${RUNNER_TEMP}/release_payload.json" "$VERSION" <<'PY'
+          import json
+          import pathlib
+          import sys
+          body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          payload = {"name": f"v{sys.argv[3]}", "body": body, "draft": False}
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(payload), encoding="utf-8")
+          PY
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            --input "${RUNNER_TEMP}/release_payload.json" >/dev/null
 
       # Replace the README table with direct links to this release's native
       # assets. The compose link points at the repository's latest compose file.

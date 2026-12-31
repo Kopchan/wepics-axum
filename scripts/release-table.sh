@@ -76,14 +76,25 @@ done
 
 link() {
   local name="$1" label="$2"
-  [[ -n "${name:-}" ]] || return 0
-  printf '<a href="%s/%s"><img src="%s" alt="%s"></a>' "$base" "$name" "$(badge "$label")" "$label"
+  if [[ -n "${name:-}" ]]; then
+    printf '<a href="%s/%s"><img src="%s" alt="%s"></a>' "$base" "$name" "$(badge "$label")" "$label"
+  elif [[ -n "${WEPICS_PENDING_URL:-}" ]]; then
+    printf '<a href="%s">Ожидайте</a>' "$WEPICS_PENDING_URL"
+  fi
+}
+
+script_name() {
+  [[ -f "${artifacts}/$1" ]] && printf '%s' "$1"
 }
 
 portable_cell() {
   local name="${portable[$1]:-}"
   if [[ -z "$name" ]]; then
-    [[ "$1" == "x64_macos" ]] && printf '&mdash;'
+    if [[ "$1" == "x64_macos" ]]; then
+      printf '&mdash;'
+    elif [[ -n "${WEPICS_PENDING_URL:-}" ]]; then
+      link "" "portable tar.gz"
+    fi
     return 0
   fi
   local label="portable tar.gz"
@@ -94,7 +105,11 @@ portable_cell() {
 app_cell() {
   local name="${app[$1]:-}"
   if [[ -z "$name" ]]; then
-    [[ "$1" == "x64_macos" ]] && printf '&mdash;'
+    if [[ "$1" == "x64_macos" ]]; then
+      printf '&mdash;'
+    elif [[ -n "${WEPICS_PENDING_URL:-}" ]]; then
+      link "" "portable tar.gz"
+    fi
     return 0
   fi
   local label="portable tar.gz"
@@ -134,8 +149,8 @@ app_cell() {
   echo "<table>"
   echo "  <thead><tr><th>Windows</th><th>Linux / macOS</th></tr></thead>"
   echo "  <tbody><tr>"
-  echo "    <td>$(link "wepics-get.ps1" ps1)</td>"
-  echo "    <td>$(link "wepics-get.sh" sh)</td>"
+  echo "    <td>$(link "$(script_name wepics-get.ps1)" ps1)</td>"
+  echo "    <td>$(link "$(script_name wepics-get.sh)" sh)</td>"
   echo "  </tr></tbody>"
   echo "</table>"
   echo
