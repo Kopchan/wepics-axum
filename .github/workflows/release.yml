@@ -176,9 +176,9 @@ jobs:
             local artifacts_dir="$1"
             local out="$2"
             {
-              echo "> ⏳ **Сборка релиза ещё идёт.** [Открыть запущенный workflow](${run_url})"
+              echo "> ⏳ **Release build is in progress.** [Open the running workflow](${run_url})"
               echo
-              echo "Ячейки таблиц со ссылкой «Ожидайте» обновятся после завершения сборки."
+              echo "Table cells marked \"Pending\" will update when the build finishes."
               echo
               WEPICS_PENDING_URL="$run_url" GITHUB_REPOSITORY="$repo" \
                 bash scripts/release-table.sh "$VERSION" "$artifacts_dir" "${RUNNER_TEMP}/pending-table.md"

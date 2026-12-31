@@ -79,7 +79,7 @@ link() {
   if [[ -n "${name:-}" ]]; then
     printf '<a href="%s/%s"><img src="%s" alt="%s"></a>' "$base" "$name" "$(badge "$label")" "$label"
   elif [[ -n "${WEPICS_PENDING_URL:-}" ]]; then
-    printf '<a href="%s">Ожидайте</a>' "$WEPICS_PENDING_URL"
+    printf '<a href="%s">Pending</a>' "$WEPICS_PENDING_URL"
   fi
 }
 
