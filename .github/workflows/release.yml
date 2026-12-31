@@ -268,7 +268,7 @@ jobs:
             arch: arm64
             formats: nsis
           - name: macos-arm64
-            os: macos-15
+            os: macos-26
             platform: macos
             arch: arm64
             formats: dmg
