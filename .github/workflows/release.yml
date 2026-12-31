@@ -164,7 +164,7 @@ jobs:
           run_url="${GITHUB_SERVER_URL}/${repo}/actions/runs/${GITHUB_RUN_ID}"
           mkdir -p "${RUNNER_TEMP}/release-artifacts"
 
-          existing="$(gh api "repos/${repo}/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"${tag}\") | \"\(.id) \(.draft)\"" || true)"
+          existing="$(gh api "repos/${repo}/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"${tag}\" or (.draft == true and .name == \"${tag}\")) | \"\(.id) \(.draft)\"" || true)"
           existing_first="${existing%%$'\n'*}"
           existing_id=""
           existing_draft=""
@@ -198,25 +198,39 @@ jobs:
                 fi
               done
             make_pending_body "${RUNNER_TEMP}/release-artifacts" "${RUNNER_TEMP}/pending-release.md"
-            python3 - "${RUNNER_TEMP}/pending-release.md" "${RUNNER_TEMP}/pending-payload.json" "$VERSION" <<'PY'
+            python3 - "${RUNNER_TEMP}/pending-release.md" "${RUNNER_TEMP}/pending-payload.json" "$VERSION" "$GITHUB_SHA" <<'PY'
           import json
           import pathlib
           import sys
           body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-          payload = {"name": f"v{sys.argv[3]}", "body": body}
+          payload = {
+              "tag_name": f"v{sys.argv[3]}",
+              "target_commitish": sys.argv[4],
+              "name": f"v{sys.argv[3]}",
+              "body": body,
+          }
           pathlib.Path(sys.argv[2]).write_text(json.dumps(payload), encoding="utf-8")
           PY
             gh api -X PATCH "repos/${repo}/releases/${release_id}" \
               --input "${RUNNER_TEMP}/pending-payload.json" >/dev/null
           else
             make_pending_body "${RUNNER_TEMP}/release-artifacts" "${RUNNER_TEMP}/pending-release.md"
-            gh release create "$tag" \
-              --draft \
-              --title "v${VERSION}" \
-              --target "$GITHUB_SHA" \
-              --notes-file "${RUNNER_TEMP}/pending-release.md" >/dev/null
-            ids="$(gh api "repos/${repo}/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"${tag}\" and .draft == true) | .id" || true)"
-            release_id="${ids%%$'\n'*}"
+            python3 - "${RUNNER_TEMP}/pending-release.md" "${RUNNER_TEMP}/create-payload.json" "$VERSION" "$GITHUB_SHA" <<'PY'
+          import json
+          import pathlib
+          import sys
+          body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          payload = {
+              "tag_name": f"v{sys.argv[3]}",
+              "target_commitish": sys.argv[4],
+              "name": f"v{sys.argv[3]}",
+              "body": body,
+              "draft": True,
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(payload), encoding="utf-8")
+          PY
+            release_id="$(gh api -X POST "repos/${repo}/releases" \
+              --input "${RUNNER_TEMP}/create-payload.json" --jq '.id')"
           fi
 
           if [[ -z "${release_id:-}" ]]; then
