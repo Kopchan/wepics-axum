@@ -3,6 +3,14 @@
 Thanks for taking the time to improve Wepics Server. This guide covers the
 local checks and the commit conventions used in this repository.
 
+## Language
+
+All repository content must be written in English. This applies to source code,
+comments, documentation, commit messages, pull request and issue descriptions,
+release notes, workflow files, scripts and user-facing strings. Do not add
+localized or transliterated text anywhere in the repository. Human contributors
+and AI agents working on the project must follow this rule.
+
 ## Before you start
 
 The project is driven by [`just`](https://github.com/casey/just). Install `just`
@@ -53,6 +61,12 @@ Rules for the summary line:
 Use the body to explain the reason and any trade-offs. Wrap it at 72 characters.
 Mark a breaking change with `!` before the colon and a `BREAKING CHANGE:` footer.
 
+The repository ships a `commit-msg` hook that validates the subject format and
+requires the type to match the changed paths below. Enable it with
+`just setup-git-hooks` (also run by `just setup-dev`). The hook checks staged
+files, so use normal Git staging; `git commit --no-verify` bypasses it, and
+merge/autosquash commits are allowed.
+
 ### Types
 
 | Type | When to use |
@@ -78,12 +92,12 @@ icon` or `chore: normalize line endings to fix sqlx migrations`.
 
 | Path | Type |
 | --- | --- |
-| `src/**`, `site/**` | `feat`, `fix`, `perf`, `refactor`, `style` |
+| `src/**`, `site/**`, `wepics-app/**`, `wepics-launcher/**`, `wepics-protocol/**`, `wepics-paths/**` | `feat`, `fix`, `perf`, `refactor`, `style` |
 | `migrations/**` | `feat(db)`, `fix(db)`, `refactor(db)` |
 | `tests/**` | `test` |
 | `README.md`, `docs/**`, `*.md` | `docs` |
-| `.github/**`, `scripts/**`, `justfile`, `Dockerfile`, `docker/**`, `compose.yaml`, `build.rs` | `ci` |
-| `Cargo.toml`, `Cargo.lock` (dependencies, versions) | `chore(deps)` |
+| `.github/**`, `.githooks/**`, `scripts/**`, `justfile`, `Dockerfile`, `docker/**`, `compose.yaml`, `build.rs`, `.dockerignore` | `ci` |
+| `Cargo.toml`, `Cargo.lock` (dependencies, versions) | `chore(deps)` / `style(deps)` |
 | `Cargo.toml` version bump | `release` |
 | `.cargo/**`, `.gitattributes`, `.gitignore`, `.vscode/**` | `chore` |
 

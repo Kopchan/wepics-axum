@@ -558,7 +558,8 @@ instead.
 | `doctor` | Check `vips`, `ffmpeg` and `ffprobe`. |
 | `doctor-dev` | Check Rust, `cargo-packager` and the media tools. |
 | `setup` | Install the production media handlers. |
-| `setup-dev` | Install Rust, media handlers, audit tools and the packager. |
+| `setup-dev` | Install Rust, media handlers, audit tools, the packager and git hooks. |
+| `setup-git-hooks` | Configure `.githooks` as the repository hooks path. |
 | `setup-media-handlers` | Run both media-handler installers. |
 | `setup-image-handler` | Install libvips for thumbnails. |
 | `setup-video-handler` | Install FFmpeg/ffprobe for metadata, frames and previews. |
