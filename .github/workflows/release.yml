@@ -197,25 +197,11 @@ jobs:
                   : > "${RUNNER_TEMP}/release-artifacts/${name}"
                 fi
               done
-            make_pending_body "${RUNNER_TEMP}/release-artifacts" "${RUNNER_TEMP}/pending-release.md"
-            python3 - "${RUNNER_TEMP}/pending-release.md" "${RUNNER_TEMP}/pending-payload.json" "$VERSION" "$GITHUB_SHA" <<'PY'
-          import json
-          import pathlib
-          import sys
-          body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-          payload = {
-              "tag_name": f"v{sys.argv[3]}",
-              "target_commitish": sys.argv[4],
-              "name": f"v{sys.argv[3]}",
-              "body": body,
-          }
-          pathlib.Path(sys.argv[2]).write_text(json.dumps(payload), encoding="utf-8")
-          PY
-            gh api -X PATCH "repos/${repo}/releases/${release_id}" \
-              --input "${RUNNER_TEMP}/pending-payload.json" >/dev/null
           else
-            make_pending_body "${RUNNER_TEMP}/release-artifacts" "${RUNNER_TEMP}/pending-release.md"
-            python3 - "${RUNNER_TEMP}/pending-release.md" "${RUNNER_TEMP}/create-payload.json" "$VERSION" "$GITHUB_SHA" <<'PY'
+            cat > "${RUNNER_TEMP}/initial-release.md" <<EOF
+          > ⏳ **Release build is in progress.** [Open the running workflow](${run_url})
+          EOF
+            python3 - "${RUNNER_TEMP}/initial-release.md" "${RUNNER_TEMP}/create-payload.json" "$VERSION" "$GITHUB_SHA" <<'PY'
           import json
           import pathlib
           import sys
@@ -237,6 +223,37 @@ jobs:
             echo "could not resolve the in-progress release id" >&2
             exit 1
           fi
+
+          # These files do not depend on platform builds; publish them early so
+          # the easy install scripts are available in the draft release table.
+          cp scripts/wepics-get.ps1 "${RUNNER_TEMP}/release-artifacts/wepics-get.ps1"
+          cp scripts/wepics-get.sh "${RUNNER_TEMP}/release-artifacts/wepics-get.sh"
+          chmod +x "${RUNNER_TEMP}/release-artifacts/wepics-get.sh"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          compose="${RUNNER_TEMP}/release-artifacts/compose.wepics-server_${VERSION}.yaml"
+          sed -E "s#^    image: .*#    image: ghcr.io/${owner}/wepics-server:${VERSION}#" \
+            docker/compose.release.yaml > "$compose"
+          bash scripts/upload-release-assets.sh "$release_id" \
+            "${RUNNER_TEMP}/release-artifacts/wepics-get.ps1" \
+            "${RUNNER_TEMP}/release-artifacts/wepics-get.sh" \
+            "$compose"
+
+          make_pending_body "${RUNNER_TEMP}/release-artifacts" "${RUNNER_TEMP}/pending-release.md"
+          python3 - "${RUNNER_TEMP}/pending-release.md" "${RUNNER_TEMP}/pending-payload.json" "$VERSION" "$GITHUB_SHA" <<'PY'
+          import json
+          import pathlib
+          import sys
+          body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          payload = {
+              "tag_name": f"v{sys.argv[3]}",
+              "target_commitish": sys.argv[4],
+              "name": f"v{sys.argv[3]}",
+              "body": body,
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(payload), encoding="utf-8")
+          PY
+          gh api -X PATCH "repos/${repo}/releases/${release_id}" \
+            --input "${RUNNER_TEMP}/pending-payload.json" >/dev/null
           echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
 
   build:
