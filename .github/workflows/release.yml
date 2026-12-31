@@ -191,7 +191,7 @@ jobs:
             # Keep already uploaded assets and show them in the in-progress table;
             # missing cells stay linked to this workflow run.
             gh api --paginate "repos/${repo}/releases/${release_id}/assets?per_page=100" \
-              --jq '.[] | select((.name | startswith("wepics-release-marker-")) or (.name | contains(".wepics-")) | not) | .name' |
+              --jq '.[] | select((.name | startswith("wepics-release-marker-")) or (.name | ((startswith("default.wepics-") or startswith(".wepics-")) and endswith(".ready"))) | not) | .name' |
               while IFS= read -r name; do
                 if [[ -n "$name" ]]; then
                   : > "${RUNNER_TEMP}/release-artifacts/${name}"
@@ -820,7 +820,7 @@ jobs:
         run: |
           set -euo pipefail
           ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" \
-            --jq '.[] | select((.name | startswith("wepics-release-marker-")) or (.name | contains(".wepics-"))) | .id' || true)"
+            --jq '.[] | select((.name | startswith("wepics-release-marker-")) or (.name | ((startswith("default.wepics-") or startswith(".wepics-")) and endswith(".ready")))) | .id' || true)"
           for id in $ids; do
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${id}" >/dev/null
           done
