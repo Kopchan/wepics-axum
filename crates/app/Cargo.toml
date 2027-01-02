@@ -1,0 +1,58 @@
+[package]
+name = "wepics-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wepics"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Registry",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dependencies]
+wepics-protocol = { path = "../protocol" }
+wepics-paths = { path = "../paths" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd", default-features = false, features = [
+  "accessibility",
+  "css-grid",
+  "desktop-shell",
+  "dx12-backend",
+  "embedded-fonts",
+  "headless",
+  "jpeg",
+  "layer-effects",
+  "macos-media",
+  "media",
+  "metal-backend",
+  "png",
+  "text-edit",
+  "tooling",
+  "uber-shaders",
+  "virtual-list",
+  "wayland-csd-frame",
+  "wayland-csd-title",
+  "webp",
+  "windows-media",
+  "x11",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd", default-features = false, features = ["extra-widgets"] }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+chrono = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "ansi"] }
+tracing-appender = "0.2"
+crossbeam-channel = "0.5"

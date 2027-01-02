@@ -188,6 +188,7 @@ data/certificate/         PATH_CERTIFICATE   generated cert.pem/key.pem
 data/config/server.toml   PATH_CONFIG        this file
 data/logs/                PATH_LOGS          file logs (app_file, access_file)
 data/run/                 PATH_RUNTIME       PID files and runtime state
+data/site-override/       PATH_SITE_OVERRIDE user overrides of default site files
 ```
 
 ### `[path]`
@@ -198,7 +199,7 @@ data/run/                 PATH_RUNTIME       PID files and runtime state
 | `media` | OS media dir / `<data>/media` | Directory tree the indexer scans. |
 | `cache` | OS cache dir / `<data>/cache` | Thumbnails, frames, transcodes and compressed site. |
 | `site` | `site/` / `Site/` | Built frontend (`index.html`, assets, service worker). Legacy alias: `public`. |
-| `site_override` | OS `SiteOverride` / `site-override` | User overrides checked before `site/`. |
+| `site_override` | `<data>/SiteOverride` / `<data>/site-override` | User overrides checked before `site/`. |
 | `certificate` | OS `Certificate` / `certificate` | Generated `cert.pem`/`key.pem`. |
 | `logs` | OS `Logs` / `logs` | File log sinks (`file`/`filename`). |
 | `runtime` | OS `Run` / `run` | PID/runtime files. |
@@ -338,20 +339,21 @@ disconnected are cancelled before starting.
 | --- | --- | --- |
 | `ffmpeg` | `ffmpeg` | FFmpeg executable. |
 | `ffprobe` | `ffprobe` | FFprobe executable. |
-| `vips_home` | auto | libvips prefix containing `lib/`. When unset, the bundled `tools/vips` and then the system installation are used. |
+| `vips_home` | auto | libvips prefix containing `lib/`. When unset, the bundled `tools/vips` (or `crates/server/tools/vips` in a checkout) and then the system installation are used. |
 | `disabled` | `[]` | Force tools off even when installed: `vips`, `ffmpeg`, `ffprobe`. Unknown entries are ignored with a warning. |
 
 FFmpeg and FFprobe are resolved in this order:
 
 1. `tools.ffmpeg` / `tools.ffprobe` when set.
 2. Next to the executable (`tools/ffmpeg/`, `ffmpeg/`, `ffmpeg/bin/`, `bin/`).
-3. The same directories under the working directory, including
-   `runtime/tools/ffmpeg`.
+3. The same directories under the working directory (`crates/server/tools/ffmpeg/`
+   in a development checkout).
 4. The bare name on `PATH`.
 
 Portable builds ship the LGPL FFmpeg and a prebuilt libvips under `tools/`.
-`just tools` downloads, verifies and stages them. See
-[MEDIA_TOOLS.md](MEDIA_TOOLS.md).
+In a checkout, `just tools` downloads the sources into
+`crates/server/tools/sources/` and stages the runtime copies directly into
+`crates/server/tools/`. See [MEDIA_TOOLS.md](MEDIA_TOOLS.md).
 
 ## `[cache]`
 

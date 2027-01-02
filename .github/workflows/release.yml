@@ -104,7 +104,7 @@ jobs:
           fi
 
           # Documentation and release housekeeping do not need the Rust suite.
-          paths=(src tests migrations site wepics-paths wepics-protocol wepics-launcher wepics-app docker .github/workflows Cargo.toml Cargo.lock build.rs scripts justfile .cargo)
+          paths=(crates web docker .github Cargo.toml Cargo.lock justfile .cargo)
           if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- "${paths[@]}"; then
             echo "code=false" >> "$GITHUB_OUTPUT"
           else
@@ -127,17 +127,35 @@ jobs:
         with:
           key: test
 
+      - uses: pnpm/action-setup@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          version: 12.3.4
+
+      - uses: actions/setup-node@v4
+        if: needs.changes.outputs.code == 'true'
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build web client
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+
       - name: Fetch media tools
         if: needs.changes.outputs.code == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/fetch-tools.sh fetch
+        run: bash crates/server/scripts/fetch-tools.sh fetch
 
       - name: Run tests
         if: needs.changes.outputs.code == 'true'
         shell: bash
-        run: bash scripts/cargo-tools.sh test --workspace
+        run: bash crates/server/scripts/cargo-tools.sh test --workspace
 
   release-start:
     name: Create draft release
@@ -181,7 +199,7 @@ jobs:
               echo "Table cells marked \"Pending\" will update when the build finishes."
               echo
               WEPICS_PENDING_URL="$run_url" GITHUB_REPOSITORY="$repo" \
-                bash scripts/release-table.sh "$VERSION" "$artifacts_dir" "${RUNNER_TEMP}/pending-table.md"
+                bash .github/scripts/release-table.sh "$VERSION" "$artifacts_dir" "${RUNNER_TEMP}/pending-table.md"
               cat "${RUNNER_TEMP}/pending-table.md"
             } > "$out"
           }
@@ -226,14 +244,14 @@ jobs:
 
           # These files do not depend on platform builds; publish them early so
           # the easy install scripts are available in the draft release table.
-          cp scripts/wepics-get.ps1 "${RUNNER_TEMP}/release-artifacts/wepics-get.ps1"
-          cp scripts/wepics-get.sh "${RUNNER_TEMP}/release-artifacts/wepics-get.sh"
+          cp crates/installer/scripts/wepics-get.ps1 "${RUNNER_TEMP}/release-artifacts/wepics-get.ps1"
+          cp crates/installer/scripts/wepics-get.sh "${RUNNER_TEMP}/release-artifacts/wepics-get.sh"
           chmod +x "${RUNNER_TEMP}/release-artifacts/wepics-get.sh"
           owner="${GITHUB_REPOSITORY_OWNER,,}"
           compose="${RUNNER_TEMP}/release-artifacts/compose.wepics-server_${VERSION}.yaml"
           sed -E "s#^    image: .*#    image: ghcr.io/${owner}/wepics-server:${VERSION}#" \
             docker/compose.release.yaml > "$compose"
-          bash scripts/upload-release-assets.sh "$release_id" \
+          bash .github/scripts/upload-release-assets.sh "$release_id" \
             "${RUNNER_TEMP}/release-artifacts/wepics-get.ps1" \
             "${RUNNER_TEMP}/release-artifacts/wepics-get.sh" \
             "$compose"
@@ -320,6 +338,24 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
+      - uses: pnpm/action-setup@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          version: 12.3.4
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.skip != 'true'
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build web client
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+
       - name: Install WiX for MSI
         if: steps.check.outputs.skip != 'true' && matrix.name == 'windows-x64'
         shell: pwsh
@@ -334,19 +370,19 @@ jobs:
       - name: Build LGPL FFmpeg (macOS)
         if: steps.check.outputs.skip != 'true' && runner.os == 'macOS'
         shell: bash
-        run: bash scripts/fetch-ffmpeg-macos.sh
+        run: bash crates/server/scripts/fetch-ffmpeg-macos.sh
 
       - name: Fetch and stage media tools
         if: steps.check.outputs.skip != 'true' && runner.os != 'Windows'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/fetch-tools.sh all
+        run: bash crates/server/scripts/fetch-tools.sh all
 
       - name: Fetch and stage media tools (Windows)
         if: steps.check.outputs.skip != 'true' && runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/fetch-tools.ps1 -Mode all
+        run: ./crates/server/scripts/fetch-tools.ps1 -Mode all
 
       - name: Install cargo-packager
         if: steps.check.outputs.skip != 'true'
@@ -355,7 +391,7 @@ jobs:
       - name: Build release (Linux)
         if: steps.check.outputs.skip != 'true' && runner.os == 'Linux'
         shell: bash
-        run: bash scripts/cargo-tools.sh build --release --workspace
+        run: bash crates/server/scripts/cargo-tools.sh build --release --workspace
 
       - name: Build release (macOS)
         if: steps.check.outputs.skip != 'true' && runner.os == 'macOS'
@@ -365,15 +401,15 @@ jobs:
           # glib.pc points at a missing Cellar path, and vips-sys would turn
           # that into `-lgobject-2.0` which fails to link. Point pkg-config at
           # the (empty) bundled prefix so that probe finds nothing.
-          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/tools/vips/lib/pkgconfig
+          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/crates/server/tools/sources/vips/lib/pkgconfig
         run: |
           cargo clean -p vips-sys
-          bash scripts/cargo-tools.sh build --release --workspace
+          bash crates/server/scripts/cargo-tools.sh build --release --workspace
 
       - name: Build release (Windows)
         if: steps.check.outputs.skip != 'true' && runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/cargo-tools.ps1 build --release --workspace
+        run: ./crates/server/scripts/cargo-tools.ps1 build --release --workspace
 
       - name: Package installers
         if: steps.check.outputs.skip != 'true'
@@ -384,7 +420,7 @@ jobs:
           # libraries up in system paths / LD_LIBRARY_PATH. Both libvips and
           # FFmpeg live in our tools directory, so point it there.
           if [[ "${{ runner.os }}" == "Linux" ]]; then
-            export LD_LIBRARY_PATH="$PWD/tools/ffmpeg/lib:$PWD/tools/vips/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export LD_LIBRARY_PATH="$PWD/crates/server/tools/sources/ffmpeg/lib:$PWD/crates/server/tools/sources/vips/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
             # cargo-packager writes the AppRun helper with mode 0764. The
             # current appimagetool rejects anything below 0755, so pre-seed
@@ -404,7 +440,7 @@ jobs:
             for attempt in 1 2 3; do
               rm -rf "target/release/.cargo-packager"
               rm -f target/release/*.dmg
-              if cargo packager --release --formats "${{ matrix.formats }}"; then
+              if cargo packager --release --manifest-path crates/server/Cargo.toml --formats "${{ matrix.formats }}"; then
                 exit 0
               fi
               echo "packaging attempt $attempt failed; retrying in 15s" >&2
@@ -413,7 +449,7 @@ jobs:
             exit 1
           fi
 
-          cargo packager --release --formats "${{ matrix.formats }}"
+          cargo packager --release --manifest-path crates/server/Cargo.toml --formats "${{ matrix.formats }}"
 
       - name: Create portable archive (Windows)
         if: steps.check.outputs.skip != 'true' && runner.os == 'Windows'
@@ -426,8 +462,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item "target/release/wepics-server.exe" $dir
           Copy-Item "target/release/wepics-launcher.exe" $dir
-          Copy-Item -Recurse "site" "$dir/site"
-          Copy-Item -Recurse "runtime/tools" "$dir/tools"
+          Copy-Item "LICENSE" $dir
+          Copy-Item -Recurse "crates/server/site" "$dir/site"
+          $dirTools = Join-Path $dir "tools"
+          New-Item -ItemType Directory -Force -Path $dirTools | Out-Null
+          foreach ($entry in @("ffmpeg", "vips", "LICENSES")) {
+            Copy-Item -Recurse "crates/server/tools/$entry" (Join-Path $dirTools $entry)
+          }
 
           $shims = Join-Path $dir "shims"
           New-Item -ItemType Directory -Force -Path $shims | Out-Null
@@ -440,13 +481,14 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zipPath = (Resolve-Path "dist/$name.zip").Path
           $zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Update')
-          $null = $zip.CreateEntry('site-override/')
+          $null = $zip.CreateEntry('data/site-override/')
           $zip.Dispose()
 
           $appName = "wepics-app_${version}_portable_${{ matrix.platform }}_${{ matrix.arch }}"
           $appDir = "dist/$appName"
           New-Item -ItemType Directory -Force -Path $appDir | Out-Null
           Copy-Item "target/release/wepics.exe" "$appDir/wepics.exe"
+          Copy-Item "LICENSE" $appDir
           Compress-Archive -Path "$appDir/*" -DestinationPath "dist/$appName.zip" -Force
 
           Copy-Item "target/release/wepics-get.exe" "dist/wepics-get_windows_${{ matrix.arch }}.exe" -Force
@@ -477,10 +519,14 @@ jobs:
           mkdir -p "dist/${name}"
           cp "target/release/wepics-server" "dist/${name}/"
           cp "target/release/wepics-launcher" "dist/${name}/"
+          cp "LICENSE" "dist/${name}/LICENSE"
           chmod +x "dist/${name}/wepics-launcher"
-          cp -a "site" "dist/${name}/site"
-          cp -a "runtime/tools" "dist/${name}/tools"
-          mkdir -p "dist/${name}/site-override"
+          cp -a "crates/server/site" "dist/${name}/site"
+          mkdir -p "dist/${name}/tools"
+          cp -a "crates/server/tools/ffmpeg" "dist/${name}/tools/ffmpeg"
+          cp -a "crates/server/tools/vips" "dist/${name}/tools/vips"
+          cp -a "crates/server/tools/LICENSES" "dist/${name}/tools/LICENSES"
+          mkdir -p "dist/${name}/data/site-override"
           mkdir -p "dist/${name}/shims"
           ( cd "dist/${name}/shims" && ln -s "../wepics-launcher" "wepics" && ln -s "../wepics-server" "wepics-server" )
 
@@ -489,6 +535,7 @@ jobs:
           app_name="wepics-app_${version}_portable_${{ matrix.platform }}_${{ matrix.arch }}"
           mkdir -p "dist/${app_name}"
           cp "target/release/wepics" "dist/${app_name}/"
+          cp "LICENSE" "dist/${app_name}/LICENSE"
           chmod +x "dist/${app_name}/wepics"
           ( cd dist && tar -czf "${app_name}.tar.gz" "${app_name}" )
 
@@ -521,7 +568,7 @@ jobs:
           RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
         run: |
           set -euo pipefail
-          bash scripts/upload-release-assets.sh "$RELEASE_ID" dist/*
+          bash .github/scripts/upload-release-assets.sh "$RELEASE_ID" dist/*
 
       - name: Mark platform release assets complete
         if: steps.check.outputs.skip != 'true'
@@ -533,7 +580,7 @@ jobs:
           set -euo pipefail
           marker="${RUNNER_TEMP}/wepics-release-marker-${{ matrix.name }}"
           printf '%s\n' "${{ github.sha }}" > "$marker"
-          bash scripts/upload-release-assets.sh "$RELEASE_ID" "$marker"
+          bash .github/scripts/upload-release-assets.sh "$RELEASE_ID" "$marker"
 
   docker:
     name: Build container (docker-${{ matrix.name }})
@@ -733,13 +780,13 @@ jobs:
           RELEASE_ID: ${{ needs.release-start.outputs.release_id }}
         run: |
           set -euo pipefail
-          bash scripts/download-release-assets.sh "$RELEASE_ID" artifacts
+          bash .github/scripts/download-release-assets.sh "$RELEASE_ID" artifacts
       - name: Add bootstrap scripts
         shell: bash
         run: |
           set -euo pipefail
-          cp scripts/wepics-get.ps1 artifacts/wepics-get.ps1
-          cp scripts/wepics-get.sh artifacts/wepics-get.sh
+          cp crates/installer/scripts/wepics-get.ps1 artifacts/wepics-get.ps1
+          cp crates/installer/scripts/wepics-get.sh artifacts/wepics-get.sh
           chmod +x artifacts/wepics-get.sh
 
       - name: Add release compose file
@@ -765,7 +812,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash scripts/release-table.sh \
+          bash .github/scripts/release-table.sh \
             "${{ needs.version.outputs.version }}" \
             artifacts \
             "${RUNNER_TEMP}/downloads.md"
@@ -788,7 +835,7 @@ jobs:
             prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)"
             to="HEAD"
           fi
-          bash scripts/release-notes.sh "$prev" "$to" > "${RUNNER_TEMP}/whats_new.md"
+          bash .github/scripts/release-notes.sh "$prev" "$to" > "${RUNNER_TEMP}/whats_new.md"
           {
             cat "${RUNNER_TEMP}/whats_new.md"
             cat "${RUNNER_TEMP}/downloads.md"
@@ -807,7 +854,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-          bash scripts/upload-release-assets.sh "$RELEASE_ID" \
+          bash .github/scripts/upload-release-assets.sh "$RELEASE_ID" \
             artifacts/wepics-get.ps1 \
             artifacts/wepics-get.sh \
             "artifacts/compose.wepics-server_${VERSION}.yaml"
@@ -855,11 +902,11 @@ jobs:
           git fetch origin main
           git checkout -B main origin/main
 
-          bash scripts/readme-table.sh \
+          bash .github/scripts/readme-table.sh \
             "$VERSION" \
             artifacts \
             "${RUNNER_TEMP}/readme_table.html"
-          python3 scripts/update-readme.py "${RUNNER_TEMP}/readme_table.html"
+          python3 .github/scripts/update-readme.py "${RUNNER_TEMP}/readme_table.html"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

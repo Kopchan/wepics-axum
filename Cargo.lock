@@ -1649,16 +1649,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ico"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d75e94d66081e4d8dcd098bd8dc5254800fea14a26389b298410158d834de167"
-dependencies = [
- "byteorder",
- "png",
-]
-
-[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5262,7 +5252,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "wepics-installer"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "wepics-manager",
+ "winresource",
+]
+
+[[package]]
 name = "wepics-launcher"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "wepics-manager",
+ "winresource",
+]
+
+[[package]]
+name = "wepics-manager"
 version = "0.4.0"
 dependencies = [
  "anyhow",
@@ -5285,7 +5295,6 @@ dependencies = [
  "wepics-paths",
  "windows-sys 0.61.2",
  "winit",
- "winresource",
  "zip 2.6.1",
 ]
 
@@ -5322,7 +5331,6 @@ dependencies = [
  "hmac",
  "http-body",
  "httpdate",
- "ico",
  "image",
  "imagesize",
  "libc",

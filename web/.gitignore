@@ -1,0 +1,29 @@
+.pnpm-store/
+node_modules/
+.pnp.*
+
+# Environment variables
+*.local
+
+# Build output
+dist/
+dev-dist/
+dist-ssr/
+coverage/
+*.tsbuildinfo
+.DS_Store
+
+# Package manager configuration cache
+# Logs
+*.log
+pnpm-debug.log*
+
+# Code editors
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/pnpify/
+!.vscode/settings.json
+
+# Keys
+*.pem

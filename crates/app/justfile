@@ -1,0 +1,170 @@
+# Local desktop app recipes. Combined root recipes are not available here.
+# Cross-package recipes stay available as hidden recipes with explicit prefixes.
+set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
+set working-directory := '../..'
+
+root := module_directory() + "/../.."
+
+cargo_cmd := if os_family() == "windows" {
+  'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + root + '/crates/server/scripts/cargo-tools.ps1"'
+} else {
+  'bash "' + root + '/crates/server/scripts/cargo-tools.sh"'
+}
+
+bin_ext := if os_family() == "windows" { ".exe" } else { "" }
+target_debug := root + "/target/debug"
+target_release := root + "/target/release"
+release_server := target_release + "/wepics-server" + bin_ext
+debug_server := target_debug + "/wepics-server" + bin_ext
+release_app := target_release + "/wepics" + bin_ext
+debug_app := target_debug + "/wepics" + bin_ext
+
+release_run := if os_family() == "windows" { "& '" + release_server + "'" } else { "'" + release_server + "'" }
+debug_run := if os_family() == "windows" { "& '" + debug_server + "'" } else { "'" + debug_server + "'" }
+app_release_run := if os_family() == "windows" { "& '" + release_app + "'" } else { "'" + release_app + "'" }
+app_debug_run := if os_family() == "windows" { "& '" + debug_app + "'" } else { "'" + debug_app + "'" }
+
+# List available recipes by default
+[private]
+default:
+  @just --justfile "{{ module_directory() }}/justfile" --list --unsorted
+
+# Build and run the desktop app in development mode
+[group: 'Development & Run']
+dev:
+  @cargo run -p wepics-app
+
+# Build and run the desktop app in release mode
+[group: 'Production & Run']
+prod:
+  @cargo run --release -p wepics-app
+
+# Build the desktop app release binary
+[group: 'Build & Distribution']
+build:
+  @cargo build --release -p wepics-app
+
+# Run the built release app without rebuilding
+[group: 'Production & Run']
+run *args:
+  @{{ if args == "" { app_release_run } else { app_release_run + " " + args } }}
+
+# Run the built debug app without rebuilding
+[group: 'Development & Run']
+run-dev *args:
+  @{{ if args == "" { app_debug_run } else { app_debug_run + " " + args } }}
+
+# Package the built desktop app as a portable archive in dist/
+[group: 'Build & Distribution']
+package:
+  @{{ if os_family() == "windows" { 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + root + '/crates/app/scripts/package-app.ps1"' } else { 'bash "' + root + '/crates/app/scripts/package-app.sh"' } }}
+
+# Build the desktop app and package it as a portable archive
+[group: 'Build & Distribution']
+dist: build package
+
+# Type-check the desktop app crate
+[group: 'Code Quality & Testing']
+check:
+  @cargo check -p wepics-app
+
+# Type-check all desktop app targets
+[group: 'Code Quality & Testing']
+check-all:
+  @cargo check -p wepics-app --all-targets
+
+# Run desktop app tests
+[group: 'Code Quality & Testing']
+test:
+  @cargo test -p wepics-app
+
+# Run Clippy on the desktop app crate with strict warnings
+[group: 'Code Quality & Testing']
+lint:
+  @cargo clippy -p wepics-app --all-targets --all-features -- -D warnings
+
+# --- Hidden cross-package web recipes ---
+
+[private]
+web-install:
+  @just --justfile "{{ root }}/justfile" web::install
+
+[private]
+web-dev:
+  @just --justfile "{{ root }}/justfile" web::dev
+
+[private]
+web-dev-host:
+  @just --justfile "{{ root }}/justfile" web::dev-host
+
+[private]
+web-build:
+  @just --justfile "{{ root }}/justfile" web::build
+
+[private]
+web-preview:
+  @just --justfile "{{ root }}/justfile" web::preview
+
+[private]
+web-typecheck:
+  @just --justfile "{{ root }}/justfile" web::typecheck
+
+[private]
+web-lint:
+  @just --justfile "{{ root }}/justfile" web::lint
+
+# --- Hidden cross-package server recipes ---
+
+[private]
+server-dev:
+  @just --justfile "{{ root }}/justfile" backend::dev
+
+[private]
+server-prod:
+  @just --justfile "{{ root }}/justfile" backend::prod
+
+[private]
+server-run *args:
+  @just --justfile "{{ root }}/justfile" backend::run{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+server-run-dev *args:
+  @just --justfile "{{ root }}/justfile" backend::run-dev{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+server-cli *args:
+  @just --justfile "{{ root }}/justfile" backend::cli{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+server-cli-dev *args:
+  @just --justfile "{{ root }}/justfile" backend::cli-dev{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+[arg("WEPICS_DATA_DIR", long="data-dir")]
+server-build $WEPICS_DATA_DIR="":
+  @just --justfile "{{ root }}/justfile" backend::build{{ if WEPICS_DATA_DIR != "" { ' --data-dir="' + WEPICS_DATA_DIR + '"' } else { "" } }}
+
+[private]
+server-package:
+  @just --justfile "{{ root }}/justfile" backend::package
+
+[private]
+[arg("WEPICS_DATA_DIR", long="data-dir")]
+server-dist $WEPICS_DATA_DIR="":
+  @just --justfile "{{ root }}/justfile" backend::dist{{ if WEPICS_DATA_DIR != "" { ' --data-dir="' + WEPICS_DATA_DIR + '"' } else { "" } }}
+
+[private]
+server-check:
+  @just --justfile "{{ root }}/justfile" backend::check
+
+[private]
+server-check-all:
+  @just --justfile "{{ root }}/justfile" backend::check-all
+
+[private]
+server-test:
+  @just --justfile "{{ root }}/justfile" backend::test
+
+[private]
+server-lint:
+  @just --justfile "{{ root }}/justfile" backend::lint

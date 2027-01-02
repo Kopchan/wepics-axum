@@ -16,9 +16,25 @@ tools/
   LICENSES/
 ```
 
-`runtime/tools` is the packaging staging area. `cargo packager` maps it to
-`tools` beside the executable, so the layout above is what a packaged install
-gets. No staging notes or build instructions are copied into the package.
+In a development checkout the downloaded sources live under
+`crates/server/tools/sources/`, while the assembled runtime entries are staged
+directly into `crates/server/tools/`:
+
+```text
+crates/server/tools/
+  ffmpeg/                  staged runtime FFmpeg
+  vips/                    staged runtime libvips
+  LICENSES/                notices and SOURCES.txt
+  sources/                 downloaded archives, build trees and metadata
+    ffmpeg/
+    vips/
+    .cache/
+```
+
+`cargo packager` maps only the staged `tools/ffmpeg`, `tools/vips` and
+`tools/LICENSES` entries to `tools/` beside the executable, so the layout above
+is what a packaged install gets. `tools/sources/` is never packaged. No staging
+notes or build instructions are copied into the package.
 
 When `tools/vips` is used, Windows delay-loads the vips/glib/gobject DLLs and
 installs a loader hook that searches `tools/vips`, so the server still starts
@@ -41,28 +57,37 @@ the host builds against a libvips with `libde265`.
 
 | Command | What it does |
 | --- | --- |
-| `just tools-fetch` | Downloads `ffmpeg-*-lgpl-shared` from BtbN (Windows/Linux) and prebuilt `libvips` (`build-win64-mxe` on Windows, `@img/sharp-libvips-*` on Linux/macOS) into `tools/`. |
-| `just tools-check` | Verifies the binaries/library and rejects FFmpeg builds with `--enable-gpl` or `--enable-nonfree`. |
-| `just tools-stage` | Builds `runtime/tools/ffmpeg` and `runtime/tools/vips`, then copies the vendored LGPL texts and writes `SOURCES.txt`. Works offline. |
+| `just tools-fetch` | Downloads `ffmpeg-*-lgpl-shared` from BtbN (Windows/Linux) and prebuilt `libvips` (`build-win64-mxe` on Windows, `@img/sharp-libvips-*` on Linux/macOS) into `crates/server/tools/sources/`. |
+| `just tools-check` | Verifies the downloaded binaries/library and rejects FFmpeg builds with `--enable-gpl` or `--enable-nonfree`. |
+| `just tools-stage` | Builds staged `crates/server/tools/ffmpeg`, `crates/server/tools/vips` and `crates/server/tools/LICENSES`, then copies the vendored LGPL texts and writes `SOURCES.txt`. Works offline. |
 | `just tools` | Runs all three. |
-| `just build` | Builds release, using `tools/vips` when present and the system libvips otherwise (optional `--data-dir=<path>`). |
-| `just dev` / `just prod` | Runs in development/release with the same `tools/vips`-if-present rule. |
-| `just package` | Packages the already-built release; `runtime/tools` becomes `tools` beside the server. |
-| `just dist` | Runs `build` and `package` (optional `--data-dir=<path>`). |
+| `just build` | Builds the web client and the full release workspace, using `crates/server/tools/sources/vips` when present and the system libvips otherwise (optional `--data-dir=<path>`). |
+| `just server-dev` / `just server-prod` | Runs only the server in development/release with the same sources-vips-if-present rule. |
+| `just dev` / `just prod` | Builds and runs the server and desktop app together; the server build uses the same sources-vips-if-present rule. |
+| `just run` | Runs the built release server and desktop app together without rebuilding. |
+| `just run-dev` | Runs the built debug server and desktop app together without rebuilding. |
+| `just server-package` | Packages the already-built server and launcher; the staged `crates/server/tools/{ffmpeg,vips,LICENSES}` entries become `tools/` beside the server. |
+| `just app-package` | Packages the already-built desktop app as a portable archive in `dist/`. |
+| `just package` | Runs `server-package` and `app-package`. |
+| `just server-dist` | Builds the server, launcher and web bundle, then runs `server-package` without the app. |
+| `just dist` | Runs `build` followed by `package` (optional `--data-dir=<path>`). |
 
-There are no separate `-bundled` recipes: every `cargo` call goes through
-`scripts/cargo-tools.sh` / `scripts/cargo-tools.ps1`, which sets
-`LIBVIPS_LIB_DIR` (plus include and pkg-config paths) to `tools/vips/lib` when
-that directory contains a libvips library, and otherwise leaves the system
-installation untouched. At runtime the server also prefers `tools/` and falls
-back to the system tools, resolving `ffmpeg`/`ffprobe` in this order:
+There are no separate `-bundled` recipes: server and workspace `cargo` calls go
+through `crates/server/scripts/cargo-tools.sh` / `crates/server/scripts/cargo-tools.ps1`, which sets
+`LIBVIPS_LIB_DIR` (plus include and pkg-config paths) to
+`crates/server/tools/sources/vips/lib` when that directory contains a libvips
+library, and otherwise leaves the system installation untouched. App and
+installer build recipes use plain `cargo`. At runtime the
+server also prefers `crates/server/tools/` in a checkout (or `tools/` beside an
+installed binary) and falls back to the system tools, resolving
+`ffmpeg`/`ffprobe` in this order:
 
 1. `TOOLS_FFMPEG` / `TOOLS_FFPROBE` (`[tools]` in `server.toml`, or
    `--tools-ffmpeg` / `--tools-ffprobe`), when set.
 2. Next to the executable (`tools/ffmpeg/ffmpeg[.exe]`, `ffmpeg[.exe]`,
    `ffmpeg/ffmpeg[.exe]`, `bin/ffmpeg[.exe]`).
 3. The same directories under the working directory, including
-   `runtime/tools/ffmpeg`.
+   `crates/server/tools/ffmpeg` in a development checkout.
 4. The bare name on `PATH`.
 
 ## Encoders
@@ -99,8 +124,8 @@ bitrate directly.
   or AGPL). See `THIRD-PARTY-NOTICES.md` in `lovell/sharp-libvips`.
 * `tools-check` fails on `--enable-gpl` (for example `libx264`) and on
   `--enable-nonfree` (not redistributable at all).
-* `tools/LICENSES/` is staged from `scripts/licenses/`; `SOURCES.txt` names
-  the exact release assets and packages. Keep the directory with the
-  distribution.
+* `LICENSES/` is staged from `crates/server/scripts/licenses/` (and becomes `tools/LICENSES/`
+  in a package); `SOURCES.txt` names the exact release assets and packages.
+  Keep the directory with the distribution.
 * H.264/HEVC patent licensing is separate from copyright licensing. This is
   not legal advice; review it before a commercial distribution.

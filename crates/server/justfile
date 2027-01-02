@@ -1,0 +1,185 @@
+# Local server recipes. Combined root recipes are not available here.
+# Cross-package recipes stay available as hidden recipes with explicit prefixes.
+set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
+set working-directory := '../..'
+
+root := module_directory() + "/../.."
+
+cargo_cmd := if os_family() == "windows" {
+  'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + root + '/crates/server/scripts/cargo-tools.ps1"'
+} else {
+  'bash "' + root + '/crates/server/scripts/cargo-tools.sh"'
+}
+
+# The bundled FFmpeg shared libraries do not carry an RPATH, so linuxdeploy
+# needs their directories on the loader path while bundling the AppImage.
+packager_env := if os() == "linux" {
+  'env LD_LIBRARY_PATH="' + root + '/crates/server/tools/ffmpeg/lib:' + root + '/crates/server/tools/vips/lib" '
+} else {
+  ''
+}
+
+bin_ext := if os_family() == "windows" { ".exe" } else { "" }
+target_debug := root + "/target/debug"
+target_release := root + "/target/release"
+release_server := target_release + "/wepics-server" + bin_ext
+debug_server := target_debug + "/wepics-server" + bin_ext
+release_app := target_release + "/wepics" + bin_ext
+debug_app := target_debug + "/wepics" + bin_ext
+
+release_run := if os_family() == "windows" { "& '" + release_server + "'" } else { "'" + release_server + "'" }
+debug_run := if os_family() == "windows" { "& '" + debug_server + "'" } else { "'" + debug_server + "'" }
+app_release_run := if os_family() == "windows" { "& '" + release_app + "'" } else { "'" + release_app + "'" }
+app_debug_run := if os_family() == "windows" { "& '" + debug_app + "'" } else { "'" + debug_app + "'" }
+
+# List available recipes by default
+[private]
+default:
+  @just --justfile "{{ module_directory() }}/justfile" --list --unsorted
+
+# Build and run the server in development mode
+[group: 'Development & Run']
+dev:
+  @{{ cargo_cmd }} run -p wepics-server
+
+# Build and run the server in release mode
+[group: 'Production & Run']
+prod:
+  @{{ cargo_cmd }} run --release -p wepics-server
+
+# Run the built release server without rebuilding
+[group: 'Production & Run']
+run *args:
+  @{{ if args == "" { release_run } else { release_run + " " + args } }}
+
+# Run the built debug server without rebuilding
+[group: 'Development & Run']
+run-dev *args:
+  @{{ if args == "" { debug_run } else { debug_run + " " + args } }}
+
+# Run the release server CLI; no arguments prints --help
+[group: 'Production & Run']
+cli *args:
+  @{{ if args == "" { release_run + " --help" } else { release_run + " " + args } }}
+
+# Run the debug server CLI; no arguments prints --help
+[group: 'Development & Run']
+cli-dev *args:
+  @{{ if args == "" { debug_run + " --help" } else { debug_run + " " + args } }}
+
+# Build the server release binary
+[group: 'Build & Distribution']
+[arg("WEPICS_DATA_DIR", long="data-dir")]
+build $WEPICS_DATA_DIR="":
+  @{{ cargo_cmd }} build --release -p wepics-server
+
+# Package the built server and launcher with cargo-packager
+[group: 'Build & Distribution']
+package:
+  @{{ packager_env }}cargo packager --release --manifest-path crates/server/Cargo.toml
+
+# Build the server, launcher and web bundle, then package the server
+[group: 'Build & Distribution']
+[arg("WEPICS_DATA_DIR", long="data-dir")]
+dist $WEPICS_DATA_DIR="": (build WEPICS_DATA_DIR) launcher-build web-build package
+
+# Type-check the server crate
+[group: 'Code Quality & Testing']
+check:
+  @cargo check -p wepics-server
+
+# Type-check all server targets
+[group: 'Code Quality & Testing']
+check-all:
+  @cargo check -p wepics-server --all-targets
+
+# Run server tests
+[group: 'Code Quality & Testing']
+test:
+  @{{ cargo_cmd }} test -p wepics-server
+
+# Run Clippy on the server crate with strict warnings
+[group: 'Code Quality & Testing']
+lint:
+  @cargo clippy -p wepics-server --all-targets --all-features -- -D warnings
+
+# Launcher build used by server dist; hidden from the list
+[private]
+launcher-build:
+  @just --justfile "{{ root }}/justfile" launcher-build
+
+# --- Hidden cross-package web recipes ---
+
+[private]
+web-install:
+  @just --justfile "{{ root }}/justfile" web::install
+
+[private]
+web-dev:
+  @just --justfile "{{ root }}/justfile" web::dev
+
+[private]
+web-dev-host:
+  @just --justfile "{{ root }}/justfile" web::dev-host
+
+[private]
+web-build:
+  @just --justfile "{{ root }}/justfile" web::build
+
+[private]
+web-preview:
+  @just --justfile "{{ root }}/justfile" web::preview
+
+[private]
+web-typecheck:
+  @just --justfile "{{ root }}/justfile" web::typecheck
+
+[private]
+web-lint:
+  @just --justfile "{{ root }}/justfile" web::lint
+
+# --- Hidden cross-package app recipes ---
+
+[private]
+app-dev:
+  @just --justfile "{{ root }}/justfile" desktop::dev
+
+[private]
+app-prod:
+  @just --justfile "{{ root }}/justfile" desktop::prod
+
+[private]
+app-build:
+  @just --justfile "{{ root }}/justfile" desktop::build
+
+[private]
+app-run *args:
+  @just --justfile "{{ root }}/justfile" desktop::run{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+app-run-dev *args:
+  @just --justfile "{{ root }}/justfile" desktop::run-dev{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+app-package:
+  @just --justfile "{{ root }}/justfile" desktop::package
+
+[private]
+app-dist:
+  @just --justfile "{{ root }}/justfile" desktop::dist
+
+[private]
+app-check:
+  @just --justfile "{{ root }}/justfile" desktop::check
+
+[private]
+app-check-all:
+  @just --justfile "{{ root }}/justfile" desktop::check-all
+
+[private]
+app-test:
+  @just --justfile "{{ root }}/justfile" desktop::test
+
+[private]
+app-lint:
+  @just --justfile "{{ root }}/justfile" desktop::lint

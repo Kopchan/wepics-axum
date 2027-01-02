@@ -1,0 +1,170 @@
+# Local web client recipes. Combined root recipes are not available here.
+# Cross-package recipes stay available as hidden recipes with explicit prefixes.
+set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
+set working-directory := '..'
+
+root := module_directory() + "/.."
+
+cargo_cmd := if os_family() == "windows" {
+  'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + root + '/crates/server/scripts/cargo-tools.ps1"'
+} else {
+  'bash "' + root + '/crates/server/scripts/cargo-tools.sh"'
+}
+
+bin_ext := if os_family() == "windows" { ".exe" } else { "" }
+target_debug := root + "/target/debug"
+target_release := root + "/target/release"
+release_server := target_release + "/wepics-server" + bin_ext
+debug_server := target_debug + "/wepics-server" + bin_ext
+release_app := target_release + "/wepics" + bin_ext
+debug_app := target_debug + "/wepics" + bin_ext
+
+release_run := if os_family() == "windows" { "& '" + release_server + "'" } else { "'" + release_server + "'" }
+debug_run := if os_family() == "windows" { "& '" + debug_server + "'" } else { "'" + debug_server + "'" }
+app_release_run := if os_family() == "windows" { "& '" + release_app + "'" } else { "'" + release_app + "'" }
+app_debug_run := if os_family() == "windows" { "& '" + debug_app + "'" } else { "'" + debug_app + "'" }
+
+# Short alias for the preview recipe.
+alias run := preview
+
+# List available recipes by default
+[private]
+default:
+  @just --justfile "{{ module_directory() }}/justfile" --list --unsorted
+
+# Run the Vite development server
+[group: 'Development & Run']
+dev:
+  @pnpm --dir web dev
+
+# Run the Vite development server exposed on the LAN
+[group: 'Development & Run']
+dev-host:
+  @pnpm --dir web dev:host
+
+# Build the web client into crates/server/site
+[group: 'Build & Distribution']
+build: install
+  @pnpm --dir web build
+
+# Preview the built web client
+[group: 'Production & Run']
+preview:
+  @pnpm --dir web preview
+
+# Type-check the web client
+[group: 'Code Quality & Testing']
+typecheck:
+  @pnpm --dir web typecheck
+
+# Lint the web client
+[group: 'Code Quality & Testing']
+lint:
+  @pnpm --dir web lint
+
+# Install web dependencies from the frozen pnpm lockfile
+[group: 'Dependencies']
+install:
+  @pnpm --dir web install --frozen-lockfile
+
+# --- Hidden cross-package server recipes ---
+
+[private]
+server-dev:
+  @just --justfile "{{ root }}/justfile" backend::dev
+
+[private]
+server-prod:
+  @just --justfile "{{ root }}/justfile" backend::prod
+
+[private]
+server-run *args:
+  @just --justfile "{{ root }}/justfile" backend::run{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+server-run-dev *args:
+  @just --justfile "{{ root }}/justfile" backend::run-dev{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+server-cli *args:
+  @just --justfile "{{ root }}/justfile" backend::cli{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+server-cli-dev *args:
+  @just --justfile "{{ root }}/justfile" backend::cli-dev{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+[arg("WEPICS_DATA_DIR", long="data-dir")]
+server-build $WEPICS_DATA_DIR="":
+  @just --justfile "{{ root }}/justfile" backend::build{{ if WEPICS_DATA_DIR != "" { ' --data-dir="' + WEPICS_DATA_DIR + '"' } else { "" } }}
+
+[private]
+server-package:
+  @just --justfile "{{ root }}/justfile" backend::package
+
+[private]
+[arg("WEPICS_DATA_DIR", long="data-dir")]
+server-dist $WEPICS_DATA_DIR="":
+  @just --justfile "{{ root }}/justfile" backend::dist{{ if WEPICS_DATA_DIR != "" { ' --data-dir="' + WEPICS_DATA_DIR + '"' } else { "" } }}
+
+[private]
+server-check:
+  @just --justfile "{{ root }}/justfile" backend::check
+
+[private]
+server-check-all:
+  @just --justfile "{{ root }}/justfile" backend::check-all
+
+[private]
+server-test:
+  @just --justfile "{{ root }}/justfile" backend::test
+
+[private]
+server-lint:
+  @just --justfile "{{ root }}/justfile" backend::lint
+
+# --- Hidden cross-package app recipes ---
+
+[private]
+app-dev:
+  @just --justfile "{{ root }}/justfile" desktop::dev
+
+[private]
+app-prod:
+  @just --justfile "{{ root }}/justfile" desktop::prod
+
+[private]
+app-build:
+  @just --justfile "{{ root }}/justfile" desktop::build
+
+[private]
+app-run *args:
+  @just --justfile "{{ root }}/justfile" desktop::run{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+app-run-dev *args:
+  @just --justfile "{{ root }}/justfile" desktop::run-dev{{ if args == "" { "" } else { " " + args } }}
+
+[private]
+app-package:
+  @just --justfile "{{ root }}/justfile" desktop::package
+
+[private]
+app-dist:
+  @just --justfile "{{ root }}/justfile" desktop::dist
+
+[private]
+app-check:
+  @just --justfile "{{ root }}/justfile" desktop::check
+
+[private]
+app-check-all:
+  @just --justfile "{{ root }}/justfile" desktop::check-all
+
+[private]
+app-test:
+  @just --justfile "{{ root }}/justfile" desktop::test
+
+[private]
+app-lint:
+  @just --justfile "{{ root }}/justfile" desktop::lint

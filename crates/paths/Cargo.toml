@@ -1,0 +1,13 @@
+[package]
+name = "wepics-paths"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared path resolution for the Wepics launcher and server"
+
+[lib]
+name = "wepics_paths"
+path = "src/lib.rs"
+
+[dev-dependencies]
+tempfile = "3"

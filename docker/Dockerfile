@@ -3,8 +3,21 @@
 # ---------------------------------------------------------------------------
 # Build: compile the server and fetch the portable LGPL FFmpeg + libvips.
 # ---------------------------------------------------------------------------
+ARG NODE_IMAGE=node:22-bookworm-slim
 ARG RUST_IMAGE=rust:1-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${NODE_IMAGE} AS web
+
+WORKDIR /src
+RUN corepack enable
+
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./web/
+COPY assets ./assets
+WORKDIR /src/web
+RUN pnpm install --frozen-lockfile
+COPY web/ .
+RUN pnpm build
 
 FROM ${RUST_IMAGE} AS build
 
@@ -26,39 +39,34 @@ WORKDIR /src
 # requests per hour; pass a token as a BuildKit secret when building often:
 #
 #   docker build --secret id=github_token,src=token.txt -f docker/Dockerfile .
-COPY scripts ./scripts
+COPY crates/server/scripts ./crates/server/scripts
 
 # Windows checkouts can carry CRLF; bash rejects `set -euo pipefail\r`.
-RUN sed -i 's/\r$//' scripts/*.sh
+RUN sed -i 's/\r$//' crates/server/scripts/*.sh
 
 RUN --mount=type=secret,id=github_token,required=false \
     if [ -s /run/secrets/github_token ]; then \
         export GH_TOKEN="$(cat /run/secrets/github_token)"; \
     fi; \
-    bash scripts/fetch-tools.sh all
+    bash crates/server/scripts/fetch-tools.sh all
 
-# Copy the build inputs explicitly so `scripts/` keeps its normalized line
-# endings and a source edit does not invalidate the downloaded tools.
-COPY Cargo.toml Cargo.lock build.rs ./
+# Copy the build inputs explicitly so a source edit does not invalidate the
+# downloaded tools. Copying `crates` replaces the server scripts with the full
+# sources, so normalize their line endings again before running them.
+COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
-COPY src ./src
-COPY migrations ./migrations
-COPY site ./site
-COPY wepics-paths ./wepics-paths
-COPY wepics-protocol ./wepics-protocol
-# The workspace lists the launcher and desktop app even though the server image
-# does not build them; Cargo needs every member manifest to resolve the
-# workspace.
-COPY wepics-launcher/Cargo.toml ./wepics-launcher/Cargo.toml
-COPY wepics-launcher/build.rs ./wepics-launcher/build.rs
-COPY wepics-launcher/src ./wepics-launcher/src
-COPY wepics-app/Cargo.toml ./wepics-app/Cargo.toml
-COPY wepics-app/build.rs ./wepics-app/build.rs
-COPY wepics-app/src ./wepics-app/src
+COPY assets ./assets
+COPY crates ./crates
+# The workspace lists every member even though the server image does not build
+# the desktop app, launcher or installer; Cargo needs all member manifests to
+# resolve the workspace. The web stage supplies the generated site bundle.
+COPY --from=web /src/crates/server/site ./crates/server/site
+RUN sed -i 's/\r$//' crates/server/scripts/*.sh
 
 # cargo-tools.sh points the linker (and the rpath baked into the binary) at the
-# bundled tools/vips/lib, so the release binary matches the runtime layout.
-RUN bash scripts/cargo-tools.sh build --release --locked
+# bundled crates/server/tools/sources/vips/lib, so the release binary matches
+# the runtime layout.
+RUN bash crates/server/scripts/cargo-tools.sh build --release --locked
 
 # ---------------------------------------------------------------------------
 # Runtime: only the server, the frontend and the bundled media tools.
@@ -83,8 +91,11 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=build /src/target/release/wepics-server /app/wepics-server
-COPY --from=build /src/site /app/site
-COPY --from=build /src/runtime/tools /app/tools
+COPY LICENSE /app/LICENSE
+COPY --from=build /src/crates/server/site /app/site
+COPY --from=build /src/crates/server/tools/ffmpeg /app/tools/ffmpeg
+COPY --from=build /src/crates/server/tools/vips /app/tools/vips
+COPY --from=build /src/crates/server/tools/LICENSES /app/tools/LICENSES
 
 RUN mkdir -p /home/wepics /data /media \
     && chown -R wepics:wepics /home/wepics /data /media

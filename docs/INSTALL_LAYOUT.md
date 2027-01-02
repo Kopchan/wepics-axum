@@ -19,13 +19,14 @@ resolution model used by the launcher and the server.
     standard fallbacks.
   - macOS: `~/Applications`, `~/Library/Application Support`, `Caches`, `Logs`,
     `LaunchAgents`; system equivalents under `/Library` and `/private/var/run`.
-- A shared `paths.rs` abstraction hides OS conventions and leaves room for
-  sandboxed variants (MSIX/AppX, Flatpak, Snap, macOS App Sandbox).
+- A shared path resolver in `crates/paths` hides OS conventions and leaves
+  room for sandboxed variants (MSIX/AppX, Flatpak, Snap, macOS App Sandbox).
 - The old "everything in one folder" layout stays supported. In that layout
   the launcher config is `<root>/data/config/launcher.toml`.
 - `public/` is no longer used as a directory name. The default site files are
   `site/` (or `Site/` in installed Windows/macOS layouts); user overrides live
-  in `site-override/` (`SiteOverride/` in installed Windows/macOS layouts).
+  in `<data>/site-override/` (`<data>/SiteOverride/` in installed
+  Windows/macOS layouts).
 - Installed layouts use UpperCamelCase folder names on Windows and macOS and
   kebab-case on Linux. The all-in-one/portable layout uses lowercase
   kebab-case folder names on every OS, including `shims/`.
@@ -327,7 +328,6 @@ layout are lowercase kebab-case on every OS.
     wepics-server(.exe)
     wepics-launcher(.exe)       legacy name: wepics.exe
     site/                       default site resources
-    site-override/              user overrides of default site files
     tools/                      ffmpeg/vips/LICENSES
     shims/                      optional PATH integration
         # Windows:
@@ -346,6 +346,7 @@ layout are lowercase kebab-case on every OS.
         media/                  default internal media root
             .wepics/index.db
             users/<id>/.wepics/index.db
+        site-override/          user overrides of default site files
         certificate/{cert,key}.pem
         cache/{thumbs,transc,frames,site}/
         logs/
@@ -370,6 +371,25 @@ Backward compatibility:
 - On Linux/macOS the links in `shims/` are relative symlinks; on Windows they
   are `.cmd` wrappers. Only `shims/` is added to PATH when PATH integration is
   enabled.
+
+## Development checkout
+
+Development keeps local state under `crates/server/` so the repository root
+stays free of runtime folders:
+
+```text
+crates/server/data/          config, SQLite database, media, cache, logs, run and
+                             data/site-override/
+crates/server/migrations/    shared SQLite schema migrations
+crates/server/site/          generated frontend bundle from `web/` (ignored)
+crates/server/tools/         staged FFmpeg/vips/LICENSES (ignored)
+crates/server/tools/sources/ downloaded media tool sources and cache (ignored)
+web/                         frontend sources (Vue + Vite, pnpm)
+```
+
+The server and launcher resolve this layout automatically when started from
+the repository root, treating `crates/server/` as the portable application
+root.
 
 ## Path resolution order
 
@@ -401,11 +421,11 @@ apply (`--path-data`, `--path-media`, `--path-cache`, `--path-database`,
 `--path-config`). Relative paths in all-in-one mode resolve against the
 application root; absolute paths are used as-is.
 
-## Shared `paths.rs` abstraction
+## Shared path resolver
 
-Both the launcher and the server should use one path-resolution module, for
-example `paths.rs`, with a pure resolver that takes the executable path,
-environment variables, and optional config hints:
+The launcher, installer and server share the path resolver in
+`crates/paths` (`wepics-paths`), with a pure resolver that takes the executable
+path, environment variables, and optional config hints:
 
 ```rust
 enum Backend {
@@ -478,9 +498,10 @@ struct AppPaths {
 ## Implementation plan
 
 1. **Path abstraction**
-   - Add `paths.rs` with `Backend`, `AppPaths`, `resolve_paths`, XDG env
-     handling (absolute-only), Windows Known Folder lookup with env fallback,
-     macOS Library paths, and all-in-one/portable discovery.
+   - Add `crates/paths` (`wepics-paths`) with `Backend`, `AppPaths`,
+     `resolve_paths`, XDG env handling (absolute-only), Windows Known Folder
+     lookup with env fallback, macOS Library paths, and all-in-one/portable
+     discovery.
    - Add unit tests for XDG overrides/defaults, legacy fallbacks, portable
      mode, Windows/macOS path fixtures, and future sandbox backends.
 2. **Layout split**
@@ -494,8 +515,8 @@ struct AppPaths {
    - Rename launcher binary to `wepics-launcher` (legacy `wepics` accepted on
      update/uninstall and in all-in-one).
    - Use `site/` (`Site/`) for default web/site resources and
-     `site-override/` (`SiteOverride/`) for overrides; remove `public/` from
-     code, docs and packaging.
+     `<data>/site-override/` (`<data>/SiteOverride/`) for overrides; remove
+     `public/` from code, docs and packaging.
    - Rename server config to `server.toml` with legacy `config.toml` fallback.
    - Reserve `.wepics` and `Users` in media paths/indexer/API.
 4. **Local-user installer (primary) and system installer**
@@ -519,7 +540,7 @@ struct AppPaths {
 6. **Packaging/CI**
    - Stop shipping `wepics-get.exe` in portable archives/installed folders.
    - Update `cargo packager` binary/resource metadata and release workflow for
-     `wepics-launcher`, `site/`, `site-override/`, `server.toml` and new asset
-     layouts.
+     `wepics-launcher`, `site/`, `data/site-override/`, `server.toml` and new
+     asset layouts.
    - Update docs (`README.md`, `docs/CONFIGURATION.md`) and add migration notes
      for existing installations.

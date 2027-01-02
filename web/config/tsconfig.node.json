@@ -1,0 +1,14 @@
+{
+  "include": ["vite.config.ts", "vite.gitinfo.execs.ts", "vite.pwa.manifest.ts", "vite.shared-icons.ts", "../src/config/paths.ts", "../src/config/env.ts"],
+  "compilerOptions": {
+    "composite": true,
+    "noEmit": true,
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "allowJs": false
+  }
+}

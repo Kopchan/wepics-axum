@@ -122,7 +122,7 @@ Local IPC has priority over REST under load:
   tier (local transcode still yields to local image/frame jobs, but outranks a
   REST image thumbnail).
 
-The protocol types and blocking client live in `wepics-protocol`.
+The protocol types and blocking client live in `crates/protocol` (`wepics-protocol`).
 
 ## Desktop app Local mode
 

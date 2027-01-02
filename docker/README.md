@@ -52,9 +52,9 @@ attestation. Verify a download or the image with the
 
 ```bash
 gh attestation verify wepics-server_<version>_linux_x64.AppImage \
-  --repo Kopchan/wepics-axum
+  --repo Kopchan/wepics
 gh attestation verify oci://ghcr.io/kopchan/wepics-server:<version> \
-  --repo Kopchan/wepics-axum
+  --repo Kopchan/wepics
 ```
 
 The GHCR package is private by default. Make it public in the package settings

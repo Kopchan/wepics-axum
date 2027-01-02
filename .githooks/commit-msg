@@ -105,19 +105,22 @@ for path in "${changed_files[@]}"; do
     *.md)
       has_docs=1
       ;;
-    migrations/*)
+    crates/server/migrations/*)
       has_migrations=1
       ;;
-    tests/*)
+    crates/server/tests/*|tests/*)
       has_tests=1
       ;;
-    src/*|site/*|wepics-app/*|wepics-launcher/*|wepics-protocol/*|wepics-paths/*)
-      has_app=1
-      ;;
-    .github/*|scripts/*|justfile|Dockerfile|docker/*|compose.yaml|build.rs|.dockerignore|.githooks/*)
+    crates/*/scripts/*)
       has_ci=1
       ;;
-    Cargo.toml|Cargo.lock)
+    crates/server/*|crates/app/*|crates/launcher/*|crates/manager/*|crates/installer/*|crates/protocol/*|crates/paths/*|web/*)
+      has_app=1
+      ;;
+    .github/*|justfile|Justfile|Dockerfile|docker/*|compose.yaml|build.rs|*/build.rs|.dockerignore|.githooks/*)
+      has_ci=1
+      ;;
+    Cargo.toml|Cargo.lock|*/Cargo.toml|*/Cargo.lock)
       has_cargo=1
       ;;
     .cargo/*|.gitattributes|.gitignore|.vscode/*)
@@ -131,7 +134,7 @@ done
 
 has_version_bump=0
 if (( has_cargo == 1 )); then
-  if git diff --cached -U0 -- '*Cargo.toml' | grep -Eq '^[+-][[:space:]]*version[[:space:]]*='; then
+  if git diff --cached -U0 -- Cargo.toml '*/Cargo.toml' | grep -Eq '^[+-][[:space:]]*version[[:space:]]*='; then
     has_version_bump=1
   fi
 fi

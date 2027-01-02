@@ -1,147 +1,17 @@
 [workspace]
-members = ["wepics-paths", "wepics-launcher", "wepics-protocol", "wepics-app"]
-default-members = ["."]
+members = [
+    "crates/paths",
+    "crates/protocol",
+    "crates/app",
+    "crates/server",
+    "crates/manager",
+    "crates/launcher",
+    "crates/installer",
+]
+default-members = ["crates/server"]
 resolver = "3"
 
-[package]
-name = "wepics-server"
+[workspace.package]
 version = "0.4.0"
 edition = "2024"
-
-
-[dependencies]
-wepics-paths = { path = "wepics-paths" }
-wepics-protocol = { path = "wepics-protocol" }
-# --- Web Server & Async Runtime ---
-axum = "0.8"
-axum-server = { version = "0.9", features = ["tls-rustls"] }
-bytes = "1"
-http-body = "1"
-httpdate = "1"
-pin-project-lite = "0.2"
-mime_guess = "2"
-tokio = { version = "1", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
-tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = [
-    "cors",
-    "set-header",
-    "fs",
-    "compression-br",
-    "compression-gzip",
-] }
-
-# --- Database ---
-sqlx = { version = "0.9", default-features = false, features = [
-    "runtime-tokio",
-    "sqlite",
-    "chrono",
-    "macros",
-    "migrate",
-] }
-
-# --- Media & Metadata Indexing ---
-vips = "0.2"
-imagesize = "0.15"
-lofty = "0.25"
-matroska = "0.30"
-mp4parse = "0.17"
-
-# --- Security, Crypto & Hashing ---
-getrandom = "0.4"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
-sha2 = "0.11"
-rcgen = "0.14"
-hmac = "0.13"
-# Password hashing for user accounts.
-argon2 = "0.6.0"
-
-# --- Serialization & Encoding ---
-base64 = "0.23"
-brotli = "9"
-flate2 = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "1"
-
-# --- API Documentation ---
-utoipa = { version = "6.0.0", features = ["chrono"] }
-utoipa-swagger-ui = { version = "10.0.2", features = ["axum", "vendored"] }
-
-# --- General Utilities ---
-chrono = { version = "0.4", features = ["serde"] }
-dashmap = "6.1"
-
-# --- Logging ---
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "ansi", "tracing-log"] }
-tracing-appender = "0.2"
-
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_System_Memory",
-    "Win32_System_Threading",
-] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3"
-lofty = "0.25"
-image = { version = "0.25", default-features = false, features = [
-    "jpeg",
-    "png",
-    "webp",
-] }
-
-
-[target.'cfg(target_os = "windows")'.build-dependencies]
-ico = "0.6"
-image = { version = "0.25", default-features = false, features = ["png"] }
-winresource = "0.1"
-
-
-[package.metadata.winresource]
-ProductName = "Wepics Server"
-FileDescription = "Wepics Server — Media Gallery"
-
-
-[package.metadata.packager]
-product-name = "Wepics Server"
-description = "Wepics Server — Media Gallery"
-identifier = "com.wepics.wepicserv"
-# The launcher is the user-facing binary; the server runs next to it.
-binaries = [
-    { path = "wepics-launcher", main = true },
-    { path = "wepics-server", main = false },
-]
-# The installer copies these next to the binary. `path.site` then resolves to
-# `site` beside the executable, together with the `data` root. `runtime/tools`
-# is built by `just tools-stage` and becomes `tools/ffmpeg` + `tools/vips`.
-resources = [
-    { src = "site", target = "site" },
-    { src = "runtime/tools", target = "tools" },
-]
-icons = [
-    "wepics-launcher/assets/app.ico",
-    "wepics-launcher/assets/app24.png",
-    "wepics-launcher/assets/app32.png",
-    "wepics-launcher/assets/app48.png",
-    "wepics-launcher/assets/app64.png",
-    "wepics-launcher/assets/app96.png",
-    "wepics-launcher/assets/app128.png",
-    "wepics-launcher/assets/app192.png",
-    "wepics-launcher/assets/app256.png",
-    "wepics-launcher/assets/app512.png"
-]
-
-[package.metadata.packager.nsis]
-installer-icon = "wepics-launcher/assets/app.ico"
-template = "wepics-launcher/nsis/installer.nsi"
-installMode = "both"
-languages = ["English"]
+license = "MIT"

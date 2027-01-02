@@ -1,0 +1,43 @@
+{
+  "name": "wepics-vue",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.3.4",
+  "scripts": {
+    "dev": "vite --config config/vite.config.ts",
+    "dev:host": "vite --host --config config/vite.config.ts",
+    "build": "vue-tsc -b config/tsconfig.json && vite build --config config/vite.config.ts --mode production",
+    "preview": "vite preview --config config/vite.config.ts",
+    "typecheck": "vue-tsc -b config/tsconfig.json",
+    "lint": "eslint --config config/eslint.config.js . --fix"
+  },
+  "dependencies": {
+    "@fontsource-variable/roboto-flex": "^5.3.0",
+    "@lucide/vue": "^1.48.0",
+    "@vueuse/components": "^11.0.0",
+    "@vueuse/core": "^10.9.0",
+    "pinia": "^3.0.0",
+    "primevue": "^4.0.0",
+    "vue": "^3.5.0",
+    "vue-router": "^5.2.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@stylistic/eslint-plugin": "^5.10.0",
+    "@types/node": "^24.0.0",
+    "@vitejs/plugin-basic-ssl": "^2.3.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "eslint": "^9.0.0",
+    "eslint-plugin-vue": "^10.0.0",
+    "globals": "^14.0.0",
+    "sass": "^1.72.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.70.0",
+    "vite": "^8.0.0",
+    "vite-plugin-pwa": "^1.3.0",
+    "vue-eslint-parser": "^10.4.1",
+    "vue-tsc": "^3.3.0"
+  }
+}

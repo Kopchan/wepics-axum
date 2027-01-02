@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="site/assets/icon/app.svg" width="112" alt="Wepics Server">
+  <img src="assets/icons/color/app.svg" width="112" alt="Wepics Server">
 </p>
 
 <h1 align="center">Wepics Server</h1>
@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Kopchan/wepics-axum/releases/latest"><img src="https://img.shields.io/github/v/release/Kopchan/wepics-axum?style=flat&amp;logo=github" alt="Latest release"></a>
-  <a href="https://github.com/Kopchan/wepics-axum/actions/workflows/release.yml"><img src="https://github.com/Kopchan/wepics-axum/actions/workflows/release.yml/badge.svg" alt="Release workflow"></a>
+  <a href="https://github.com/Kopchan/wepics/releases/latest"><img src="https://img.shields.io/github/v/release/Kopchan/wepics?style=flat&amp;logo=github" alt="Latest release"></a>
+  <a href="https://github.com/Kopchan/wepics/actions/workflows/release.yml"><img src="https://github.com/Kopchan/wepics/actions/workflows/release.yml/badge.svg" alt="Release workflow"></a>
 </p>
 
 Wepics Server turns a directory tree into a fast, self-hosted media library.
@@ -18,12 +18,14 @@ It indexes images, animations, SVG, video and audio, keeps the catalogue in
 SQLite, generates WebP thumbnails and video previews, and serves a bundled
 SPA/PWA over HTTP or HTTPS.
 
-The server itself is a single Rust binary plus a `site/` frontend. There is
-no external database, message broker or media service to run. Portable builds
-ship an LGPL FFmpeg and a prebuilt libvips beside the executable, so the same
-layout works from a folder, an AppImage, a DMG, an MSI/NSIS installer or the
-Docker image. Portable archives also include the `wepics-launcher` binary,
-the `shims/` command wrappers and a lowercase `site/` directory.
+The server itself is a single Rust binary plus a built `site/` frontend. The
+frontend sources live in `web/` and are compiled into `crates/server/site/` by
+`just web-build`. There is no external database, message broker or media
+service to run. Portable builds ship an LGPL FFmpeg and a prebuilt libvips
+beside the executable, so the same layout works from a folder, an AppImage, a
+DMG, an MSI/NSIS installer or the Docker image. Portable archives also include
+the `wepics-launcher` binary, the `shims/` command wrappers and a lowercase
+`site/` directory.
 
 ## Features
 
@@ -88,7 +90,7 @@ The commands below use the bootstrap script: it downloads `wepics-get` and
 asks for the install directory and options before writing anything to the
 system. Windows also has an interactive NSIS installer; portable archives and
 the older packages are under the spoiler. All links point to the
-[latest GitHub release](https://github.com/Kopchan/wepics-axum/releases/latest).
+[latest GitHub release](https://github.com/Kopchan/wepics/releases/latest).
 
 [`docker/compose.wepics-server.yaml`](docker/compose.wepics-server.yaml) always
 pulls `ghcr.io/kopchan/wepics-server:latest`; use **Download raw file** to save
@@ -98,12 +100,12 @@ it. The release body also contains a version-pinned
 <!-- downloads:start -->
 **Windows**
 ```powershell
-irm https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.ps1 | iex
+irm https://github.com/Kopchan/wepics/releases/latest/download/wepics-get.ps1 | iex
 ```
 
 **Linux / macOS**
 ```bash
-curl -fsSL https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.sh | bash
+curl -fsSL https://github.com/Kopchan/wepics/releases/latest/download/wepics-get.sh | bash
 ```
 
 <details>
@@ -112,8 +114,8 @@ curl -fsSL https://github.com/Kopchan/wepics-axum/releases/latest/download/wepic
 <table>
   <thead><tr><th>Windows x64</th><th>Windows arm64</th></tr></thead>
   <tbody><tr>
-    <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-setup.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
-    <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-setup-arm64.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-setup.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-setup-arm64.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
   </tr></tbody>
 </table>
 
@@ -125,8 +127,8 @@ curl -fsSL https://github.com/Kopchan/wepics-axum/releases/latest/download/wepic
 <table>
   <thead><tr><th>Windows</th><th>Linux / macOS</th></tr></thead>
   <tbody><tr>
-    <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.ps1"><img src="https://img.shields.io/badge/-wepics--get.ps1-5391FE?style=flat&amp;logo=powershell&amp;logoColor=white" alt="ps1"></a></td>
-    <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.sh"><img src="https://img.shields.io/badge/-wepics--get.sh-4EAA25?style=flat&amp;logo=gnu-bash&amp;logoColor=white" alt="sh"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics/releases/latest/download/wepics-get.ps1"><img src="https://img.shields.io/badge/-wepics--get.ps1-5391FE?style=flat&amp;logo=powershell&amp;logoColor=white" alt="ps1"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics/releases/latest/download/wepics-get.sh"><img src="https://img.shields.io/badge/-wepics--get.sh-4EAA25?style=flat&amp;logo=gnu-bash&amp;logoColor=white" alt="sh"></a></td>
   </tr></tbody>
 </table>
 
@@ -145,8 +147,8 @@ curl -fsSL https://github.com/Kopchan/wepics-axum/releases/latest/download/wepic
     </tr>
   </thead>
   <tbody>
-    <tr><th>x64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-server_0.4.0_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-server_0.4.0_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td>&mdash;</td></tr>
-    <tr><th>arm64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-server_0.4.0_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-server_0.4.0_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-server_0.4.0_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td></tr>
+    <tr><th>x64</th><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td>&mdash;</td></tr>
+    <tr><th>arm64</th><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td></tr>
   </tbody>
 </table>
 
@@ -165,8 +167,8 @@ curl -fsSL https://github.com/Kopchan/wepics-axum/releases/latest/download/wepic
     </tr>
   </thead>
   <tbody>
-    <tr><th>x64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-app_0.4.0_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-app_0.4.0_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td>&mdash;</td></tr>
-    <tr><th>arm64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-app_0.4.0_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-app_0.4.0_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-app_0.4.0_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td></tr>
+    <tr><th>x64</th><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td>&mdash;</td></tr>
+    <tr><th>arm64</th><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td></tr>
   </tbody>
 </table>
 
@@ -176,17 +178,17 @@ curl -fsSL https://github.com/Kopchan/wepics-axum/releases/latest/download/wepic
 <summary>Other downloads</summary>
 
 - [compose.wepics-server_0.4.0.yaml](docker/compose.wepics-server.yaml
-- [wepics-get_linux_arm64](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-get_linux_arm64)
-- [wepics-get_linux_x64](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-get_linux_x64)
-- [wepics-get_macos_arm64](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-get_macos_arm64)
-- [wepics-get_windows_arm64.exe](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-get_windows_arm64.exe)
-- [wepics-get_windows_x64.exe](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-get_windows_x64.exe)
-- [wepics-launcher_0.4.0_aarch64.AppImage](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-launcher_0.4.0_aarch64.AppImage)
-- [wepics-launcher_0.4.0_amd64.deb](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-launcher_0.4.0_amd64.deb)
-- [wepics-launcher_0.4.0_arm64.deb](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-launcher_0.4.0_arm64.deb)
-- [wepics-launcher_0.4.0_x86_64.AppImage](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-launcher_0.4.0_x86_64.AppImage)
-- [wepics-server_0.4.0_macos_aarch64.dmg](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-server_0.4.0_macos_aarch64.dmg)
-- [wepics-server_0.4.0_windows_x64_en-US.msi](https://github.com/Kopchan/wepics-axum/releases/download/v0.4.0/wepics-server_0.4.0_windows_x64_en-US.msi)
+- [wepics-get_linux_arm64](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_linux_arm64)
+- [wepics-get_linux_x64](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_linux_x64)
+- [wepics-get_macos_arm64](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_macos_arm64)
+- [wepics-get_windows_arm64.exe](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_windows_arm64.exe)
+- [wepics-get_windows_x64.exe](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_windows_x64.exe)
+- [wepics-launcher_0.4.0_aarch64.AppImage](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-launcher_0.4.0_aarch64.AppImage)
+- [wepics-launcher_0.4.0_amd64.deb](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-launcher_0.4.0_amd64.deb)
+- [wepics-launcher_0.4.0_arm64.deb](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-launcher_0.4.0_arm64.deb)
+- [wepics-launcher_0.4.0_x86_64.AppImage](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-launcher_0.4.0_x86_64.AppImage)
+- [wepics-server_0.4.0_macos_aarch64.dmg](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_macos_aarch64.dmg)
+- [wepics-server_0.4.0_windows_x64_en-US.msi](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_windows_x64_en-US.msi)
 
 </details>
 
@@ -197,8 +199,8 @@ Every download and the container image carry a GitHub build provenance
 attestation. Verify them with the [GitHub CLI](https://cli.github.com):
 
 ```bash
-gh attestation verify <file> --repo Kopchan/wepics-axum
-gh attestation verify oci://ghcr.io/kopchan/wepics-server:0.4.0 --repo Kopchan/wepics-axum
+gh attestation verify <file> --repo Kopchan/wepics
+gh attestation verify oci://ghcr.io/kopchan/wepics-server:0.4.0 --repo Kopchan/wepics
 ```
 
 </details>
@@ -465,7 +467,7 @@ alias, folder name or title.
 ## Development
 
 Commit conventions, required checks and the pull request flow are described in
-[CONTRIBUTING.md](docs/CONTRIBUTING.md).
+[docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
 ### Environment setup
 
@@ -475,47 +477,75 @@ recipes then install the rest of the toolchain.
 
 ```bash
 just setup-dev   # Rust (if missing), libvips, FFmpeg/ffprobe, cargo-audit, cargo-outdated, cargo-packager
-just doctor-dev  # verify Rust, cargo-packager and the media tools
+just doctor-dev  # verify Rust, cargo-packager, Node/pnpm and the media tools
 ```
+
+The frontend in `web/` requires Node.js 22+, pnpm (`corepack enable`) and
+`just web-install`. Run it locally with `just web-dev` and build it with
+`just web-build`; the output goes to `crates/server/site/`.
 
 For a runtime-only machine:
 
 ```bash
 just setup       # libvips + FFmpeg/ffprobe
-just tools       # download LGPL FFmpeg + prebuilt libvips into tools/, verify and stage
+just tools       # download LGPL FFmpeg + prebuilt libvips sources into crates/server/tools/sources/, verify and stage into crates/server/tools/
 ```
 
 `just setup-dev` uses `winget`/`scoop` on Windows, `brew` on macOS and `apt` on
 Linux. Review the recipes if you prefer to install packages manually. Recipes
-that compile or run the server (`dev`, `prod`, `build`, `test`, `deps-build`)
-go through `scripts/cargo-tools.*`, which points the build at `tools/vips`
-when that directory contains a libvips library and otherwise uses the system
-installation.
+that build, run or test the server or the full workspace (`server-dev`,
+`server-prod`, `server-build`, `server-dist`, `build`, `test`, `server-test`,
+`deps-build`, and `launcher-build`) go through `crates/server/scripts/cargo-tools.*`, which
+points the build at `crates/server/tools/sources/vips` when that directory
+contains a libvips library and otherwise uses the system installation. The app
+and installer build recipes use plain `cargo`.
 
 ### Main recipes
+
+The root `justfile` loads the package justfiles as private native modules
+(`backend`, `desktop`, `web`). Prefixed recipes in the root are compatibility
+wrappers for `backend::*`, `desktop::*` and `web::*`, grouped by the standard
+categories. The modules stay callable directly (for example
+`just backend::dev` or `just --list backend`). Root aliases `just app` and
+`just server` map to `app-run` and `server-run`.
 
 | Recipe | What it does |
 | --- | --- |
 | `just` | List recipes. |
-| `just dev` | Build and run in development mode. |
-| `just prod` | Build and run in release mode. |
-| `just launch [args]` | Run the already-built release binary; arguments are passed through. |
-| `just launch-dev [args]` | Run the already-built debug binary. |
-| `just cli [args]` | Run the release CLI; no arguments prints `--help`. |
-| `just cli-dev [args]` | Run the debug CLI; no arguments prints `--help`. |
-| `just wepics [args]` | Run the built launcher; arguments are passed through. |
+| `just dev [args]` | Build and run the server and desktop app together in development mode; Ctrl+C stops both. |
+| `just prod [args]` | Build and run the server and desktop app together in release mode; Ctrl+C stops both. |
+| `just run [args]` | Run the built release server and desktop app together without rebuilding; Ctrl+C stops both. |
+| `just run-dev [args]` | Run the built debug server and desktop app together without rebuilding; Ctrl+C stops both. |
+| `just build [--data-dir=<path>]` | Build the web client and all Rust workspace release binaries. |
+| `just check` | Type-check the full workspace. |
+| `just check-all` | Type-check all workspace targets (tests, examples, ...). |
+| `just test` | Run the full workspace test suite. |
+| `just lint` | Run Clippy on the full workspace with warnings denied. |
+| `just package` | Package the built server and desktop app separately. |
+| `just dist [--data-dir=<path>]` | Build the full release and package both server and app. |
+| `just web-install` | Install web dependencies from the frozen pnpm lockfile. |
+| `just web-dev` / `just web-dev-host` | Run the Vite development server locally or exposed on the LAN. |
+| `just web-build` | Install web dependencies and build `crates/server/site/`. |
+| `just web-preview` | Preview the built web client; `just web-run` is an alias. |
+| `just web-typecheck` / `just web-lint` | Type-check or lint the web client. |
+| `just server-dev` / `just server-prod` | Build and run only the server in development/release mode. |
+| `just server-build [--data-dir=<path>]` | Build the server release binary. |
+| `just server-run [args]` / `just server-run-dev [args]` | Run the already-built release/debug server binary (`server-run` is a root wrapper for `backend::run`). |
+| `just server-cli [args]` / `just server-cli-dev [args]` | Run the release/debug server CLI; no arguments prints `--help`. |
+| `just server-package` | Package the built server and launcher with `cargo-packager`. |
+| `just server-dist [--data-dir=<path>]` | Build the server, launcher and web bundle, then package the server without the app. |
+| `just app-dev` / `just app-prod` | Build and run only the desktop app in development/release mode. |
+| `just app-build` | Build the desktop app release binary. |
+| `just app-run [args]` / `just app-run-dev [args]` | Run the already-built release/debug app binary (`app-run` is a root wrapper for `desktop::run`). |
+| `just app-package` | Package the built desktop app as a portable archive in `dist/`. |
+| `just app-dist` | Build the desktop app and package it as a portable archive. |
+| `just launcher-build` | Build the launcher release binary. |
+| `just launcher-run [args]` | Run the built release launcher; arguments are passed through; `just launcher` is an alias. |
+| `just installer-build` | Build the `wepics-get` installer release binary. |
 | `just wepics-get [args]` | Run the built interactive installer. |
-| `just launcher` | Build only the launcher and installer binaries. |
-| `just build [--data-dir=<path>]` | Build the release workspace (server and launcher). |
-| `just check` | Type-check the main code. |
-| `just check-all` | Type-check all targets (tests, examples, ...). |
-| `just test` | Run the full test suite. |
-| `just lint` | Run Clippy with warnings denied. |
 | `just tools` | Fetch, verify and stage the portable media toolchain. |
-| `just package` | Package the already-built release. |
-| `just dist [--data-dir=<path>]` | Build the release and package it. |
 | `just doctor` | Check the production media environment. |
-| `just doctor-dev` | Check Rust, packaging and media tools. |
+| `just doctor-dev` | Check Rust, packaging, Node/pnpm and media tools. |
 
 ### Full recipe reference
 
@@ -523,61 +553,105 @@ Below are the public recipes from `justfile`. Recipes whose names start with
 `_` are private OS-specific implementation details; use the public recipe
 instead.
 
-**Development and run**
+**Combined**
 
 | Recipe | Description |
 | --- | --- |
-| `dev` | Run the application in development mode. |
-| `prod` | Run the application in release mode. |
-| `launch [args]` | Run `target/release/wepics-server` without rebuilding. |
-| `launch-dev [args]` | Run `target/debug/wepics-server` without rebuilding. |
-| `cli [args]` | Run the release binary as a CLI; no arguments prints help. |
-| `cli-dev [args]` | Run the debug binary as a CLI; no arguments prints help. |
-
-**Build and distribution**
-
-| Recipe | Description |
-| --- | --- |
-| `build [--data-dir=<path>]` | Build the release binary. The optional `WEPICS_DATA_DIR` sets the compiled-in default data directory. |
-| `package` | Package the release with `cargo-packager`; `runtime/tools` becomes `tools` beside the executable. |
+| `dev [args]` | Build and run the server and desktop app together in development mode via `crates/app/scripts/dev.*`; Ctrl+C stops both. |
+| `prod [args]` | Build and run the server and desktop app together in release mode via `crates/app/scripts/dev.*`; Ctrl+C stops both. |
+| `run [args]` | Run the built release server and desktop app together without rebuilding via `crates/app/scripts/dev.*`; Ctrl+C stops both. |
+| `run-dev [args]` | Run the built debug server and desktop app together without rebuilding via `crates/app/scripts/dev.*`; Ctrl+C stops both. |
+| `build [--data-dir=<path>]` | Build the web client and all Rust workspace release binaries. The optional `WEPICS_DATA_DIR` sets the compiled-in default data directory for the server. |
+| `package` | Package the built server (`server-package`) and app (`app-package`) separately. |
 | `dist [--data-dir=<path>]` | `build` followed by `package`. |
+
+**Server**
+
+| Recipe | Description |
+| --- | --- |
+| `server-dev` | Build and run only the server in development mode. |
+| `server-prod` | Build and run only the server in release mode. |
+| `server-run [args]` | Run `target/release/wepics-server` without rebuilding (root wrapper for `backend::run`). |
+| `server-run-dev [args]` | Run `target/debug/wepics-server` without rebuilding. |
+| `server-cli [args]` | Run the release server binary as a CLI; no arguments prints help. |
+| `server-cli-dev [args]` | Run the debug server binary as a CLI; no arguments prints help. |
+| `server-build [--data-dir=<path>]` | Build the server release binary. |
+| `server-package` | Package the built server and launcher with `cargo-packager`; the staged `crates/server/tools/{ffmpeg,vips,LICENSES}` entries become `tools/` beside the executable. |
+| `server-dist [--data-dir=<path>]` | `server-build`, `launcher-build`, `web-build` and `server-package` without the app. |
+
+**App**
+
+| Recipe | Description |
+| --- | --- |
+| `app-dev` | Build and run only the desktop app in development mode. |
+| `app-prod` | Build and run only the desktop app in release mode. |
+| `app-build` | Build the desktop app release binary `target/release/wepics`. |
+| `app-run [args]` | Run the built release app without rebuilding (root wrapper for `desktop::run`). |
+| `app-run-dev [args]` | Run the built debug app without rebuilding. |
+| `app-package` | Package the built app as `dist/wepics-app_<version>_portable_<platform>_<arch>.zip` or `.tar.gz` with `wepics` and `LICENSE`. |
+| `app-dist` | `app-build` followed by `app-package`. |
+
+**Web**
+
+| Recipe | Description |
+| --- | --- |
+| `web-install` | Install web dependencies from the frozen pnpm lockfile (root `Dependencies` group). |
+| `web-dev` | Run the Vite development server. |
+| `web-dev-host` | Run the Vite development server exposed on the LAN. |
+| `web-build` | Install pnpm dependencies and build the Vue client into `crates/server/site/`. |
+| `web-preview` | Preview the built web client (`web-run` alias). |
+| `web-typecheck` | Type-check the web client. |
+| `web-lint` | Lint the web client. |
+
+**Launcher and installer**
+
+| Recipe | Description |
+| --- | --- |
+| `launcher-build` | Build the launcher release binary. |
+| `launcher-run [args]` | Run the built release launcher without rebuilding; arguments are passed through (`launcher` alias). |
+| `installer-build` | Build the `wepics-get` installer release binary. |
+| `wepics-get [args]` | Run the built interactive installer without rebuilding. |
 
 **Media tools**
 
 | Recipe | Description |
 | --- | --- |
-| `tools-fetch` | Download LGPL FFmpeg and prebuilt libvips into `tools/`. |
+| `tools-fetch` | Download LGPL FFmpeg and prebuilt libvips into `crates/server/tools/sources/`. |
 | `tools-check` | Verify the tools and reject GPL/nonfree FFmpeg builds. |
-| `tools-stage` | Copy the tools and LGPL texts into `runtime/tools/` for packaging. |
+| `tools-stage` | Stage FFmpeg, libvips and the LGPL texts directly into `crates/server/tools/`. |
 | `tools` | Run `tools-fetch`, `tools-check` and `tools-stage`. |
 
 **Code quality and testing**
 
 | Recipe | Description |
 | --- | --- |
-| `check` | `cargo check` for the main code. |
-| `check-all` | `cargo check --all-targets`. |
-| `test` | Run the full test suite through the tool-aware Cargo wrapper. |
-| `lint` | Clippy with `-D warnings` on all targets and features. |
+| `check` | `cargo check --workspace`. |
+| `check-all` | `cargo check --workspace --all-targets`. |
+| `test` | Run the full workspace test suite through the tool-aware Cargo wrapper. |
+| `lint` | Clippy across the workspace with `-D warnings` on all targets and features. |
+| `server-check` / `server-check-all` | Type-check the server crate / all server targets. |
+| `server-test` / `server-lint` | Run server tests / Clippy on the server crate. |
+| `app-check` / `app-check-all` | Type-check the app crate / all app targets. |
+| `app-test` / `app-lint` | Run app tests / Clippy on the app crate. |
 
 **Dependencies**
 
 | Recipe | Description |
 | --- | --- |
 | `fetch` | Download dependencies without compiling. |
-| `deps-build` | Pre-compile dependencies with `cargo test --no-run`. |
+| `deps-build` | Pre-compile workspace dependencies with `cargo test --workspace --no-run`. |
 | `deps-check` | Check for newer compatible versions in `Cargo.lock`. |
 | `outdated` | Check for major updates in `Cargo.toml`. |
 | `audit` | Check `Cargo.lock` for known RustSec vulnerabilities. |
 | `update` | Update compatible dependency versions in `Cargo.lock`. |
-| `tree` | Print the dependency graph. |
+| `tree` | Print the workspace dependency graph. |
 
 **Environment diagnostics and setup**
 
 | Recipe | Description |
 | --- | --- |
 | `doctor` | Check `vips`, `ffmpeg` and `ffprobe`. |
-| `doctor-dev` | Check Rust, `cargo-packager` and the media tools. |
+| `doctor-dev` | Check Rust, `cargo-packager`, Node/pnpm and the media tools. |
 | `setup` | Install the production media handlers. |
 | `setup-dev` | Install Rust, media handlers, audit tools, the packager and git hooks. |
 | `setup-git-hooks` | Configure `.githooks` as the repository hooks path. |
@@ -588,36 +662,121 @@ instead.
 | `setup-audit-tools` | Install `cargo-audit` and `cargo-outdated`. |
 | `setup-packager` | Install `cargo-packager`. |
 
+### Package-local justfiles and modules
+
+`crates/server/justfile`, `crates/app/justfile` and `web/justfile` are the
+canonical sources for their package recipes, written without the package
+prefix (`dev`, `build`, `test`, ...). The root justfile loads them as private
+modules `backend`, `desktop` and `web`, so the root `just` listing shows flat
+prefixed compatibility wrappers grouped by the standard categories
+(`Development & Run`, `Build & Distribution`, ...). Modules remain callable
+directly:
+
+```bash
+just backend::dev
+just desktop::build
+just web::build
+just --list backend
+just --list desktop
+just --list web
+```
+
+Root recipes such as `build`, `package` and `dist` reference module recipes
+(for example `web::build`, `backend::package`, `desktop::package`), while the
+prefixed root recipes (`server-*`, `app-*`, `web-*`) forward to the module
+recipes.
+
+Root examples:
+
+```bash
+just                         # grouped root list with prefixed compatibility recipes
+just --list backend          # server module recipes without the prefix
+just run-dev                 # run the built debug server and desktop app together
+just server                  # alias for server-run
+just app                     # alias for app-run
+just launcher                # alias for launcher-run
+just web-run                 # alias for web-preview
+just backend::dev            # call a module recipe directly
+```
+
+Inside `crates/server`, `crates/app` and `web`, the local justfiles work
+directly with unprefixed recipes and the same standard categories; root
+combined recipes are not available there:
+
+```bash
+# from crates/server
+just dev
+just run-dev
+just build
+just package
+just dist
+just test
+just lint
+
+# from crates/app
+just dev
+just prod
+just build
+just run
+just package
+just dist
+
+# from web/
+just install
+just dev
+just dev-host
+just build
+just preview
+just run
+just typecheck
+just lint
+```
+
+Cross-package recipes stay available as hidden forwarding recipes with
+explicit prefixes: from `crates/server` or `crates/app` you can run `just web-*`
+and the other Rust package recipes, and from `web` you can run `just server-*`
+and `just app-*`. They are intentionally omitted from `just --list`:
+
+```bash
+# from crates/server
+just web-typecheck
+just app-build
+
+# from crates/app
+just web-typecheck
+just server-build
+
+# from web/
+just server-test
+just app-check
+```
+
 ### Project structure
 
 ```text
-src/
-  main.rs            process startup: config, logging, SQLite, HTTP/HTTPS, graceful shutdown
-  lib.rs             public module tree used by the binary and integration tests
-  state.rs           AppState: database pool, config, signing secret and job hubs
-  error.rs           AppError -> JSON HTTP response
-  cors.rs            CORS policy
-
-  config/            layered config, validation, startup report, tools, TLS and log config
-  controllers/       page/SPA rendering, health, and v1 API/file/preview/transcode handlers
-  routes/            axum routers for `/api/v1`, `/file/v1`, `/thumb/v1`, `/transc/v1`
-  models/            albums, media rows, types and natural sorting
-  resolvers/         album and media lookups used by handlers
-  indexer.rs         recursive filesystem scan, hashing, metadata, classification and sync
-
-  hubs/              index progress, priority preview scheduler, shared thumbnail/transcode jobs
-  helpers/           thumbnails, video probing, animation detection, hashes, pagination, signed links
-  layers/            static compression cache
-  logging/           tracing init, sinks, text/json/csv/tabbed formats and the access log
-
-migrations/          SQLite schema migrations, applied on startup
-site/                built SPA/PWA, icons and service worker
-wepics-paths/        shared OS/user/portable path resolution
-wepics-launcher/     `wepics-launcher`: install, run, setup, CLI passthrough and tray
+Cargo.toml           virtual Cargo workspace (`version`/`edition` in [workspace.package])
+assets/
+  icons/             shared icon set: color for app/web/installer, mono for server/launcher
+crates/
+  server/            `wepics-server` crate
+    src/             process startup, config, API, indexer, hubs, logging and helpers
+    tests/           integration tests
+    migrations/      SQLite schema migrations, applied on startup
+    scripts/         Cargo wrapper, media tool fetch/stage helpers and LGPL licenses
+    data/            local dev config, database, media, cache, logs (ignored)
+    site/            generated SPA/PWA bundle from `web/` (ignored)
+    tools/           staged FFmpeg/vips/LICENSES plus `sources/` downloads (ignored)
+  app/               `wepics-app` crate, binary `wepics` (desktop app)
+    scripts/         combined server+app dev runner and portable app packaging helpers
+  manager/           `wepics-manager` shared library for install, setup, storage, engine, tray helpers and UI
+  launcher/          `wepics-launcher` binary, CLI/menu/tray
+  installer/         `wepics-get` binary, NSIS installer template and release bootstrap scripts
+  protocol/          IPC protocol types and blocking client
+  paths/             shared OS/user/portable path resolution
+web/                 frontend sources (Vue + Vite, pnpm)
+.github/scripts/     release tables, release notes and README update helpers
 docker/              Dockerfile, build/pinned/latest compose files and Docker docs
-scripts/             toolchain download, Cargo wrapper, release/README tables
-tests/               integration tests
-docs/                configuration, media tools and example screenshots
+docs/                configuration, installation layout, media tools and screenshots
 ```
 
 The request flow is `routes/` → `controllers/` → `resolvers/` / `models/`.
@@ -636,14 +795,18 @@ drain.
 
 ### Releases and tests
 
-`just test` runs the unit tests and the integration tests in `tests/` (each
-integration section uses temporary directories and its own database). `just
-lint` is the same strict Clippy run used in CI.
+`just test` runs the workspace unit tests and the integration tests in
+`crates/server/tests/` (each integration section uses temporary directories and
+its own database). `just lint` is the same strict Clippy run used in CI.
 
 The release workflow in `.github/workflows/release.yml` publishes when the
 version in `Cargo.toml` has no `v<version>` tag; on other pushes it only runs
 the tests. It builds natively on Linux x64/arm64, Windows x64/arm64 and Apple
 Silicon macOS, creates the installers and portable archives, builds the
 multi-arch Docker image, publishes attestations, generates the release
-download matrix with `scripts/release-table.sh`, and refreshes the README
+download matrix with `.github/scripts/release-table.sh`, and refreshes the README
 download links to the new native assets.
+
+## License
+
+[MIT](LICENSE)

@@ -1,6 +1,11 @@
 /target
-/data
-/media
-/wepics-data
-/tools
-/runtime
+/crates/server/data/
+/crates/server/site/
+/crates/server/tools/
+/media/
+TODO.md
+/dist/
+/verify/results/
+/verify/hyperv/config.json
+/verify/hyperv/.cache/
+verify/

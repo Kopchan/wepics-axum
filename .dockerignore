@@ -14,3 +14,10 @@ compose.yaml
 docker
 *.md
 *.log
+crates/server/data
+crates/server/site
+crates/server/tools
+crates/server/tests
+web/node_modules
+web/dist
+web/dev-dist

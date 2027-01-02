@@ -1,21 +1,44 @@
 # Use PowerShell on Windows, default sh on Linux/macOS
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 
+# Server package recipes.
+[private]
+mod backend 'crates/server/justfile'
+# Desktop app package recipes.
+[private]
+mod desktop 'crates/app/justfile'
+# Web client package recipes.
+[private]
+mod web 'web/justfile'
+
 # Variables
-# Cargo wrapper: uses tools/vips when present, otherwise the system libvips.
+# Cargo wrapper: uses crates/server/tools/sources/vips when present, otherwise the system libvips.
 cargo_cmd := if os_family() == "windows" {
-  'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + justfile_directory() + '/scripts/cargo-tools.ps1"'
+  'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + justfile_directory() + '/crates/server/scripts/cargo-tools.ps1"'
 } else {
-  'bash "' + justfile_directory() + '/scripts/cargo-tools.sh"'
+  'bash "' + justfile_directory() + '/crates/server/scripts/cargo-tools.sh"'
 }
 
 # Built binaries and direct invocation (no rebuild).
 bin_ext := if os_family() == "windows" { ".exe" } else { "" }
-release_cli := justfile_directory() + "/target/release/wepics-server" + bin_ext
-debug_cli := justfile_directory() + "/target/debug/wepics-server" + bin_ext
-release_run := if os_family() == "windows" { "& '" + release_cli + "'" } else { "'" + release_cli + "'" }
-debug_run := if os_family() == "windows" { "& '" + debug_cli + "'" } else { "'" + debug_cli + "'" }
 target_release := justfile_directory() + "/target/release"
+release_launcher := target_release + "/wepics-launcher" + bin_ext
+release_installer := target_release + "/wepics-get" + bin_ext
+launcher_run := if os_family() == "windows" { "& '" + release_launcher + "'" } else { "'" + release_launcher + "'" }
+installer_run := if os_family() == "windows" { "& '" + release_installer + "'" } else { "'" + release_installer + "'" }
+
+# Combined server + app dev runner.
+dev_runner := if os_family() == "windows" {
+  'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + justfile_directory() + '/crates/app/scripts/dev.ps1" -Mode '
+} else {
+  'bash "' + justfile_directory() + '/crates/app/scripts/dev.sh" '
+}
+
+# Short aliases for the release run recipes.
+alias server := server-run
+alias app := app-run
+alias launcher := launcher-run
+alias web-run := web-preview
 
 # List available recipes by default
 [private]
@@ -23,84 +46,169 @@ default:
   @just --list --unsorted
 
 
-# --- Development & Run ---
+# --- Combined (workspace / product) ---
 
-# Build and run the application in development mode
+# Build and run the server and desktop app together in development mode
 [group: 'Development & Run']
-dev:
-  @{{ cargo_cmd }} run
+dev *args:
+  @{{ dev_runner }}dev{{ if args == "" { "" } else { " " + args } }}
 
-# Build and run the application in release mode
+# Build and run the server and desktop app together in release mode
+[group: 'Production & Run']
+prod *args:
+  @{{ dev_runner }}prod{{ if args == "" { "" } else { " " + args } }}
+
+# Run the built release server and desktop app together without rebuilding
+[group: 'Production & Run']
+run *args:
+  @{{ dev_runner }}run{{ if args == "" { "" } else { " " + args } }}
+
+# Run the built debug server and desktop app together without rebuilding
 [group: 'Development & Run']
-prod:
-  @{{ cargo_cmd }} run --release
+run-dev *args:
+  @{{ dev_runner }}run-dev{{ if args == "" { "" } else { " " + args } }}
 
-# Run the built release binary without rebuilding; arguments are passed through
-[group: 'Development & Run']
-launch *args:
-  @{{ if args == "" { release_run } else { release_run + " " + args } }}
-
-# Run the built debug binary without rebuilding; arguments are passed through
-[group: 'Development & Run']
-launch-dev *args:
-  @{{ if args == "" { debug_run } else { debug_run + " " + args } }}
-
-# Run the release CLI; no arguments prints --help
-[group: 'Development & Run']
-cli *args:
-  @{{ if args == "" { release_run + " --help" } else { release_run + " " + args } }}
-
-# Run the debug CLI; no arguments prints --help
-[group: 'Development & Run']
-cli-dev *args:
-  @{{ if args == "" { debug_run + " --help" } else { debug_run + " " + args } }}
-
-
-# --- Build & Distribution ---
-
-# Build release binaries (server + launcher)
+# Build the full release: web client and all Rust workspace binaries
 [group: 'Build & Distribution']
 [arg("WEPICS_DATA_DIR", long="data-dir")]
-build $WEPICS_DATA_DIR="":
+build $WEPICS_DATA_DIR="": web::build
   @{{ cargo_cmd }} build --release --workspace
 
-# Build only the launcher in release mode
+# Package the built server and desktop app separately
 [group: 'Build & Distribution']
-launcher:
-  @{{ cargo_cmd }} build --release -p wepics-launcher
+package: backend::package desktop::package
 
-# Run the built launcher without rebuilding; arguments are passed through
-[group: 'Development & Run']
-wepics *args:
-  @{{ if os_family() == "windows" { "& '" + target_release + "/wepics-launcher.exe'" + (if args == "" { "" } else { " " + args }) } else { "'" + target_release + "/wepics-launcher'" + (if args == "" { "" } else { " " + args }) } }}
-
-# Run the built interactive installer without rebuilding
-[group: 'Development & Run']
-wepics-get *args:
-  @{{ if os_family() == "windows" { "& '" + target_release + "/wepics-get.exe'" + (if args == "" { "" } else { " " + args }) } else { "'" + target_release + "/wepics-get'" + (if args == "" { "" } else { " " + args }) } }}
-
-# Package the installer
-[group: 'Build & Distribution']
-package:
-  @cargo packager --release
-
-# Build release binary and package the installer
+# Build the full release and package both server and app
 [group: 'Build & Distribution']
 [arg("WEPICS_DATA_DIR", long="data-dir")]
 dist $WEPICS_DATA_DIR="": (build WEPICS_DATA_DIR) package
 
 
+# --- Launcher & installer ---
+
+# Build the launcher release binary
+[group: 'Build & Distribution']
+launcher-build:
+  @{{ cargo_cmd }} build --release -p wepics-launcher
+
+# Run the built release launcher without rebuilding; arguments are passed through
+[group: 'Production & Run']
+launcher-run *args:
+  @{{ if args == "" { launcher_run } else { launcher_run + " " + args } }}
+
+# Build the interactive installer release binary
+[group: 'Build & Distribution']
+installer-build:
+  @cargo build --release -p wepics-installer
+
+# Run the built interactive installer without rebuilding
+[group: 'Production & Run']
+wepics-get *args:
+  @{{ if args == "" { installer_run } else { installer_run + " " + args } }}
+
+
+# --- Server package recipes ---
+
+# Build and run the server in development mode
+[group: 'Development & Run']
+server-dev: backend::dev
+
+# Build and run the server in release mode
+[group: 'Production & Run']
+server-prod: backend::prod
+
+# Run the built release server without rebuilding
+[group: 'Production & Run']
+server-run *args: (backend::run args)
+
+# Run the built debug server without rebuilding
+[group: 'Development & Run']
+server-run-dev *args: (backend::run-dev args)
+
+# Run the release server CLI; no arguments prints --help
+[group: 'Production & Run']
+server-cli *args: (backend::cli args)
+
+# Run the debug server CLI; no arguments prints --help
+[group: 'Development & Run']
+server-cli-dev *args: (backend::cli-dev args)
+
+# Build the server release binary
+[group: 'Build & Distribution']
+[arg("WEPICS_DATA_DIR", long="data-dir")]
+server-build $WEPICS_DATA_DIR="": (backend::build WEPICS_DATA_DIR)
+
+# Package the built server and launcher with cargo-packager
+[group: 'Build & Distribution']
+server-package: backend::package
+
+# Build the server, launcher and web bundle, then package the server
+[group: 'Build & Distribution']
+[arg("WEPICS_DATA_DIR", long="data-dir")]
+server-dist $WEPICS_DATA_DIR="": (backend::dist WEPICS_DATA_DIR)
+
+
+# --- App package recipes ---
+
+# Build and run the desktop app in development mode
+[group: 'Development & Run']
+app-dev: desktop::dev
+
+# Build and run the desktop app in release mode
+[group: 'Production & Run']
+app-prod: desktop::prod
+
+# Run the built release app without rebuilding
+[group: 'Production & Run']
+app-run *args: (desktop::run args)
+
+# Run the built debug app without rebuilding
+[group: 'Development & Run']
+app-run-dev *args: (desktop::run-dev args)
+
+# Build the desktop app release binary
+[group: 'Build & Distribution']
+app-build: desktop::build
+
+# Package the built desktop app as a portable archive in dist/
+[group: 'Build & Distribution']
+app-package: desktop::package
+
+# Build the desktop app and package it as a portable archive
+[group: 'Build & Distribution']
+app-dist: desktop::dist
+
+
+# --- Web package recipes ---
+
+# Run the Vite development server
+[group: 'Development & Run']
+web-dev: web::dev
+
+# Run the Vite development server exposed on the LAN
+[group: 'Development & Run']
+web-dev-host: web::dev-host
+
+# Build the web client into crates/server/site
+[group: 'Build & Distribution']
+web-build: web::build
+
+# Preview the built web client
+[group: 'Production & Run']
+web-preview: web::preview
+
+
 # --- Media Tools ---
 
-# Download LGPL FFMpeg and prebuilt libVIPS into tools/
+# Download LGPL FFmpeg and prebuilt libvips sources into crates/server/tools/sources/
 [group: 'Media Tools']
 tools-fetch: (_tools "fetch")
 
-# Verify tools and reject GPL/nonfree FFMpeg builds
+# Verify tools and reject GPL/nonfree FFmpeg builds
 [group: 'Media Tools']
 tools-check: (_tools "check")
 
-# Copy tools into runtime/ so the installer can ship them
+# Stage tools into crates/server/tools/ so the server and installer can use them
 [group: 'Media Tools']
 tools-stage: (_tools "stage")
 
@@ -111,38 +219,82 @@ tools: tools-fetch tools-check tools-stage
 
 # --- Code Quality & Testing ---
 
-# Check main code for compilation errors
+# Type-check the full workspace
 [group: 'Code Quality & Testing']
 check:
-  @cargo check
+  @cargo check --workspace
 
-# Check all targets (main code, tests, examples...) for compilation errors
+# Type-check all workspace targets (tests, examples, ...)
 [group: 'Code Quality & Testing']
 check-all:
   @cargo check --workspace --all-targets
 
-# Run all tests across the workspace
+# Run all workspace tests
 [group: 'Code Quality & Testing']
 test:
   @{{ cargo_cmd }} test --workspace
 
-# Run Clippy linter with strict warnings
+# Run Clippy on the full workspace with strict warnings
 [group: 'Code Quality & Testing']
 lint:
   @cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+# Type-check the server crate
+[group: 'Code Quality & Testing']
+server-check: backend::check
+
+# Type-check all server targets
+[group: 'Code Quality & Testing']
+server-check-all: backend::check-all
+
+# Run server tests
+[group: 'Code Quality & Testing']
+server-test: backend::test
+
+# Run Clippy on the server crate with strict warnings
+[group: 'Code Quality & Testing']
+server-lint: backend::lint
+
+# Type-check the desktop app crate
+[group: 'Code Quality & Testing']
+app-check: desktop::check
+
+# Type-check all desktop app targets
+[group: 'Code Quality & Testing']
+app-check-all: desktop::check-all
+
+# Run desktop app tests
+[group: 'Code Quality & Testing']
+app-test: desktop::test
+
+# Run Clippy on the desktop app crate with strict warnings
+[group: 'Code Quality & Testing']
+app-lint: desktop::lint
+
+# Type-check the web client
+[group: 'Code Quality & Testing']
+web-typecheck: web::typecheck
+
+# Lint the web client
+[group: 'Code Quality & Testing']
+web-lint: web::lint
+
 
 # --- Dependencies ---
+
+# Install web dependencies from the frozen pnpm lockfile
+[group: 'Dependencies']
+web-install: web::install
 
 # Download project dependencies to local cache without compiling
 [group: 'Dependencies']
 fetch:
   @cargo fetch
 
-# Pre-compile all project dependencies (warms up target/ cache)
+# Pre-compile workspace dependencies (warms up target/ cache)
 [group: 'Dependencies']
 deps-build:
-  @{{ cargo_cmd }} test --no-run
+  @{{ cargo_cmd }} test --workspace --no-run
 
 # Check for newer compatible versions in Cargo.lock
 [group: 'Dependencies']
@@ -167,7 +319,7 @@ update:
 # Display the dependency graph
 [group: 'Dependencies']
 tree:
-  @cargo tree
+  @cargo tree --workspace
 
 
 # --- Environment diagnostics ---
@@ -176,7 +328,7 @@ tree:
 [group: 'Environment']
 doctor: _doctor-media
 
-# Check development environment (Rust toolchain, packager, media handlers)
+# Check development environment (Rust, packager, Node/pnpm and media handlers)
 [group: 'Environment']
 doctor-dev: _doctor-media _doctor-dev
 
@@ -203,11 +355,11 @@ setup-git-hooks:
 [group: 'Environment']
 setup-media-handlers: setup-image-handler setup-video-handler
 
-# Install image handler (libVIPS) for thumbnailing static pictures
+# Install image handler (libvips) for thumbnailing static pictures
 [group: 'Environment']
 setup-image-handler: _setup-image-handler
 
-# Install video handler (FFMpeg) for extract metainfo, extract preview frames and preview transcoding
+# Install video handler (FFmpeg) for extracting metadata, preview frames and preview transcoding
 [group: 'Environment']
 setup-video-handler: _setup-video-handler
 
@@ -294,9 +446,9 @@ _doctor-media:
     for cmd in vips ffmpeg ffprobe; do
         if command -v "$cmd" >/dev/null 2>&1; then
             ver=$("$cmd" --version 2>&1 | head -n 1)
-            printf "  \033[32m✓\033[0m %-15s %s\n" "$cmd" "$ver"
+            printf "  \033[32m?\033[0m %-15s %s\n" "$cmd" "$ver"
         else
-            printf "  \033[31m✗\033[0m %-15s NOT FOUND\n" "$cmd"
+            printf "  \033[31m?\033[0m %-15s NOT FOUND\n" "$cmd"
         fi
     done
 
@@ -319,19 +471,19 @@ _doctor-media:
 [private]
 _doctor-dev:
     #!/usr/bin/env bash
-    for cmd in rustc cargo cargo-packager; do
+    for cmd in rustc cargo cargo-packager node pnpm; do
         if command -v "$cmd" >/dev/null 2>&1; then
             ver=$("$cmd" --version 2>&1 | head -n 1)
-            printf "  \033[32m✓\033[0m %-15s %s\n" "$cmd" "$ver"
+            printf "  \033[32m?\033[0m %-15s %s\n" "$cmd" "$ver"
         else
-            printf "  \033[31m✗\033[0m %-15s NOT FOUND\n" "$cmd"
+            printf "  \033[31m?\033[0m %-15s NOT FOUND\n" "$cmd"
         fi
     done
 
 [windows]
 [private]
 _doctor-dev:
-    @foreach ($cmd in @('rustc', 'cargo', 'cargo-packager')) { \
+    @foreach ($cmd in @('rustc', 'cargo', 'cargo-packager', 'node', 'pnpm')) { \
         if (Get-Command $cmd -ErrorAction SilentlyContinue) { \
             $ver = (& $cmd --version 2>&1 | Select-Object -First 1); \
             Write-Host "  [OK]      $($cmd.PadRight(15)) $ver" -ForegroundColor Green \
@@ -346,9 +498,9 @@ _doctor-dev:
 [windows]
 [private]
 _tools mode:
-  @powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\scripts\fetch-tools.ps1" -Mode {{ mode }}
+  @powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\crates\server\scripts\fetch-tools.ps1" -Mode {{ mode }}
 
 [unix]
 [private]
 _tools mode:
-  @bash "{{ justfile_directory() }}/scripts/fetch-tools.sh" {{ mode }}
+  @bash "{{ justfile_directory() }}/crates/server/scripts/fetch-tools.sh" {{ mode }}
