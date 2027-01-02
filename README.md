@@ -100,12 +100,12 @@ it. The release body also contains a version-pinned
 <!-- downloads:start -->
 **Windows**
 ```powershell
-irm https://github.com/Kopchan/wepics/releases/latest/download/wepics-get.ps1 | iex
+irm https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.ps1 | iex
 ```
 
 **Linux / macOS**
 ```bash
-curl -fsSL https://github.com/Kopchan/wepics/releases/latest/download/wepics-get.sh | bash
+curl -fsSL https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.sh | bash
 ```
 
 <details>
@@ -114,8 +114,8 @@ curl -fsSL https://github.com/Kopchan/wepics/releases/latest/download/wepics-get
 <table>
   <thead><tr><th>Windows x64</th><th>Windows arm64</th></tr></thead>
   <tbody><tr>
-    <td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-setup.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
-    <td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-setup-arm64.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-setup.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-setup-arm64.exe"><img src="https://img.shields.io/badge/-setup.exe-0078D4?style=flat&amp;logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTAgMy42IDkuNiAyLjN2OUgwek0xMC44IDIuMSAyNCAwdjExLjNIMTAuOHpNMCAxMi43aDkuNnY5TDAgMjAuNHpNMTAuOCAxMi43SDI0VjI0bC0xMy4yLTEuN3oiLz48L3N2Zz4=&amp;logoColor=white" alt="setup.exe"></a></td>
   </tr></tbody>
 </table>
 
@@ -127,8 +127,8 @@ curl -fsSL https://github.com/Kopchan/wepics/releases/latest/download/wepics-get
 <table>
   <thead><tr><th>Windows</th><th>Linux / macOS</th></tr></thead>
   <tbody><tr>
-    <td><a href="https://github.com/Kopchan/wepics/releases/latest/download/wepics-get.ps1"><img src="https://img.shields.io/badge/-wepics--get.ps1-5391FE?style=flat&amp;logo=powershell&amp;logoColor=white" alt="ps1"></a></td>
-    <td><a href="https://github.com/Kopchan/wepics/releases/latest/download/wepics-get.sh"><img src="https://img.shields.io/badge/-wepics--get.sh-4EAA25?style=flat&amp;logo=gnu-bash&amp;logoColor=white" alt="sh"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.ps1"><img src="https://img.shields.io/badge/-wepics--get.ps1-5391FE?style=flat&amp;logo=powershell&amp;logoColor=white" alt="ps1"></a></td>
+    <td><a href="https://github.com/Kopchan/wepics-axum/releases/latest/download/wepics-get.sh"><img src="https://img.shields.io/badge/-wepics--get.sh-4EAA25?style=flat&amp;logo=gnu-bash&amp;logoColor=white" alt="sh"></a></td>
   </tr></tbody>
 </table>
 
@@ -147,8 +147,8 @@ curl -fsSL https://github.com/Kopchan/wepics/releases/latest/download/wepics-get
     </tr>
   </thead>
   <tbody>
-    <tr><th>x64</th><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td>&mdash;</td></tr>
-    <tr><th>arm64</th><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td></tr>
+    <tr><th>x64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-server_0.5.0_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-server_0.5.0_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td>&mdash;</td></tr>
+    <tr><th>arm64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-server_0.5.0_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-server_0.5.0_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-server_0.5.0_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td></tr>
   </tbody>
 </table>
 
@@ -167,8 +167,8 @@ curl -fsSL https://github.com/Kopchan/wepics/releases/latest/download/wepics-get
     </tr>
   </thead>
   <tbody>
-    <tr><th>x64</th><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td>&mdash;</td></tr>
-    <tr><th>arm64</th><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td><a href="https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-app_0.4.0_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td></tr>
+    <tr><th>x64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-app_0.5.0_portable_linux_x64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-app_0.5.0_portable_windows_x64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td>&mdash;</td></tr>
+    <tr><th>arm64</th><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-app_0.5.0_portable_linux_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-app_0.5.0_portable_windows_arm64.zip"><img src="https://img.shields.io/badge/-portable%20zip-6E6E6E?style=flat&amp;logo=7zip&amp;logoColor=white" alt="portable zip"></a></td><td><a href="https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-app_0.5.0_portable_macos_arm64.tar.gz"><img src="https://img.shields.io/badge/-portable%20tar.gz-6E6E6E?style=flat&amp;logo=gnu&amp;logoColor=white" alt="portable tar.gz"></a></td></tr>
   </tbody>
 </table>
 
@@ -177,18 +177,18 @@ curl -fsSL https://github.com/Kopchan/wepics/releases/latest/download/wepics-get
 <details>
 <summary>Other downloads</summary>
 
-- [compose.wepics-server_0.4.0.yaml](docker/compose.wepics-server.yaml
-- [wepics-get_linux_arm64](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_linux_arm64)
-- [wepics-get_linux_x64](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_linux_x64)
-- [wepics-get_macos_arm64](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_macos_arm64)
-- [wepics-get_windows_arm64.exe](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_windows_arm64.exe)
-- [wepics-get_windows_x64.exe](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-get_windows_x64.exe)
-- [wepics-launcher_0.4.0_aarch64.AppImage](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-launcher_0.4.0_aarch64.AppImage)
-- [wepics-launcher_0.4.0_amd64.deb](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-launcher_0.4.0_amd64.deb)
-- [wepics-launcher_0.4.0_arm64.deb](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-launcher_0.4.0_arm64.deb)
-- [wepics-launcher_0.4.0_x86_64.AppImage](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-launcher_0.4.0_x86_64.AppImage)
-- [wepics-server_0.4.0_macos_aarch64.dmg](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_macos_aarch64.dmg)
-- [wepics-server_0.4.0_windows_x64_en-US.msi](https://github.com/Kopchan/wepics/releases/download/v0.4.0/wepics-server_0.4.0_windows_x64_en-US.msi)
+- [compose.wepics-server_0.5.0.yaml](docker/compose.wepics-server.yaml
+- [wepics-get_linux_arm64](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-get_linux_arm64)
+- [wepics-get_linux_x64](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-get_linux_x64)
+- [wepics-get_macos_arm64](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-get_macos_arm64)
+- [wepics-get_windows_arm64.exe](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-get_windows_arm64.exe)
+- [wepics-get_windows_x64.exe](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-get_windows_x64.exe)
+- [wepics-launcher_0.5.0_aarch64.AppImage](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-launcher_0.5.0_aarch64.AppImage)
+- [wepics-launcher_0.5.0_amd64.deb](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-launcher_0.5.0_amd64.deb)
+- [wepics-launcher_0.5.0_arm64.deb](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-launcher_0.5.0_arm64.deb)
+- [wepics-launcher_0.5.0_x86_64.AppImage](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-launcher_0.5.0_x86_64.AppImage)
+- [wepics-server_0.5.0_macos_aarch64.dmg](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-server_0.5.0_macos_aarch64.dmg)
+- [wepics-server_0.5.0_windows_x64_en-US.msi](https://github.com/Kopchan/wepics-axum/releases/download/v0.5.0/wepics-server_0.5.0_windows_x64_en-US.msi)
 
 </details>
 
@@ -199,8 +199,8 @@ Every download and the container image carry a GitHub build provenance
 attestation. Verify them with the [GitHub CLI](https://cli.github.com):
 
 ```bash
-gh attestation verify <file> --repo Kopchan/wepics
-gh attestation verify oci://ghcr.io/kopchan/wepics-server:0.4.0 --repo Kopchan/wepics
+gh attestation verify <file> --repo Kopchan/wepics-axum
+gh attestation verify oci://ghcr.io/kopchan/wepics-server:0.5.0 --repo Kopchan/wepics-axum
 ```
 
 </details>
